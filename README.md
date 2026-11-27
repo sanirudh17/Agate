@@ -4,7 +4,7 @@
 
 # Agate
 
-**A local-first browser agent, browser-only MCP server, and Windows computer-use skill — powered by your installed coding agents.**
+**A local-first Chromium browser agent, browser-automation MCP, and Windows computer-use skill — powered by your installed coding agents.**
 
 Use the coding agents already on your machine (OpenCode, Antigravity, Claude Code, Codex, Pi, Grok) to read pages, summarize YouTube videos and open PDFs, fill forms, automate browser tabs, or drive Windows desktop apps — with zero external npm dependencies and no extra API subscriptions.
 
@@ -24,7 +24,7 @@ Agate turns the coding agents you already pay for and run locally into a fast, p
 It ships as three focused pillars that work together or independently:
 
 1. **Agate Browser Extension** — A native Chromium side-panel agent with live mid-run steering, dynamic per-model reasoning effort controls, YouTube transcript insights, open-PDF Q&A with Markdown table rendering, and file uploads.
-2. **Agate Browser MCP** (`agate mcp`) — A **strictly browser-only** MCP server exposing 18 `browser_*` tools (zero OS desktop tools) so any MCP-capable coding agent can inspect, read, and automate your real Chromium browser.
+2. **Agate Browser MCP** (`agate mcp`) — A **browser-automation MCP server** exposing 18 `browser_*` tools (strictly browser-only, zero OS desktop tools) so any MCP-capable coding agent can inspect, read, and automate your real Chromium browser.
 3. **Agate Computer-Use Skill** (`agate os` + `skill/SKILL.md`) — A **Windows-tuned** desktop automation CLI and agent skill built on Win32 UI Automation for driving native Windows applications cleanly without stealing focus unnecessarily.
 
 > **Fastest way to get started:** Paste the [coding-agent setup prompt](#set-up-with-your-coding-agent) into Claude Code, OpenCode, Codex, Antigravity, or Cursor — or follow the [manual setup steps](#manual-setup) below.
@@ -51,7 +51,7 @@ It ships as three focused pillars that work together or independently:
 | Component | Platforms | What It Covers | Entry Point |
 | --- | --- | --- | --- |
 | **Agate Browser Extension** | **Windows, macOS, Linux** (Chrome, Edge, Brave, Arc, Vivaldi) | Side-panel chat & page automation, YouTube insights, open-PDF Q&A, file uploads, live steering | Load unpacked `extension/` + `agate bridge` |
-| **Agate Browser MCP** | **Windows, macOS, Linux** | Strictly browser-only MCP server (18 `browser_*` tools, zero desktop tools). Uses the extension relay first (Chrome default, optional `browser` arg) with automatic CDP fallback | `agate mcp` |
+| **Agate Browser MCP** | **Windows, macOS, Linux** | Browser-automation MCP server (18 `browser_*` tools, zero desktop tools). Uses the extension relay first (Chrome default, optional `browser` arg) with automatic CDP fallback | `agate mcp` |
 | **Agate Computer-Use Skill** | **Windows 10 / 11 only** | Specifically tuned for Windows via native Win32 UI Automation (`CacheRequest` batched snapshots, semantic `@dN` refs, batched clicks, `--snap`, `--query`, `--close`) | `agate os ... --allow-os-input` + `skill/SKILL.md` |
 
 ---
@@ -169,7 +169,7 @@ You can also print the skill instructions anytime with `agate skill`.
 - **File & image attachments.** Attach `.md`, `.txt`, `.pdf`, `.docx`, `.csv`, or images into chat context and upload them directly to `<input type="file">` fields without triggering OS file pickers.
 - **Obsidian & Paper themes.** Self-hosted Geist typography, smoked-amethyst takeover border, single GPU-composited cursor, and one-click prompt copy.
 
-**Browser-Only MCP Server (Cross-Platform)**
+**Browser-Automation MCP Server (Cross-Platform)**
 
 - **18 dedicated `browser_*` tools, zero desktop side effects.** Includes `browser_tabs`, `browser_open`, `browser_navigate`, `browser_snapshot`, `browser_read`, `browser_read_batch`, `browser_click`, `browser_type`, `browser_select`, `browser_upload`, `browser_press`, `browser_scroll`, `browser_wait`, `browser_batch`, `browser_screenshot`, `browser_dismiss_cookies`, `browser_switch_tab`, and `browser_close_tab`.
 - **Real browser first, automatic CDP fallback.** Routes through your live browser via the Agate extension relay (Chrome default, optional `browser` parameter for Edge/Brave/Opera/Vivaldi) and falls back cleanly to direct Chrome DevTools Protocol when needed.
