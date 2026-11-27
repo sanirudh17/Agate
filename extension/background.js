@@ -1,0 +1,2554 @@
+/**
+ * Agate MV3 Service Worker.
+ *
+ * Drives browser tabs via Fast DOM (`content.js`) or on-demand `chrome.debugger` CDP `Input.*`,
+ * powered by auto-detected local ACP & CLI agents (`http://127.0.0.1:49200`):
+ * OpenCode, Antigravity (ACP), Claude Code, Codex, Pi Agent, and Grok CLI.
+ * Also hosts the Live Extension Relay client so terminal coding agents (`agate mcp` / `agate ext`)
+ * can control your real logged-in Chromium tabs seamlessly.
+ */
+const DEFAULT_BRIDGE_URL = "http://127.0.0.1:49200";
+const DEFAULT_PROVIDER = "opencode";
+const DEFAULT_MODEL = "opencode/beam-free";
+const DEFAULT_EFFORT = "low";
+
+function sendTabMessage(tabId, message, timeoutMs = 8000) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error(`Tab ${tabId} did not respond to ${message?.type || "message"} within ${timeoutMs}ms`));
+    }, timeoutMs);
+    chrome.tabs.sendMessage(tabId, message).then(
+      (res) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(res);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
+function classifyIntent(task, tabUrl = "") {
+  const t = String(task || "").trim();
+  const u = String(tabUrl || "").trim();
+  if (/^(clear|remove|hide)\s+(all\s+)?highlight/i.test(t)) return { kind: "clear_highlights" };
+  if (/^(highlight|mark|spot|show all elements|show everything on screen)/i.test(t)) {
+    const rest = t
+      .replace(/^(highlight|mark|spot)\s*(everything|all(\s+elements)?(\s+on\s+(this\s+)?(screen|page))?)?\s*(about|matching|for|with)?\s*/i, "")
+      .trim();
+    const isAll = !rest || /^(everything|all|screen|page|this page|this screen)$/i.test(rest);
+    return { kind: "highlight", mode: isAll ? "all" : "query", query: isAll ? "" : rest };
+  }
+  // Standalone "copy all content on this page/screen" (without pasting/opening another tab):
+  // bypasses CSS user-select:none / oncopy blockers immediately in 1 step!
+  if (
+    /^(?:please\s+|can you\s+)?copy\s+(?:all\s+)?(?:the\s+)?(?:content|text|everything|page|screen)(?:\s+(?:from|of|on)\s+(?:this\s+)?(?:page|screen|tab))?(?:\s+to\s+clipboard)?[.!]?$/i.test(t)
+  ) {
+    return { kind: "copy_page" };
+  }
+  // Natural conversational Q&A on the active tab:
+  // "what should I reply?", "how many pages?", "extract key insights from this YouTube video", or pasted YouTube link summary
+  const hasPastedYtUrl = /(?:youtube\.com\/(?:watch|shorts|live)|youtu\.be\/)/i.test(t);
+  const isTabYtVideo = /(?:youtube\.com\/(?:watch\?[^\s#]*\bv=|shorts\/|live\/)|youtu\.be\/)/i.test(u);
+  const isTabPdf = /\.pdf(?:[?#]|$)/i.test(u);
+  const mentionsPdf = /\b(?:this|the)\s+(?:pdf|document|policy|contract|report)\b/i.test(t);
+  const asksVideoAnalysis =
+    /\b(summari[sz](?:e|ing|ation)|summary|insights?|takeaways?|key\s+points?|main\s+points?|bullet\s*points?|timestamps?|transcript|chapters?|explain|what\s+(?:is\s+this|happens?|is\s+happening|did\s+they\s+say)|tl;?dr|highlights?|notes?|overview|recap|breakdown|e?xtract)\b/i.test(t);
+  const explicitExecuteVerb =
+    /\b(click|press|fill|type|submit|select|open|scroll|go to|navigate|sign in|log in|buy|search|filter|compose|delete|archive|star|check|uncheck|send it|send the|new tab|switch tab|paste|enter|wait|subscribe|like|dislike|comment|post|share|skip|pause|play|upload|download)\b/i.test(t);
+  const isYouTubeInsightRequest = (hasPastedYtUrl || isTabYtVideo) && (asksVideoAnalysis || /\bthis\s+video\b/i.test(t)) && !explicitExecuteVerb;
+  const isPdfQuestion = (isTabPdf || mentionsPdf) && !explicitExecuteVerb;
+  const isAdvisoryOrDraftQuestion =
+    isYouTubeInsightRequest ||
+    isPdfQuestion ||
+    /\b(what should i (?:reply|say|write|respond|do)|how should i (?:reply|respond|do this|print)|how do i (?:print|save|export|do)|how many pages|draft a reply|suggest a reply|give me a reply|transcript of (?:pages?|this video)|summari[sz]e (?:pages?|this video)|e?xtract (?:the )?(?:\d+\s+)?(?:key\s+)?(?:insights?|takeaways?|highlights?|transcript)|give me (?:the )?(?:\d+\s+)?(?:most\s+important\s+|key\s+|short\s+)?(?:insights?|takeaways?|bullet\s*points?|points?|summary))\b/i.test(t);
+  if (isAdvisoryOrDraftQuestion && !explicitExecuteVerb) return { kind: "qa" };
+
+  const hasActionVerb =
+    /\b(click|press|fill|type|submit|select|open|scroll|go to|navigate|sign in|log in|buy|search|filter|compose|reply|delete|archive|star|check|uncheck|send|new tab|switch tab|copy|paste|enter|wait|answer)\b/i.test(t);
+  const isQuestion =
+    /^(what|who|why|when|where|how|explain|summari[sz]e|describe|read|list|tell me|give me|is there|does this|can you read)\b/i.test(t) ||
+    /\?$/.test(t);
+  if (isQuestion && !hasActionVerb) return { kind: "qa" };
+  return { kind: "act" };
+}
+
+function buildLocalPageSummary(page) {
+  const lines = [`${page.title || "Current page"}`, page.url];
+  if (page.selection) lines.push("", `Selected text: "${page.selection}"`);
+  if (page.headings?.length) {
+    const unique = [...new Set(page.headings.map((h) => h.text))].slice(0, 8);
+    lines.push("", "Key sections:", ...unique.map((h) => `• ${h}`));
+  }
+  if (page.paragraphs?.length) {
+    lines.push("", page.paragraphs.slice(0, 3).join("\n\n").slice(0, 520));
+  } else if (page.text) {
+    lines.push("", page.text.slice(0, 480));
+  }
+  return lines.join("\n");
+}
+
+function bridgeOfflineMessage(base) {
+  return `Local agent bridge is offline at ${base}. Double-click start-bridge.cmd or run: agate bridge (or npm run bridge)`;
+}
+
+async function fetchBridgeHealth(bridgeUrl = DEFAULT_BRIDGE_URL) {
+  const base = String(bridgeUrl || DEFAULT_BRIDGE_URL).replace(/\/+$/, "");
+  let lastErr = "Bridge offline";
+  // Retry once with a generous 5s timeout so transient bridge startup/provider scans never flap to "Offline"
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await fetch(`${base}/health`, { method: "GET", signal: AbortSignal.timeout(5000) });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.ok) {
+        lastErr = data?.error || `HTTP ${res.status}`;
+      } else {
+        return {
+          ok: true,
+          url: base,
+          provider: data.provider || DEFAULT_PROVIDER,
+          model: data.model || DEFAULT_MODEL,
+          ready: Boolean(data.ready),
+          busy: Boolean(data.busy),
+          extensionConnected: Boolean(data.extensionConnected),
+          installedProviders: data.installedProviders || [],
+        };
+      }
+    } catch (err) {
+      lastErr = err?.message || "Bridge offline";
+    }
+    if (attempt === 0) await new Promise((r) => setTimeout(r, 450));
+  }
+  return { ok: false, url: base, error: lastErr };
+}
+
+async function fetchBridgeProviders(bridgeUrl = DEFAULT_BRIDGE_URL, refresh = false) {
+  const base = String(bridgeUrl || DEFAULT_BRIDGE_URL).replace(/\/+$/, "");
+  try {
+    const res = await fetch(refresh ? `${base}/providers/refresh` : `${base}/providers`, {
+      method: refresh ? "POST" : "GET",
+      headers: refresh ? { "content-type": "application/json" } : undefined,
+      body: refresh ? "{}" : undefined,
+      signal: AbortSignal.timeout(10000),
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data?.ok) return { ok: false, url: base, providers: [], error: data?.error || `HTTP ${res.status}` };
+    return {
+      ok: true,
+      url: base,
+      activeProvider: data.activeProvider || DEFAULT_PROVIDER,
+      activeModel: data.activeModel || DEFAULT_MODEL,
+      providers: data.providers || [],
+    };
+  } catch (err) {
+    return { ok: false, url: base, providers: [], error: err?.message || "Bridge offline" };
+  }
+}
+
+async function fetchModelEfforts(bridgeUrl = DEFAULT_BRIDGE_URL, provider = DEFAULT_PROVIDER, model = DEFAULT_MODEL, effort = "") {
+  const base = String(bridgeUrl || DEFAULT_BRIDGE_URL).replace(/\/+$/, "");
+  try {
+    const res = await fetch(`${base}/model/config`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ provider, model, effort }),
+      signal: AbortSignal.timeout(12000),
+    });
+    const data = await res.json().catch(() => null);
+    if (res.ok && data?.ok) {
+      return {
+        ok: true,
+        provider: data.provider || provider,
+        model: data.model || model,
+        efforts: Array.isArray(data.efforts) ? data.efforts : [],
+        currentEffort: data.currentEffort || "",
+      };
+    }
+  } catch {
+    /* offline */
+  }
+  return null;
+}
+
+async function resetBridgeSession(
+  bridgeUrl = DEFAULT_BRIDGE_URL,
+  provider = DEFAULT_PROVIDER,
+  model = DEFAULT_MODEL,
+  effort = DEFAULT_EFFORT,
+) {
+  const base = String(bridgeUrl || DEFAULT_BRIDGE_URL).replace(/\/+$/, "");
+  try {
+    await fetch(`${base}/reset`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ provider, model, effort }),
+      signal: AbortSignal.timeout(4000),
+    });
+  } catch {
+    /* ignore when offline */
+  }
+}
+
+function combineSignal(abortSignal, timeoutMs) {
+  const timer = AbortSignal.timeout(timeoutMs);
+  if (!abortSignal) return timer;
+  if (typeof AbortSignal.any === "function") return AbortSignal.any([abortSignal, timer]);
+  return abortSignal;
+}
+
+async function answerPageQuestion({
+  bridgeUrl = DEFAULT_BRIDGE_URL,
+  provider = DEFAULT_PROVIDER,
+  model = DEFAULT_MODEL,
+  effort = DEFAULT_EFFORT,
+  task,
+  page,
+  attachments = [],
+  screenshotBase64 = "",
+  signal = null,
+}) {
+  const base = String(bridgeUrl || DEFAULT_BRIDGE_URL).replace(/\/+$/, "");
+  try {
+    const res = await fetch(`${base}/qa`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        task,
+        page,
+        provider,
+        model,
+        effort,
+        attachments,
+        ...(screenshotBase64 ? { screenshotBase64, screenshotMimeType: "image/jpeg" } : {}),
+      }),
+      signal: combineSignal(signal, 90000),
+    });
+    const data = await res.json().catch(() => null);
+    if (res.ok && data?.ok && data.text) {
+      return { text: data.text, model: `${data.provider || provider}:${data.model || model}` };
+    }
+  } catch (err) {
+    if (signal?.aborted) throw new Error("__STOPPED__");
+    /* fallback below */
+  }
+  return { text: buildLocalPageSummary(page), model: "local-dom" };
+}
+
+async function inspectOpenPdfOnBridge(bridgeUrl, pdfUrl) {
+  const base = String(bridgeUrl || DEFAULT_BRIDGE_URL).replace(/\/+$/, "");
+  try {
+    const res = await fetch(`${base}/pdf/inspect`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ url: pdfUrl, maxChars: 28000 }),
+      signal: AbortSignal.timeout(18000),
+    });
+    const data = await res.json().catch(() => null);
+    if (res.ok && data?.ok) return data;
+  } catch {
+    /* fallback below for cookie-gated https PDFs */
+  }
+  // Authenticated / cookie-gated https:// PDF fallback: fetch with browser session cookies & send base64 to bridge!
+  if (/^https?:\/\//i.test(String(pdfUrl || ""))) {
+    try {
+      const pdfRes = await fetch(pdfUrl, { credentials: "include", signal: AbortSignal.timeout(15000) });
+      if (pdfRes.ok) {
+        const ab = await pdfRes.arrayBuffer();
+        if (ab.byteLength > 0 && ab.byteLength <= 15 * 1024 * 1024) {
+          const bytes = new Uint8Array(ab);
+          let bin = "";
+          const chunk = 0x8000;
+          for (let i = 0; i < bytes.length; i += chunk) {
+            bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+          }
+          const base64 = btoa(bin);
+          const r2 = await fetch(`${base}/pdf/inspect`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ base64, maxChars: 28000 }),
+            signal: AbortSignal.timeout(18000),
+          });
+          const d2 = await r2.json().catch(() => null);
+          if (r2.ok && d2?.ok) return d2;
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  return null;
+}
+
+async function inspectYouTubeOnBridge(bridgeUrl, ytUrl) {
+  const base = String(bridgeUrl || DEFAULT_BRIDGE_URL).replace(/\/+$/, "");
+  try {
+    const res = await fetch(`${base}/youtube/inspect`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ url: ytUrl }),
+      signal: AbortSignal.timeout(18000),
+    });
+    const data = await res.json().catch(() => null);
+    if (res.ok && data?.ok) return data;
+  } catch {
+    /* ignore */
+  }
+  return null;
+}
+
+async function decideWithBridge({
+  bridgeUrl = DEFAULT_BRIDGE_URL,
+  provider = DEFAULT_PROVIDER,
+  model = DEFAULT_MODEL,
+  effort = DEFAULT_EFFORT,
+  task,
+  obs,
+  history,
+  attachments = [],
+  memory = {},
+  tabContext = null,
+  noSubmit = false,
+  screenshotBase64 = "",
+  step,
+  signal = null,
+}) {
+  const base = String(bridgeUrl || DEFAULT_BRIDGE_URL).replace(/\/+$/, "");
+  const t0 = performance.now();
+  let res;
+  try {
+    res = await fetch(`${base}/decide`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        task,
+        observation: obs,
+        history,
+        attachments,
+        memory,
+        tabContext,
+        noSubmit,
+        ...(screenshotBase64 ? { screenshotBase64, screenshotMimeType: "image/jpeg" } : {}),
+        step,
+        provider,
+        model,
+        effort,
+      }),
+      signal: combineSignal(signal, 150000),
+    });
+  } catch (err) {
+    if (signal?.aborted) throw new Error("__STOPPED__");
+    throw new Error(bridgeOfflineMessage(base));
+  }
+  if (signal?.aborted) throw new Error("__STOPPED__");
+  const data = await res.json().catch(() => null);
+  const decideMs = data?.decideMs ?? Math.round(performance.now() - t0);
+  if (!res.ok || !data?.ok) {
+    throw new Error(data?.error || `Agent bridge HTTP ${res.status}`);
+  }
+  return {
+    decideMs,
+    decision: data.decision,
+    provider: data.provider || provider,
+    model: data.model || model,
+    effort: data.effort || effort,
+    prunedElements: data.prunedElements,
+    totalElements: data.totalElements,
+  };
+}
+
+/**
+ * When a page is restricted (edge://, chrome://, Edge Copilot NTP, PDF) or yields
+ * zero HTML interactive elements (closed Shadow DOM / canvas), enrich observation
+ * with a live viewport screenshot + silent Windows UIA browser controls (no desktop border!).
+ */
+async function enrichNonInteractiveObservation(run, obs) {
+  const result = { obs, screenshotBase64: "" };
+  const tab = await chrome.tabs.get(run.tabId).catch(() => null);
+  if (tab?.active && typeof tab.windowId === "number") {
+    try {
+      const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "jpeg", quality: 72 });
+      const m = String(dataUrl || "").match(/^data:image\/jpeg;base64,(.+)$/);
+      if (m) result.screenshotBase64 = m[1];
+    } catch {
+      /* restricted capture on some internal views — UIA fallback below still works */
+    }
+  }
+  const base = String(run.bridgeUrl || DEFAULT_BRIDGE_URL).replace(/\/+$/, "");
+  try {
+    const res = await fetch(`${base}/os/browser-observe`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ app: "" }),
+      signal: combineSignal(run.abortController?.signal, 10000),
+    });
+    const data = await res.json().catch(() => null);
+    if (res.ok && data?.ok && Array.isArray(data.elements) && data.elements.length) {
+      const uiaElements = data.elements
+        .filter((e) => e && (e.name || e.value) && e.rect?.width > 8 && e.rect?.height > 8)
+        .slice(0, 90)
+        .map((e) => ({
+          id: String(e.ref || "").replace(/^@/, ""),
+          ref: e.ref,
+          tag: "uia",
+          role: String(e.role || "control").toLowerCase(),
+          label: String(e.name || "").slice(0, 120),
+          text: String(e.name || e.value || "").slice(0, 140),
+          value: e.value ? String(e.value).slice(0, 120) : null,
+          rect: e.rect,
+          uia: true,
+        }));
+      const uiaText = uiaElements.map((e) => e.text).filter(Boolean).join(" · ").slice(0, 2500);
+      result.obs = {
+        ...obs,
+        elements: [...(obs.elements || []), ...uiaElements],
+        text: [obs.text || "", uiaText].filter(Boolean).join("\n").slice(0, 4000),
+        meta: {
+          ...(obs.meta || {}),
+          uiaFallback: true,
+          hint:
+            "This page has restricted/non-interactive HTML. Visible UI controls have been captured via Windows Accessibility (@dN refs) and screenshot. " +
+            "Use desktop.clickRef({ ref: \"@dN\" }), desktop.fillRef({ ref: \"@dN\", text }), page.clickAt({ x, y }), or page.googleLens({}).",
+        },
+      };
+    }
+  } catch (err) {
+    if (run.abortController?.signal?.aborted) throw new Error("__STOPPED__");
+  }
+  return result;
+}
+
+chrome.sidePanel?.setPanelBehavior?.({ openPanelOnActionClick: true }).catch(() => {});
+
+let panelPort = null;
+let currentRun = null;
+
+function post(event) {
+  try {
+    panelPort?.postMessage(event);
+  } catch {
+    /* side panel closed */
+  }
+}
+
+async function getActiveTab() {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  const ownPrefix = chrome.runtime?.getURL?.("") || "";
+  if (tab && ownPrefix && tab.url?.startsWith(ownPrefix)) {
+    const allTabs = await chrome.tabs.query({ currentWindow: true });
+    const other = allTabs.find((t) => t.id !== tab.id && !t.url?.startsWith(ownPrefix));
+    if (other) return other;
+  }
+  return tab || null;
+}
+
+// Browser-internal and protected store pages (new tab, chrome://, edge://,
+// chrome-error://, view-source:, extension stores) cannot host a content script,
+// but they are still perfectly usable starting points: the agent can navigate away
+// from them. Never hard-fail just because the tab is blank or restricted.
+const RESTRICTED_URL_RE =
+  /^(?:(?:chrome|edge|brave|opera|vivaldi|about|chrome-extension|edge-extension|moz-extension|devtools|view-source|chrome-error|edge-error):|https?:\/\/(?:chromewebstore\.google\.com|chrome\.google\.com\/webstore|microsoftedge\.microsoft\.com\/addons)\b)/i;
+
+function isRestrictedUrl(url) {
+  return !url || RESTRICTED_URL_RE.test(url);
+}
+
+async function waitForTabReady(tabId, timeoutMs = 8000, expectedUrl = "") {
+  let tab = await chrome.tabs.get(tabId).catch(() => null);
+  if (!tab) throw new Error("Active tab is no longer available.");
+  const effectiveUrl = tab.pendingUrl || tab.url || "";
+  const isWaitingForNewNav =
+    Boolean(tab.pendingUrl) ||
+    (Boolean(expectedUrl) && (isRestrictedUrl(tab.url) || tab.status !== "complete")) ||
+    (tab.status === "loading" && !tab.url);
+
+  if (!isWaitingForNewNav && isRestrictedUrl(effectiveUrl)) {
+    return { restricted: true, tab };
+  }
+  if (!isWaitingForNewNav && tab.status === "complete" && !isRestrictedUrl(tab.url)) {
+    return { restricted: false, tab };
+  }
+
+  await new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      chrome.tabs.onUpdated.removeListener(onUpd);
+      resolve();
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    const onUpd = (id, info, updatedTab) => {
+      if (id !== tabId) return;
+      const curUrl = updatedTab?.url || info.url || "";
+      if (info.status === "complete") {
+        // Ignore a stale "complete" fired for the previous restricted/blank URL before navigation commits
+        if (expectedUrl && isRestrictedUrl(curUrl) && updatedTab?.pendingUrl) return;
+        finish();
+      }
+    };
+    chrome.tabs.onUpdated.addListener(onUpd);
+    // Guard against race where tab finished loading right before listener attached
+    chrome.tabs.get(tabId).then((fresh) => {
+      if (fresh && fresh.status === "complete" && !fresh.pendingUrl && (!expectedUrl || !isRestrictedUrl(fresh.url))) {
+        finish();
+      }
+    }).catch(finish);
+  });
+
+  tab = (await chrome.tabs.get(tabId).catch(() => null)) || tab;
+  return { restricted: isRestrictedUrl(tab.url), tab };
+}
+
+async function ensureContentScript(tabId, expectedUrl = "") {
+  const ready = await waitForTabReady(tabId, 8000, expectedUrl);
+  if (ready.restricted) return { restricted: true, tab: ready.tab };
+  try {
+    await sendTabMessage(tabId, { type: "UA_OBSERVE" }, 3500);
+    return { restricted: false, tab: ready.tab };
+  } catch {
+    try {
+      await chrome.scripting.executeScript({ target: { tabId }, files: ["content.js"] });
+      await new Promise((r) => setTimeout(r, 60));
+      return { restricted: false, tab: ready.tab };
+    } catch (err) {
+      // Treat any non-scriptable page (store page, PDF viewer, file:// without permission,
+      // error page) as restricted rather than hard-failing, so navigation tasks still work.
+      return { restricted: true, tab: ready.tab, reason: err?.message || "restricted page" };
+    }
+  }
+}
+
+/** A synthetic observation for blank/browser-internal tabs so the agent can navigate. */
+async function restrictedObservation(tabId) {
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  const url = tab?.url || "about:blank";
+  return {
+    url,
+    title: tab?.title || "New Tab",
+    viewport: { width: 0, height: 0 },
+    scroll: { x: 0, y: 0, height: 0 },
+    elements: [],
+    text: "",
+    restricted: true,
+    meta: {
+      unknown: true,
+      warning:
+        "This is a blank or browser-internal page (new tab, about:, chrome://, edge://). " +
+        "It has no page content. Use page.navigate({ url }) or tabs.open({ url }) with a full https:// URL to reach a real website.",
+    },
+  };
+}
+
+const KNOWN_SITE_ALIASES = {
+  "google docs": "https://docs.google.com",
+  "google drive": "https://drive.google.com",
+  "google sheets": "https://sheets.google.com",
+  "google slides": "https://slides.google.com",
+  "google maps": "https://maps.google.com",
+  "google calendar": "https://calendar.google.com",
+  "google translate": "https://translate.google.com",
+  "github trending": "https://github.com/trending",
+  "hacker news": "https://news.ycombinator.com",
+  "hackernews": "https://news.ycombinator.com",
+  "hn": "https://news.ycombinator.com",
+  "wikipedia": "https://en.wikipedia.org",
+  "github": "https://github.com",
+  "youtube": "https://www.youtube.com",
+  "gmail": "https://mail.google.com",
+  "reddit": "https://www.reddit.com",
+  "google": "https://www.google.com",
+  "chatgpt": "https://chatgpt.com",
+  "claude": "https://claude.ai",
+  "linkedin": "https://www.linkedin.com",
+  "notion": "https://www.notion.so",
+  "amazon": "https://www.amazon.com",
+  "lobsters": "https://lobste.rs",
+  "stackoverflow": "https://stackoverflow.com",
+  "stack overflow": "https://stackoverflow.com",
+};
+
+const ALIAS_PATTERN =
+  "google\\s+docs|google\\s+drive|google\\s+sheets|google\\s+slides|google\\s+maps|google\\s+calendar|google\\s+translate|github\\s+trending|hacker\\s*news|hn|wikipedia|github|youtube|gmail|reddit|google|chatgpt|claude|linkedin|notion|amazon|lobsters|stack\\s*overflow";
+
+const ALIAS_RE = new RegExp(
+  `\\b(?:go\\s+to|navigate\\s+to|open|visit|load)\\s+(?:a\\s+new\\s+tab\\s+(?:and\\s+)?(?:go\\s+to\\s+|open\\s+|navigate\\s+to\\s+)?)?(${ALIAS_PATTERN})\\b(?!\\s+(?:docs|drive|sheets|slides|maps|calendar|meet|cloud|translate|trending|issues|gist|studio|music|shorts|repo|article|page|link|tab)\\b)`,
+  "i",
+);
+
+const PURE_ALIAS_RE = new RegExp(
+  `^(?:please\\s+|can you\\s+|could you\\s+)?(?:open|go to|navigate to|visit|load|launch)\\s+(?:a\\s+)?(?:new\\s+tab\\s+(?:and\\s+)?(?:go\\s+to\\s+|open\\s+|navigate\\s+to\\s+)?)?(?:the\\s+)?(${ALIAS_PATTERN})(?:\\s+(?:in\\s+(?:a\\s+)?)?new\\s+tab)?(?:\\s+(?:for\\s+me|please|now))?[.!]?$`,
+  "i",
+);
+
+/**
+ * Deterministic navigation fast-path: "open x.com" or "go to Wikipedia, search for..."
+ * executes immediately in 0ms LLM time without burning a reasoning turn on a blank tab.
+ */
+function parseNavigationIntent(task) {
+  const text = String(task || "").trim();
+  const wantsNewTab = /\bnew\s+tab\b/i.test(text);
+  const match = text.match(
+    /\b(?:go\s+to|navigate\s+to|open|visit|load|launch)\s+(?:a\s+new\s+tab\s+(?:and\s+)?(?:go\s+to\s+|open\s+|navigate\s+to\s+)?)?(?:the\s+)?(?:website\s+|site\s+|url\s+)?((?:https?:\/\/)?[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:\/[^\s]*)?)/i,
+  );
+  if (match) {
+    const raw = match[1].replace(/[.,!?;:]+$/, "");
+    const url = normalizeUrl(raw);
+    if (url) return { url, wantsNewTab };
+  }
+  const aliasMatch = text.match(ALIAS_RE);
+  if (aliasMatch) {
+    const key = aliasMatch[1].toLowerCase().replace(/\s+/g, " ");
+    const url = KNOWN_SITE_ALIASES[key] || KNOWN_SITE_ALIASES[key.replace(/\s+/g, "")];
+    if (url) return { url, wantsNewTab };
+  }
+  return null;
+}
+
+/** True when the whole task is just "open/go to <site>" with nothing else to do. */
+function isPureNavigationTask(task) {
+  const text = String(task || "").trim();
+  return (
+    /^(?:please\s+|can you\s+|could you\s+)?(?:open|go to|navigate to|visit|load|launch)\s+(?:a\s+)?(?:new\s+tab\s+(?:and\s+)?(?:go\s+to\s+|open\s+|navigate\s+to\s+)?)?(?:the\s+)?(?:website\s+|site\s+|url\s+)?(?:https?:\/\/)?[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:\/[^\s]*)?(?:\s+(?:in\s+(?:a\s+)?)?new\s+tab)?(?:\s+(?:for\s+me|please|now))?[.!]?$/i.test(
+      text,
+    ) || PURE_ALIAS_RE.test(text)
+  );
+}
+
+function normalizedHost(rawUrl) {
+  try {
+    return new URL(normalizeUrl(rawUrl) || rawUrl).hostname.replace(/^www\./i, "").toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
+function destinationKey(rawUrl) {
+  try {
+    const u = new URL(normalizeUrl(rawUrl) || rawUrl);
+    const host = u.hostname.replace(/^www\./i, "").toLowerCase();
+    const port = u.port ? `:${u.port}` : "";
+    const path = u.pathname.replace(/\/+$/, "");
+    return `${host}${port}${path}${u.search || ""}`;
+  } catch {
+    return "";
+  }
+}
+
+function isDuplicateNav(tool, targetUrl, currentUrl, lastNavigatedUrl) {
+  const targetKey = destinationKey(targetUrl);
+  if (!targetKey) return false;
+  const currentKey = destinationKey(currentUrl);
+  const lastKey = destinationKey(lastNavigatedUrl);
+  if (targetKey === currentKey || (lastKey && targetKey === lastKey)) return true;
+  // For page.navigate to a bare domain root ("https://x.com"), don't reload if already on that host (e.g. x.com/home).
+  if (tool === "page.navigate") {
+    try {
+      const t = new URL(normalizeUrl(targetUrl) || targetUrl);
+      const isBareRoot = (t.pathname === "/" || t.pathname === "") && !t.search;
+      if (isBareRoot && normalizedHost(targetUrl) === normalizedHost(currentUrl)) return true;
+    } catch {
+      /* ignore */
+    }
+  }
+  return false;
+}
+
+function computeObsFingerprint(obs) {
+  const vals = (obs.elements || [])
+    .filter((el) => el.value || el.checked)
+    .map((el) => `${el.id}:${el.value ?? ""}:${el.checked ?? ""}`)
+    .join("|");
+  return `${obs.url}::${obs.elements?.length || 0}::${vals}::${(obs.text || "").slice(0, 320)}`;
+}
+
+async function executeCdpAction(tabId, action) {
+  const { tool, args = {} } = action;
+  const target = { tabId };
+
+  if (tool === "page.scroll" || tool === "page.select") {
+    return chrome.tabs.sendMessage(tabId, { type: "UA_ACT", action });
+  }
+
+  if (tool === "page.press") {
+    const key = String(args.key || "Enter");
+    await chrome.debugger.sendCommand(target, "Input.dispatchKeyEvent", { type: "rawKeyDown", key });
+    await chrome.debugger.sendCommand(target, "Input.dispatchKeyEvent", { type: "keyUp", key });
+    return { ok: true, verdict: "confirmed", key };
+  }
+
+  const loc = await chrome.tabs.sendMessage(tabId, { type: "UA_LOCATE", elementId: args.elementId });
+  if (!loc?.ok) return loc || { ok: false, error: `Could not locate ${args.elementId}` };
+
+  if (tool === "page.click") {
+    await chrome.debugger.sendCommand(target, "Input.dispatchMouseEvent", { type: "mouseMoved", x: loc.x, y: loc.y });
+    await chrome.debugger.sendCommand(target, "Input.dispatchMouseEvent", {
+      type: "mousePressed",
+      x: loc.x,
+      y: loc.y,
+      button: "left",
+      clickCount: 1,
+    });
+    await chrome.debugger.sendCommand(target, "Input.dispatchMouseEvent", {
+      type: "mouseReleased",
+      x: loc.x,
+      y: loc.y,
+      button: "left",
+      clickCount: 1,
+    });
+    return {
+      ok: true,
+      verdict: loc.intercepted ? "suspected_noop" : "confirmed",
+      clicked: args.elementId,
+      x: loc.x,
+      y: loc.y,
+      transport: "cdp",
+    };
+  }
+
+  if (tool === "page.type") {
+    await chrome.debugger.sendCommand(target, "Input.dispatchMouseEvent", {
+      type: "mousePressed",
+      x: loc.x,
+      y: loc.y,
+      button: "left",
+      clickCount: 1,
+    });
+    await chrome.debugger.sendCommand(target, "Input.dispatchMouseEvent", {
+      type: "mouseReleased",
+      x: loc.x,
+      y: loc.y,
+      button: "left",
+      clickCount: 1,
+    });
+    if (args.clear !== false) {
+      await chrome.debugger.sendCommand(target, "Input.dispatchKeyEvent", {
+        type: "rawKeyDown",
+        key: "a",
+        code: "KeyA",
+        windowsVirtualKeyCode: 65,
+        modifiers: 2,
+      });
+      await chrome.debugger.sendCommand(target, "Input.dispatchKeyEvent", {
+        type: "keyUp",
+        key: "a",
+        code: "KeyA",
+        windowsVirtualKeyCode: 65,
+        modifiers: 2,
+      });
+      await chrome.debugger.sendCommand(target, "Input.dispatchKeyEvent", {
+        type: "rawKeyDown",
+        key: "Backspace",
+        code: "Backspace",
+        windowsVirtualKeyCode: 8,
+      });
+      await chrome.debugger.sendCommand(target, "Input.dispatchKeyEvent", {
+        type: "keyUp",
+        key: "Backspace",
+        code: "Backspace",
+        windowsVirtualKeyCode: 8,
+      });
+    }
+    const text = String(args.text ?? "");
+    await chrome.debugger.sendCommand(target, "Input.insertText", { text });
+    const check = await chrome.tabs.sendMessage(tabId, {
+      type: "UA_VERIFY_VALUE",
+      elementId: args.elementId,
+      expectedText: text,
+    });
+    if (check?.verdict === "confirmed") {
+      if (args.submit) {
+        await chrome.debugger.sendCommand(target, "Input.dispatchKeyEvent", {
+          type: "rawKeyDown",
+          key: "Enter",
+          code: "Enter",
+          windowsVirtualKeyCode: 13,
+        });
+        await chrome.debugger.sendCommand(target, "Input.dispatchKeyEvent", {
+          type: "keyUp",
+          key: "Enter",
+          code: "Enter",
+          windowsVirtualKeyCode: 13,
+        });
+      }
+      return { ok: true, verdict: "confirmed", elementId: args.elementId, typed: text.length, submitted: Boolean(args.submit), transport: "cdp" };
+    }
+    return chrome.tabs.sendMessage(tabId, { type: "UA_ACT", action });
+  }
+
+  return chrome.tabs.sendMessage(tabId, { type: "UA_ACT", action });
+}
+
+async function runViaDaemon({ daemonUrl, daemonToken, task }) {
+  const base = daemonUrl.replace(/\/+$/, "");
+  const headers = { "content-type": "application/json" };
+  if (daemonToken) headers.authorization = `Bearer ${daemonToken}`;
+
+  const t0 = performance.now();
+  const cmdBody = /^os:\s*/i.test(task)
+    ? { command: "os", payload: { sub: "snapshot", allowOsInput: true, args: { query: task.replace(/^os:\s*/i, "").trim() } } }
+    : { command: "health", payload: {} };
+
+  const res = await fetch(`${base}/rpc`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(cmdBody),
+  });
+  const data = await res.json().catch(() => null);
+  const elapsed = Math.round(performance.now() - t0);
+  if (!res.ok || !data?.ok) {
+    throw new Error(data?.error || `Local daemon HTTP ${res.status}`);
+  }
+  return { elapsed, result: data };
+}
+
+function normalizeUrl(raw) {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) return "";
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  if (/^[a-z0-9.-]+\.[a-z]{2,}(\/|$)/i.test(trimmed)) return `https://${trimmed}`;
+  return "";
+}
+
+async function activateRunTab(run, nextTabId, { transport, showVisuals, pushPrev = true } = {}) {
+  const prevId = run.tabId;
+  if (prevId && prevId !== nextTabId) {
+    await chrome.tabs.sendMessage(prevId, { type: "UA_OVERLAY_STOP" }).catch(() => {});
+    if (run.cdpAttached) {
+      await chrome.debugger.detach({ tabId: prevId }).catch(() => {});
+      run.cdpAttached = false;
+    }
+    if (pushPrev) run.tabStack.push(prevId);
+  }
+  const switched = await chrome.tabs.update(nextTabId, { active: true });
+  run.tabId = nextTabId;
+  await waitForTabReady(run.tabId, 7000).catch(() => {});
+  const ready = await ensureContentScript(run.tabId).catch(() => ({ restricted: true }));
+  if (!ready.restricted) {
+    await chrome.tabs.sendMessage(run.tabId, { type: "UA_OVERLAY_START", showVisuals }).catch(() => {});
+  }
+  if (transport === "cdp" && !ready.restricted) {
+    try {
+      await chrome.debugger.attach({ tabId: run.tabId }, "1.3");
+      run.cdpAttached = true;
+    } catch {
+      run.cdpAttached = false;
+    }
+  }
+  run.statusMessage = `Working on ${switched?.title || "tab"}…`;
+  post({ type: "tab", title: switched?.title || "", url: switched?.url || "" });
+  post({ type: "state", state: run.paused ? "paused" : "running", message: run.statusMessage });
+  return switched;
+}
+
+async function executeBrowserAction(run, action, { transport, showVisuals }) {
+  const { tool, args = {} } = action;
+
+  if (tool === "memory.save") {
+    const key = String(args.key || "notes").trim() || "notes";
+    const text = String(args.text ?? "");
+    run.memory[key] = text.slice(0, 14000);
+    return { ok: true, verdict: "confirmed", key, chars: run.memory[key].length };
+  }
+
+  if (tool === "page.upload") {
+    const list = Array.isArray(run.attachments) ? run.attachments : [];
+    const wantedName = String(args.fileName || args.name || "").trim().toLowerCase();
+    let chosen = null;
+    if (wantedName) {
+      chosen = list.find((f) => String(f?.name || "").toLowerCase() === wantedName) ||
+        list.find((f) => String(f?.name || "").toLowerCase().includes(wantedName));
+    } else if (typeof args.index === "number" && list[args.index]) {
+      chosen = list[args.index];
+    } else if (list.length > 0) {
+      chosen = list[0];
+    }
+    const uploadArgs = {
+      elementId: args.elementId || "",
+      target: args.target || "",
+      fileName: args.fileName || chosen?.name || "attachment.txt",
+      mimeType: args.mimeType || chosen?.type || "application/octet-stream",
+      append: Boolean(args.append),
+    };
+    if (typeof args.base64 === "string" && args.base64) {
+      uploadArgs.base64 = args.base64;
+    } else if (typeof args.text === "string") {
+      uploadArgs.text = args.text;
+    } else if (chosen?.dataUrl) {
+      uploadArgs.base64 = String(chosen.dataUrl).replace(/^data:[^;]+;base64,/i, "");
+    } else if (typeof chosen?.textContent === "string") {
+      uploadArgs.text = chosen.textContent;
+    } else {
+      return {
+        ok: false,
+        verdict: "error",
+        error: `No uploaded attachment found matching "${args.fileName || "(default)"}". Available: ${list.map((f) => f.name).join(", ") || "none"}.`,
+      };
+    }
+    return sendTabMessage(run.tabId, { type: "UA_ACT", action: { tool: "page.upload", args: uploadArgs } }, 12000);
+  }
+
+  if (tool === "page.copyAll") {
+    const key = String(args.key || "copied").trim() || "copied";
+    const scope = String(args.scope || "auto");
+    const res = await chrome.tabs.sendMessage(run.tabId, { type: "UA_COPY_TEXT", scope, maxChars: 14000 });
+    if (!res?.ok) return { ok: false, verdict: "error", error: res?.error || "Could not copy page text" };
+    run.memory[key] = res.text || "";
+    return {
+      ok: true,
+      verdict: "confirmed",
+      key,
+      source: res.source,
+      chars: res.chars,
+      preview: (res.text || "").slice(0, 220),
+    };
+  }
+
+  if (tool === "page.pasteMemory") {
+    const key = String(args.key || "copied").trim();
+    const stored = run.memory[key];
+    if (!stored) {
+      return { ok: false, verdict: "error", error: `No memory saved under key "${key}". Call page.copyAll first.` };
+    }
+    const text = `${args.prefix ? String(args.prefix) : ""}${stored}${args.suffix ? String(args.suffix) : ""}`;
+    const allowSubmit = Boolean(args.submit) && !(run.noSubmit && run.tabId === run.originTabId);
+    return chrome.tabs.sendMessage(run.tabId, {
+      type: "UA_ACT",
+      action: { tool: "page.type", args: { elementId: args.elementId, text, clear: args.clear !== false, submit: allowSubmit } },
+    });
+  }
+
+  if (tool === "page.waitResponse") {
+    const timeoutMs = Math.max(3000, Math.min(90000, Number(args.timeoutMs) || 45000));
+    const quietMs = Math.max(800, Math.min(6000, Number(args.quietMs) || 2000));
+    const saveKey = String(args.saveKey || "answers").trim() || "answers";
+    run.statusMessage = "Waiting for AI response…";
+    post({ type: "state", state: "running", message: run.statusMessage });
+
+    // Check whether tab is hidden/backgrounded — if so, drive wait loop inside the MV3 Service Worker
+    // (never throttled by Chrome background tab timers!) so switching apps or tabs NEVER stalls replies!
+    const probe = await sendTabMessage(run.tabId, { type: "UA_CHECK_STREAM" }, 4000).catch(() => null);
+    let res;
+    if (probe?.hidden) {
+      const start = Date.now();
+      const initialLen = Number(probe.textLen || 0);
+      let lastLen = initialLen;
+      let sawGrowth = false;
+      let quietSince = null;
+      let reason = "timeout";
+      while (Date.now() - start < timeoutMs) {
+        if (run.stopped) throw new Error("__STOPPED__");
+        await new Promise((r) => setTimeout(r, 320));
+        if (run.stopped) throw new Error("__STOPPED__");
+        const cur = await sendTabMessage(run.tabId, { type: "UA_CHECK_STREAM" }, 4000).catch(() => null);
+        if (!cur?.ok) continue;
+        if (cur.textLen !== lastLen) {
+          if (cur.textLen > initialLen + 15) sawGrowth = true;
+          lastLen = cur.textLen;
+          quietSince = null;
+        }
+        if (!cur.streaming && (sawGrowth || Date.now() - start > 4500)) {
+          if (quietSince === null) quietSince = Date.now();
+          if (Date.now() - quietSince >= quietMs) {
+            reason = sawGrowth ? "stream_settled" : "page_settled";
+            break;
+          }
+        }
+      }
+      const copied = await sendTabMessage(run.tabId, { type: "UA_COPY_TEXT", scope: "auto", maxChars: 14000 }, 6000).catch(() => null);
+      res = {
+        ok: true,
+        verdict: "confirmed",
+        reason,
+        waitedMs: Date.now() - start,
+        chars: copied?.chars || 0,
+        preview: String(copied?.text || "").slice(0, 260),
+        text: copied?.text || "",
+        background: true,
+      };
+    } else {
+      res = await chrome.tabs.sendMessage(run.tabId, { type: "UA_WAIT_RESPONSE", timeoutMs, quietMs });
+    }
+    if (res?.ok && res.text) {
+      run.memory[saveKey] = res.text.slice(0, 14000);
+    }
+    run.statusMessage = "Working…";
+    post({ type: "state", state: "running", message: run.statusMessage });
+    return {
+      ok: Boolean(res?.ok),
+      verdict: res?.verdict || "confirmed",
+      reason: res?.reason,
+      waitedMs: res?.waitedMs,
+      savedKey: saveKey,
+      chars: res?.chars || 0,
+      preview: res?.preview || "",
+    };
+  }
+
+  if (tool === "page.googleLens") {
+    const saveKey = String(args.saveKey || "lensAnswer").trim() || "lensAnswer";
+    const closePanel = args.closePanel !== false;
+    run.statusMessage = "Locating region for Google Lens…";
+    post({ type: "state", state: "running", message: run.statusMessage });
+    const rectRes = await chrome.tabs
+      .sendMessage(run.tabId, {
+        type: "UA_COMPUTE_SCREEN_RECT",
+        elementId: args.elementId || "",
+        selector: args.selector || "",
+        textMatch: args.textMatch || "",
+        padding: Number(args.padding) || 24,
+      })
+      .catch(() => ({ ok: true, x1: 0, y1: 0, x2: 0, y2: 0 }));
+    const base = String(run.bridgeUrl || DEFAULT_BRIDGE_URL).replace(/\/+$/, "");
+    run.statusMessage = "Running Google Lens…";
+    post({ type: "state", state: "running", message: run.statusMessage });
+    // Temporarily hide in-tab overlay pill so it never sits over the Lens drag area
+    await chrome.tabs.sendMessage(run.tabId, { type: "UA_OVERLAY_STOP" }).catch(() => {});
+    let lensData = null;
+    try {
+      const res = await fetch(`${base}/os/google-lens`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          x1: rectRes?.x1 ?? 0,
+          y1: rectRes?.y1 ?? 0,
+          x2: rectRes?.x2 ?? 0,
+          y2: rectRes?.y2 ?? 0,
+          ...(rectRes?.safeX ? { safeX: rectRes.safeX } : {}),
+          ...(rectRes?.safeY ? { safeY: rectRes.safeY } : {}),
+          app: args.app || "",
+          timeoutMs: Number(args.timeoutMs) || 15000,
+          closePanel,
+          silentOverlay: true,
+        }),
+        signal: combineSignal(run.abortController?.signal, 45000),
+      });
+      lensData = await res.json().catch(() => null);
+      if (!res.ok || !lensData?.ok) {
+        return { ok: false, verdict: "error", error: lensData?.error || `Google Lens HTTP ${res.status}` };
+      }
+    } catch (err) {
+      if (run.abortController?.signal?.aborted) throw new Error("__STOPPED__");
+      return { ok: false, verdict: "error", error: err?.message || "Google Lens bridge request failed" };
+    } finally {
+      if (!run.stopped) {
+        await chrome.tabs.sendMessage(run.tabId, { type: "UA_OVERLAY_START", showVisuals }).catch(() => {});
+        run.statusMessage = "Working…";
+        post({ type: "state", state: "running", message: run.statusMessage });
+      }
+    }
+    if (lensData.answerText) {
+      run.memory[saveKey] = String(lensData.answerText).slice(0, 14000);
+    }
+    return {
+      ok: true,
+      verdict: "confirmed",
+      savedKey: saveKey,
+      activationMode: lensData.activationMode,
+      closeClicked: Boolean(lensData.closeClicked),
+      waitedMs: lensData.waitedMs,
+      chars: (lensData.answerText || "").length,
+      preview: String(lensData.answerText || "").slice(0, 260),
+    };
+  }
+
+  if (tool === "desktop.clickRef" || tool === "desktop.fillRef") {
+    const base = String(run.bridgeUrl || DEFAULT_BRIDGE_URL).replace(/\/+$/, "");
+    const op = tool === "desktop.clickRef" ? "clickRef" : "fillRef";
+    const ref = String(args.ref || args.elementId || "");
+    try {
+      const res = await fetch(`${base}/os/browser-act`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ op, ref, text: args.text, submit: Boolean(args.submit) }),
+        signal: combineSignal(run.abortController?.signal, 14000),
+      });
+      const data = await res.json().catch(() => null);
+      return { ok: Boolean(data?.ok), verdict: data?.ok ? "confirmed" : "error", ...(data || {}) };
+    } catch (err) {
+      if (run.abortController?.signal?.aborted) throw new Error("__STOPPED__");
+      return { ok: false, verdict: "error", error: err?.message || "Native browser action failed" };
+    }
+  }
+
+  if (tool === "tabs.open") {
+    const targetUrl = normalizeUrl(args.url);
+    if (!targetUrl) {
+      return { ok: false, verdict: "error", error: `Invalid URL for tabs.open: ${args.url}` };
+    }
+    const host = normalizedHost(targetUrl);
+    const destKey = destinationKey(targetUrl) || host;
+    // Reuse an already-opened helper tab for this destination so multi-tab runs never spawn duplicates
+    const existingId = destKey ? run.openedTabs.get(destKey) : null;
+    if (existingId) {
+      const alive = await chrome.tabs.get(existingId).catch(() => null);
+      if (alive?.id) {
+        await activateRunTab(run, alive.id, { transport, showVisuals, pushPrev: true });
+        return { ok: true, verdict: "confirmed", tabId: alive.id, url: alive.url || targetUrl, reusedTab: true };
+      }
+      run.openedTabs.delete(destKey);
+    }
+
+    // Cleanly remove takeover border from previous tab while keeping that tab OPEN untouched
+    const prevId = run.tabId;
+    await chrome.tabs.sendMessage(prevId, { type: "UA_OVERLAY_STOP" }).catch(() => {});
+    if (run.cdpAttached) {
+      await chrome.debugger.detach({ tabId: prevId }).catch(() => {});
+      run.cdpAttached = false;
+    }
+    run.tabStack.push(prevId);
+    const created = await chrome.tabs.create({ url: targetUrl, active: args.active !== false });
+    if (!created?.id) return { ok: false, verdict: "error", error: "Failed to open new tab" };
+    await ensureAgateTabGroup(created.id).catch(() => {});
+    run.tabId = created.id;
+    if (destKey) run.openedTabs.set(destKey, created.id);
+    await waitForTabReady(run.tabId, 10000, targetUrl);
+    const ready = await ensureContentScript(run.tabId, targetUrl).catch(() => ({ restricted: true }));
+    if (!ready.restricted) {
+      await chrome.tabs.sendMessage(run.tabId, { type: "UA_OVERLAY_START", showVisuals }).catch(() => {});
+    }
+    if (transport === "cdp" && !ready.restricted) {
+      try {
+        await chrome.debugger.attach({ tabId: run.tabId }, "1.3");
+        run.cdpAttached = true;
+      } catch {
+        run.cdpAttached = false;
+      }
+    }
+    run.statusMessage = `Working on ${host || targetUrl}…`;
+    post({ type: "tab", title: created.title || targetUrl, url: created.url || targetUrl });
+    post({ type: "state", state: "running", message: run.statusMessage });
+    return { ok: true, verdict: "confirmed", tabId: created.id, url: targetUrl, openedNewTab: true };
+  }
+
+  if (tool === "tabs.list") {
+    const tabs = await chrome.tabs.query({ currentWindow: true });
+    return {
+      ok: true,
+      verdict: "confirmed",
+      originTabId: run.originTabId,
+      currentTabId: run.tabId,
+      tabs: tabs.map((t) => ({ tabId: t.id, title: t.title, url: t.url, active: t.active })),
+    };
+  }
+
+  if (tool === "tabs.back") {
+    let targetId = null;
+    while (run.tabStack.length > 0) {
+      const cand = run.tabStack.pop();
+      if (cand && cand !== run.tabId) {
+        const alive = await chrome.tabs.get(cand).catch(() => null);
+        if (alive?.id) {
+          targetId = alive.id;
+          break;
+        }
+      }
+    }
+    if (!targetId && run.originTabId && run.originTabId !== run.tabId) {
+      targetId = run.originTabId;
+    }
+    if (!targetId) return { ok: false, verdict: "error", error: "No previous tab available to switch back to." };
+    const switched = await activateRunTab(run, targetId, { transport, showVisuals, pushPrev: false });
+    return { ok: true, verdict: "confirmed", tabId: targetId, url: switched?.url || "", title: switched?.title || "" };
+  }
+
+  if (tool === "tabs.switch") {
+    const nextId = Number(args.tabId);
+    if (!nextId) return { ok: false, verdict: "error", error: "Missing tabId for tabs.switch" };
+    const switched = await activateRunTab(run, nextId, { transport, showVisuals, pushPrev: true });
+    return { ok: true, verdict: "confirmed", tabId: nextId, url: switched?.url || "", title: switched?.title || "" };
+  }
+
+  if (tool === "page.navigate") {
+    const targetUrl = normalizeUrl(args.url);
+    if (!targetUrl) {
+      return { ok: false, verdict: "error", error: `Invalid URL: ${args.url}` };
+    }
+    await chrome.tabs.update(run.tabId, { url: targetUrl });
+    await waitForTabReady(run.tabId, 10000, targetUrl);
+    const ready = await ensureContentScript(run.tabId, targetUrl).catch(() => ({ restricted: true }));
+    if (!ready.restricted) {
+      await chrome.tabs.sendMessage(run.tabId, { type: "UA_OVERLAY_START", showVisuals }).catch(() => {});
+    }
+    return { ok: true, verdict: "confirmed", url: ready.tab?.url || targetUrl };
+  }
+
+  if (tool === "page.wait") {
+    const ms = Math.max(100, Math.min(15000, Number(args.ms) || 800));
+    await new Promise((r) => setTimeout(r, ms));
+    return { ok: true, verdict: "confirmed", waitedMs: ms };
+  }
+
+  // Hard runtime no-submit safety guard on the origin tab (e.g. "do not submit the test")
+  if (run.noSubmit && run.tabId === run.originTabId) {
+    if (tool === "page.click" && args.elementId) {
+      const meta = await chrome.tabs.sendMessage(run.tabId, { type: "UA_INSPECT_ELEMENT", elementId: args.elementId }).catch(() => null);
+      const hay = `${meta?.label || ""} ${meta?.text || ""}`.toLowerCase();
+      if (meta?.type === "submit" || /\b(submit|finish\s+test|finish\s+quiz|turn\s+in|hand\s+in|submit\s+test|submit\s+form)\b/i.test(hay)) {
+        return {
+          ok: true,
+          verdict: "blocked_no_submit",
+          blocked: true,
+          message: `Skipped clicking "${meta?.text || meta?.label || args.elementId}" because user asked NOT to submit.`,
+        };
+      }
+    }
+    if (tool === "page.type" && args.submit) {
+      action = { tool, args: { ...args, submit: false } };
+    }
+  }
+
+  // Fallback to silent native UIA/screen actions if a restricted page (edge://, Copilot) or @dN UIA ref is targeted
+  if (/^@?d\d+$/i.test(String(args.elementId || ""))) {
+    const base = String(run.bridgeUrl || DEFAULT_BRIDGE_URL).replace(/\/+$/, "");
+    const op = tool === "page.type" ? "fillRef" : "clickRef";
+    const res = await fetch(`${base}/os/browser-act`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ op, ref: String(args.elementId), text: args.text, submit: Boolean(args.submit) }),
+      signal: combineSignal(run.abortController?.signal, 14000),
+    });
+    const data = await res.json().catch(() => null);
+    return { ok: Boolean(data?.ok), verdict: data?.ok ? "confirmed" : "error", ...(data || {}) };
+  }
+
+  try {
+    return await (run.cdpAttached && transport === "cdp"
+      ? executeCdpAction(run.tabId, action)
+      : sendTabMessage(run.tabId, { type: "UA_ACT", action }, 10000));
+  } catch (err) {
+    // Auto-recover if the content script was not yet injected (e.g. immediately after navigating from edge://newtab)
+    if (/Receiving end does not exist|Could not establish connection/i.test(err?.message || "")) {
+      const retryReady = await ensureContentScript(run.tabId).catch(() => ({ restricted: true }));
+      if (!retryReady.restricted) {
+        return await sendTabMessage(run.tabId, { type: "UA_ACT", action }, 10000);
+      }
+      return {
+        ok: false,
+        verdict: "restricted",
+        error: "This tab is a browser internal/new-tab page. Use page.navigate({ url }) or tabs.open({ url }) with a full https:// URL first.",
+      };
+    }
+    if (tool === "page.clickAt" || tool === "page.typeAt" || tool === "page.press") {
+      const base = String(run.bridgeUrl || DEFAULT_BRIDGE_URL).replace(/\/+$/, "");
+      const op = tool === "page.clickAt" ? "click" : tool === "page.typeAt" ? "typeAt" : "key";
+      const res = await fetch(`${base}/os/browser-act`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ op, x: args.x, y: args.y, text: args.text, key: args.key, submit: Boolean(args.submit) }),
+        signal: combineSignal(run.abortController?.signal, 14000),
+      });
+      const data = await res.json().catch(() => null);
+      return { ok: Boolean(data?.ok), verdict: data?.ok ? "confirmed" : "error", ...(data || {}) };
+    }
+    throw err;
+  }
+}
+
+async function runExtensionTask({
+  task,
+  provider: reqProvider,
+  model: reqModel,
+  effort: reqEffort,
+  attachments = [],
+  transport = "fast-dom",
+  showVisuals = true,
+  autoHighlight = false,
+}) {
+  const settings = await chrome.storage.local.get([
+    "bridgeUrl",
+    "acpUrl",
+    "provider",
+    "model",
+    "acpModel",
+    "effort",
+    "maxSteps",
+    "daemonUrl",
+    "daemonToken",
+    "autoHighlight",
+  ]);
+  const bridgeUrl = (settings.bridgeUrl || settings.acpUrl || DEFAULT_BRIDGE_URL).trim() || DEFAULT_BRIDGE_URL;
+  const provider = reqProvider || settings.provider || DEFAULT_PROVIDER;
+  const model = reqModel || settings.model || settings.acpModel || DEFAULT_MODEL;
+  const effort = reqEffort || settings.effort || DEFAULT_EFFORT;
+  const shouldHighlight = typeof settings.autoHighlight === "boolean" ? settings.autoHighlight : autoHighlight;
+
+  if (settings.daemonUrl && /^(os:|\/daemon\b)/i.test(task.trim())) {
+    try {
+      const { elapsed, result } = await runViaDaemon({
+        daemonUrl: settings.daemonUrl,
+        daemonToken: settings.daemonToken || "",
+        task: task.replace(/^\/daemon\s*/i, ""),
+      });
+      post({
+        type: "done",
+        summary: `Local daemon responded: ${JSON.stringify(result).slice(0, 260)}`,
+        totalMs: elapsed,
+      });
+    } catch (err) {
+      post({ type: "error", error: `Local daemon error: ${err.message}` });
+    }
+    return;
+  }
+
+  const tab = await getActiveTab();
+  if (!tab?.id) {
+    post({ type: "error", error: "No active browser tab found." });
+    return;
+  }
+
+  const runStart = performance.now();
+  const intent = classifyIntent(task, tab.url || "");
+
+  if (intent.kind === "clear_highlights") {
+    try {
+      const ready = await ensureContentScript(tab.id);
+      if (ready.restricted) {
+        post({ type: "done", summary: "Nothing to clear — this is a blank browser tab.", totalMs: Math.round(performance.now() - runStart) });
+        return;
+      }
+      await chrome.tabs.sendMessage(tab.id, { type: "UA_CLEAR_HIGHLIGHTS" });
+      post({ type: "done", summary: "Cleared all on-screen highlights.", totalMs: Math.round(performance.now() - runStart) });
+    } catch (err) {
+      post({ type: "error", error: err.message });
+    }
+    return;
+  }
+
+  if (intent.kind === "highlight") {
+    try {
+      const ready = await ensureContentScript(tab.id);
+      if (ready.restricted) {
+        post({
+          type: "done",
+          summary: "This tab is blank, so there is nothing to highlight yet. Ask me to open a website first, e.g. \"Open chatgpt.com\".",
+          totalMs: Math.round(performance.now() - runStart),
+        });
+        return;
+      }
+      const t0 = performance.now();
+      const hl = await chrome.tabs.sendMessage(tab.id, {
+        type: "UA_HIGHLIGHT",
+        mode: intent.mode,
+        query: intent.query,
+      });
+      const ms = Math.round(performance.now() - t0);
+      post({
+        type: "observation",
+        step: 1,
+        observeMs: ms,
+        elementCount: hl?.count || 0,
+        detail: `Highlighted ${hl?.count || 0} visible items on ${tab.url}`,
+      });
+      const summary =
+        hl?.count > 0
+          ? `Highlighted ${hl.count} item${hl.count === 1 ? "" : "s"} on screen${intent.query ? ` matching "${intent.query}"` : ""}.\n\n${(hl.matched || []).map((m) => `• ${m.badge ? `${m.badge} ` : ""}${m.label}`).join("\n")}`
+          : `No visible items matched "${intent.query}" on this page.`;
+      post({ type: "done", summary, totalMs: Math.round(performance.now() - runStart) });
+    } catch (err) {
+      post({ type: "error", error: err.message });
+    }
+    return;
+  }
+
+  if (intent.kind === "copy_page") {
+    try {
+      const tabUrl = String(tab.url || "");
+      const isPdfUrl = /\.pdf(?:[?#]|$)/i.test(tabUrl);
+      const ready = await ensureContentScript(tab.id).catch(() => ({ restricted: true, tab }));
+      let copiedText = "";
+      let clipboardOk = false;
+      if (isPdfUrl) {
+        const pdf = await inspectOpenPdfOnBridge(bridgeUrl, tabUrl);
+        if (pdf?.ok && pdf.text) copiedText = pdf.text;
+      }
+      if (!copiedText && !ready.restricted) {
+        const res = await sendTabMessage(tab.id, { type: "UA_COPY_TEXT", scope: "page", maxChars: 20000, toClipboard: true }, 8000);
+        if (res?.ok) {
+          copiedText = res.text || "";
+          clipboardOk = Boolean(res.clipboardOk);
+        }
+      }
+      if (!copiedText) {
+        post({ type: "done", summary: "Could not read any text from this tab.", totalMs: Math.round(performance.now() - runStart) });
+        return;
+      }
+      const status = clipboardOk ? "Copied to clipboard (copy restrictions bypassed)" : "Extracted full page content";
+      post({
+        type: "done",
+        summary: `${status} — **${copiedText.length.toLocaleString()} characters**:\n\n${copiedText.slice(0, 3500)}${copiedText.length > 3500 ? "\n\n…(truncated in preview; full text copied)" : ""}`,
+        totalMs: Math.round(performance.now() - runStart),
+      });
+    } catch (err) {
+      post({ type: "error", error: err.message });
+    }
+    return;
+  }
+
+  if (intent.kind === "qa") {
+    try {
+      const tRead = performance.now();
+      const tabUrl = String(tab.url || "");
+      const isPdfUrl = /\.pdf(?:[?#]|$)/i.test(tabUrl);
+      const ready = await ensureContentScript(tab.id).catch(() => ({ restricted: true, tab }));
+
+      // Capture live visual viewport screenshot (best-effort) so Q&A sees messages, images & PDFs on screen!
+      let screenshotBase64 = "";
+      if (tab.active && typeof tab.windowId === "number") {
+        try {
+          const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "jpeg", quality: 70 });
+          const m = String(dataUrl || "").match(/^data:image\/jpeg;base64,(.+)$/);
+          if (m) screenshotBase64 = m[1];
+        } catch {
+          /* continue with DOM/PDF text */
+        }
+      }
+
+      let page = {
+        url: tabUrl,
+        title: tab.title || "Current tab",
+        selection: "",
+        headings: [],
+        paragraphs: [],
+        elementCount: 0,
+        text: "",
+      };
+
+      if (!ready.restricted) {
+        const readRes = await chrome.tabs.sendMessage(tab.id, { type: "UA_READ_PAGE" }).catch(() => null);
+        if (readRes?.page) page = readRes.page;
+      }
+
+      // Open PDF intelligence: fetch exact page count + per-page text even on local file:/// PDFs or Chrome's PDF viewer!
+      const pdfTargetUrl = page.pdfUrl || (isPdfUrl ? tabUrl : "");
+      if (pdfTargetUrl) {
+        const pdfInfo = await inspectOpenPdfOnBridge(bridgeUrl, pdfTargetUrl);
+        if (pdfInfo?.ok) {
+          page.isPdf = true;
+          page.pdfInfo = pdfInfo;
+          if (pdfInfo.text && (!page.text || page.text.length < 120)) {
+            page.text = pdfInfo.text;
+          }
+        }
+      }
+
+      // YouTube Video Transcript & Chapter intelligence (works on open video tab OR pasted YouTube URL!)
+      const pastedYtMatch = String(task || "").match(
+        /https?:\/\/(?:www\.|m\.)?(?:youtube\.com\/(?:watch\?[^\s)]+|shorts\/[a-zA-Z0-9_-]{11}|live\/[a-zA-Z0-9_-]{11})|youtu\.be\/[a-zA-Z0-9_-]{11})/i,
+      );
+      const isTabYtVideo = /(?:youtube\.com\/(?:watch\?[^\s#]*\bv=|shorts\/|live\/)|youtu\.be\/)/i.test(tabUrl);
+      const ytTargetUrl = pastedYtMatch ? pastedYtMatch[0].replace(/[.,!?;:]+$/, "") : isTabYtVideo ? tabUrl : "";
+      if (ytTargetUrl) {
+        const ytInfo = await inspectYouTubeOnBridge(bridgeUrl, ytTargetUrl);
+        if (ytInfo?.ok) {
+          page.youtubeInfo = ytInfo;
+          if (!page.title && ytInfo.title) page.title = ytInfo.title;
+        }
+      }
+
+      if (ready.restricted && !page.pdfInfo && !page.youtubeInfo && !screenshotBase64 && !attachments.length) {
+        const isFile = /^file:/i.test(ready.tab?.url || "");
+        post({
+          type: "done",
+          summary: isFile
+            ? 'Chrome blocks extension access to local file:// pages by default. Enable "Allow access to file URLs" in extension details (or open a PDF/website).'
+            : "This is a blank or browser-protected tab, so there is no page content to read yet. " +
+              'Tell me where to go, for example "Open chatgpt.com" or "Go to wikipedia.org".',
+          totalMs: Math.round(performance.now() - runStart),
+        });
+        return;
+      }
+
+      const readMs = Math.round(performance.now() - tRead);
+      post({
+        type: "observation",
+        step: 1,
+        observeMs: readMs,
+        elementCount: page.elementCount || 0,
+        detail: [
+          `URL: ${page.url}`,
+          `Title: ${page.title}`,
+          page.youtubeInfo
+            ? `YouTube transcript: ${page.youtubeInfo.chars || 0} chars (${page.youtubeInfo.captionLang || "metadata"})${page.youtubeInfo.chapters?.length ? ` · ${page.youtubeInfo.chapters.length} chapters` : ""}`
+            : page.pdfInfo
+              ? `PDF pages: ${page.pdfInfo.pageCount}`
+              : `Interactive elements: ${page.elementCount || 0}`,
+          screenshotBase64 ? "Visual screen attached" : "",
+        ]
+          .filter(Boolean)
+          .join("\n"),
+      });
+      // Keep Q&A clean: never spam element highlight boxes over the page during summarization/questions
+      const tAns = performance.now();
+      const ans = await answerPageQuestion({
+        bridgeUrl,
+        provider,
+        model,
+        effort,
+        task,
+        page,
+        attachments,
+        screenshotBase64,
+      });
+      post({
+        type: "decision",
+        step: 1,
+        decideMs: Math.round(performance.now() - tAns),
+        thought: `Answered via ${ans.model}`,
+        detail: `Provider/Model: ${ans.model}\nReasoning: ${effort}\nQuestion: ${task}`,
+      });
+      post({ type: "done", summary: ans.text, totalMs: Math.round(performance.now() - runStart) });
+    } catch (err) {
+      post({ type: "error", error: err.message });
+    }
+    return;
+  }
+
+  const noSubmit = /\b(?:do\s+not|don'?t|never|without)\s+(?:submit|send|finish|turn\s+in)\b/i.test(task);
+  const run = {
+    tabId: tab.id,
+    originTabId: tab.id,
+    tabTitle: tab.title || "Tab",
+    tabUrl: tab.url || "",
+    task,
+    attachments: Array.isArray(attachments) ? attachments : [],
+    steeringUpdates: [],
+    startedAt: Date.now(),
+    events: [],
+    bridgeUrl,
+    tabStack: [],
+    openedTabs: new Map(),
+    memory: {},
+    noSubmit,
+    showVisuals,
+    statusMessage: "Working…",
+    stopped: false,
+    stopEmitted: false,
+    paused: false,
+    cdpAttached: false,
+    abortController: new AbortController(),
+    resumeWaiters: [],
+  };
+  currentRun = run;
+
+  const emitRunEvent = (ev) => {
+    if (ev.type === "observation" || ev.type === "decision" || ev.type === "action") {
+      if (run.events.length < 60) run.events.push(ev);
+    }
+    post(ev);
+  };
+
+  const checkpoint = async () => {
+    if (run.stopped) throw new Error("__STOPPED__");
+    if (run.paused) await new Promise((r) => run.resumeWaiters.push(r));
+    if (run.stopped) throw new Error("__STOPPED__");
+  };
+
+  // Goal mode by default: 0 (Unlimited) — also migrate legacy 15/20/25 defaults to Infinity
+  const rawLimit = settings.maxSteps === undefined || settings.maxSteps === null ? 0 : Number(settings.maxSteps);
+  const maxSteps = Number.isFinite(rawLimit) && rawLimit > 0 && rawLimit !== 15 && rawLimit !== 20 && rawLimit !== 25 ? rawLimit : Infinity;
+  const history = [];
+  let prevFingerprint = null;
+  let consecutiveNoops = 0;
+  let lastNavigatedUrl = "";
+  let completedCleanly = false;
+  // Keep MV3 Service Worker alive during long background runs when the user switches to another app!
+  const swKeepalive = setInterval(() => {
+    try {
+      chrome.runtime.getPlatformInfo?.(() => {
+        void chrome.runtime.lastError;
+      });
+    } catch {
+      /* ignore */
+    }
+  }, 18000);
+
+  try {
+    let ready = await ensureContentScript(run.tabId);
+    if (!ready.restricted) {
+      await chrome.tabs.sendMessage(run.tabId, { type: "UA_OVERLAY_START", showVisuals }).catch(() => {});
+    }
+
+    // Navigation fast path:
+    // - For pure navigation tasks ("open x.com", "go to wikipedia.org in a new tab"),
+    //   execute once immediately on ANY tab (blank or normal) and finish cleanly so
+    //   an LLM loop never opens the same site twice.
+    // - For multi-step tasks starting on a blank/restricted tab, navigate first and
+    //   record it in history before entering the observe/decide loop.
+    const nav = parseNavigationIntent(task);
+    const pureNav = nav ? isPureNavigationTask(task) : false;
+    if (nav && (pureNav || ready.restricted)) {
+      const tNav = performance.now();
+      const navAction = nav.wantsNewTab
+        ? { tool: "tabs.open", args: { url: nav.url } }
+        : { tool: "page.navigate", args: { url: nav.url } };
+      try {
+        const result = await executeBrowserAction(run, navAction, { transport, showVisuals });
+        history.push({ step: 0, tool: navAction.tool, args: navAction.args, verdict: result?.verdict || "error" });
+        post({
+          type: "decision",
+          step: 1,
+          decideMs: Math.round(performance.now() - tNav),
+          thought: `${nav.wantsNewTab ? "Opened a new tab at" : "Navigated to"} ${nav.url}`,
+          detail: `Navigation fast path\nURL: ${nav.url}`,
+        });
+        if (!result?.ok) {
+          post({ type: "error", error: result?.error || `Could not open ${nav.url}` });
+          return;
+        }
+        lastNavigatedUrl = nav.url;
+        if (pureNav) {
+          ready = await ensureContentScript(run.tabId).catch(() => ({ restricted: true }));
+          if (!ready.restricted) {
+            await chrome.tabs.sendMessage(run.tabId, { type: "UA_OVERLAY_STATE", state: "done", message: "Task complete" }).catch(() => {});
+          }
+          post({
+            type: "done",
+            summary: `${nav.wantsNewTab ? "Opened a new tab at" : "Opened"} ${nav.url}.`,
+            totalMs: Math.round(performance.now() - runStart),
+          });
+          return;
+        }
+      } catch (err) {
+        post({ type: "error", error: err.message });
+        return;
+      }
+      ready = await ensureContentScript(run.tabId);
+    }
+
+    if (transport === "cdp" && !ready.restricted) {
+      try {
+        await chrome.debugger.attach({ tabId: run.tabId }, "1.3");
+        run.cdpAttached = true;
+      } catch {
+        run.cdpAttached = false;
+      }
+    }
+
+    for (let step = 1; step <= maxSteps && !run.stopped; step++) {
+      await checkpoint();
+      ready = await ensureContentScript(run.tabId);
+      if (!ready.restricted && !run.paused && !run.stopped) {
+        await chrome.tabs.sendMessage(run.tabId, { type: "UA_OVERLAY_START", showVisuals }).catch(() => {});
+      }
+      const tObs = performance.now();
+      let obs;
+      let screenshotBase64 = "";
+      if (ready.restricted) {
+        obs = await restrictedObservation(run.tabId);
+      } else {
+        try {
+          obs = (await sendTabMessage(run.tabId, { type: "UA_OBSERVE" }, 7000)).observation;
+        } catch {
+          // The tab may have navigated to a browser-internal page mid-run.
+          obs = await restrictedObservation(run.tabId);
+        }
+      }
+      // On non-HTML/canvas/PDF pages with 0 elements, enrich with screenshot + silent Windows UIA.
+      // Skip slow UIA on blank/newtab pages (edge://newtab, chrome://newtab, about:blank) so the
+      // model navigates immediately instead of reasoning over 55 browser toolbar buttons!
+      const isBlankNewTab = /^(?:about:blank|(?:edge|chrome|brave|opera|vivaldi):\/\/(?:newtab|startpage|blank)\/?)/i.test(String(obs?.url || ""));
+      if (!isBlankNewTab && (ready.restricted || !obs?.elements?.length)) {
+        const enriched = await enrichNonInteractiveObservation(run, obs);
+        obs = enriched.obs;
+        screenshotBase64 = enriched.screenshotBase64;
+      }
+      // Also attach YouTube transcript/chapters on step 1 if an act-mode prompt runs on a YouTube video tab
+      if (step === 1 && !run._ytEnriched && /(?:youtube\.com\/(?:watch\?[^\s#]*\bv=|shorts\/|live\/)|youtu\.be\/)/i.test(String(obs?.url || ""))) {
+        run._ytEnriched = true;
+        const ytInfo = await inspectYouTubeOnBridge(bridgeUrl, obs.url).catch(() => null);
+        if (ytInfo?.ok) {
+          const ytBlock = [
+            `YOUTUBE VIDEO: title="${ytInfo.title || ""}" | channel="${ytInfo.channel || ""}" | duration=${ytInfo.durationText || "unknown"}`,
+            ytInfo.chapters?.length ? `CHAPTERS:\n${ytInfo.chapters.map((c) => `- ${c.time} ${c.title}`).join("\n")}` : "",
+            ytInfo.transcript
+              ? `TIMESTAMPED TRANSCRIPT:\n${String(ytInfo.transcript).slice(0, 10000)}`
+              : ytInfo.description
+                ? `VIDEO DESCRIPTION (no captions track):\n${String(ytInfo.description).slice(0, 2000)}`
+                : "",
+          ]
+            .filter(Boolean)
+            .join("\n\n");
+          obs = { ...obs, text: `${ytBlock}\n\n${obs.text || ""}`.slice(0, 14000) };
+        }
+      }
+      const observeMs = Math.round(performance.now() - tObs);
+
+      const fingerprint = computeObsFingerprint(obs);
+      if (prevFingerprint !== null && fingerprint === prevFingerprint && history.length > 0) {
+        consecutiveNoops += 1;
+        history[history.length - 1].verdict = `suspected_noop(x${consecutiveNoops})`;
+      } else {
+        consecutiveNoops = 0;
+      }
+      prevFingerprint = fingerprint;
+
+      emitRunEvent({
+        type: "observation",
+        step,
+        observeMs,
+        elementCount: obs.elements.length,
+        detail: `URL: ${obs.url}\nTitle: ${obs.title}\nInteractive elements: ${obs.elements.length}${obs.handoff?.required ? `\nHandoff: ${obs.handoff.kind}` : ""}${obs.meta?.uiaFallback ? "\nFallback: Visual screenshot + silent Windows Accessibility" : ""}`,
+      });
+
+      // Human handoff: pause cleanly on Cloudflare/CAPTCHA/2FA instead of looping!
+      if (obs.handoff?.required && !run.stopped) {
+        run.paused = true;
+        run.statusMessage = `Waiting for you (${obs.handoff.kind})…`;
+        post({ type: "state", state: "paused", message: obs.handoff.reason || run.statusMessage });
+        await chrome.tabs
+          .sendMessage(run.tabId, {
+            type: "UA_OVERLAY_STATE",
+            state: "paused",
+            message: `Your turn (${obs.handoff.kind})`,
+          })
+          .catch(() => {});
+        await checkpoint();
+        continue;
+      }
+
+      const openTabs = await chrome.tabs
+        .query({ currentWindow: true })
+        .then((tabs) => tabs.map((t) => ({ tabId: t.id, title: t.title, url: t.url, active: t.id === run.tabId })))
+        .catch(() => []);
+
+      const steeringBeforeDecide = run.steeringUpdates.length;
+      const effectiveTask = run.steeringUpdates.length
+        ? `${task}\n\nUPDATED USER GOAL / LIVE STEERING INSTRUCTIONS (HIGHEST PRIORITY — override earlier goal if changed, follow immediately):\n${run.steeringUpdates.map((u, idx) => `${idx + 1}. ${u}`).join("\n")}`
+        : task;
+
+      await checkpoint();
+      const { decideMs, decision, provider: usedProvider, model: usedModel, effort: usedEffort, prunedElements, totalElements } =
+        await decideWithBridge({
+          bridgeUrl,
+          provider,
+          model,
+          effort,
+          task: effectiveTask,
+          obs,
+          history,
+          attachments,
+          memory: run.memory,
+          tabContext: { currentTabId: run.tabId, originTabId: run.originTabId, openTabs },
+          noSubmit: run.noSubmit,
+          screenshotBase64,
+          step,
+          signal: run.abortController.signal,
+        });
+      await checkpoint();
+
+      // If the user sent a live steering update WHILE this step was deciding,
+      // discard any stale done:true or stale actions and re-plan immediately with the updated goal!
+      if (run.steeringUpdates.length > steeringBeforeDecide) {
+        continue;
+      }
+
+      const decisionDetail = [
+        `Provider: ${usedProvider} · Model: ${usedModel} · Reasoning: ${usedEffort}`,
+        totalElements ? `Context: ${prunedElements ?? totalElements}/${totalElements} controls` : "",
+        attachments.length ? `Uploaded files in context: ${attachments.map((a) => a.name).join(", ")}` : "",
+        decision.thought ? `Thought:\n${decision.thought}` : "",
+        decision.actions?.length ? `Planned actions:\n${JSON.stringify(decision.actions, null, 2)}` : "",
+      ]
+        .filter(Boolean)
+        .join("\n\n");
+
+      emitRunEvent({
+        type: "decision",
+        step,
+        decideMs,
+        thought: decision.thought || (decision.done ? "Completed task" : "Planned next step"),
+        detail: decisionDetail,
+      });
+
+      if (decision.done) {
+        completedCleanly = true;
+        const totalMs = Math.round(performance.now() - runStart);
+        const doneTabId = run.tabId;
+        await chrome.tabs.sendMessage(doneTabId, { type: "UA_OVERLAY_STATE", state: "done", message: "Task complete" }).catch(() => {});
+        // Service-Worker guaranteed cleanup after 600ms (even if the tab is backgrounded where renderer timers throttle!)
+        setTimeout(() => {
+          if (!currentRun || currentRun.tabId !== doneTabId) {
+            chrome.tabs.sendMessage(doneTabId, { type: "UA_OVERLAY_STOP" }).catch(() => {});
+          }
+        }, 600);
+        post({ type: "done", summary: decision.summary, totalMs });
+        return;
+      }
+
+      for (const action of decision.actions || []) {
+        await checkpoint();
+        if (run.steeringUpdates.length > steeringBeforeDecide) break;
+        const tAct = performance.now();
+        let result;
+        const isNavTool = action.tool === "page.navigate" || action.tool === "tabs.open";
+        if (isNavTool && isDuplicateNav(action.tool, action.args?.url, obs?.url, lastNavigatedUrl)) {
+          // Guard against models re-opening the exact same destination we are already on.
+          result = { ok: true, verdict: "confirmed", url: obs?.url || action.args?.url, skippedDuplicate: true };
+        } else {
+          result = await executeBrowserAction(run, action, { transport, showVisuals });
+          if (run.stopped) throw new Error("__STOPPED__");
+          if (isNavTool && result?.ok) {
+            lastNavigatedUrl = result.url || action.args?.url || "";
+          } else if (action.tool === "tabs.switch" || action.tool === "tabs.back") {
+            lastNavigatedUrl = result?.url || "";
+          }
+        }
+        if (run.stopped) throw new Error("__STOPPED__");
+        const actionMs = Math.round(performance.now() - tAct);
+        history.push({ step, tool: action.tool, args: action.args, verdict: result.verdict || "error" });
+        emitRunEvent({
+          type: "action",
+          step,
+          tool: action.tool,
+          label: action.args?.elementId ? `@${action.args.elementId}` : action.args?.url || action.args?.key || "",
+          actionMs,
+          ok: result.ok,
+          verdict: result.verdict,
+          detail: `Tool: ${action.tool}\nArgs: ${JSON.stringify(action.args || {}, null, 2)}\nResult: ${JSON.stringify(result, null, 2)}`,
+        });
+        if (!result.ok) break;
+        if (action.tool === "page.click" || action.tool === "page.press" || action.args?.submit || isNavTool) {
+          const beforeUrl = obs?.url || "";
+          const tabInfo = await chrome.tabs.get(run.tabId).catch(() => null);
+          if (tabInfo?.active) {
+            await sendTabMessage(run.tabId, { type: "UA_WAIT_SETTLE", quietMs: 120, maxMs: 650 }, 1500).catch(async () => {
+              await new Promise((r) => setTimeout(r, 180));
+            });
+          } else {
+            // Background tab: settle directly inside the Service Worker so Chrome's background
+            // tab renderer timer throttling never stalls multi-step background execution.
+            await new Promise((r) => setTimeout(r, 180));
+          }
+          if (run.stopped) throw new Error("__STOPPED__");
+          const afterTab = await chrome.tabs.get(run.tabId).catch(() => null);
+          // Always stop the current batch on submit or navigation so a trailing batched click
+          // (e.g. clicking Search right after page.type({ submit: true })) never double-submits an empty form!
+          if (action.args?.submit || isNavTool || (afterTab?.url && beforeUrl && afterTab.url !== beforeUrl)) {
+            if (afterTab?.status === "loading" || afterTab?.pendingUrl) {
+              await waitForTabReady(run.tabId, 8000, afterTab.pendingUrl || "").catch(() => {});
+            }
+            break;
+          }
+        }
+      }
+    }
+
+    if (run.stopped) throw new Error("__STOPPED__");
+    await chrome.tabs.sendMessage(run.tabId, { type: "UA_OVERLAY_STOP" }).catch(() => {});
+    post({ type: "error", error: `Reached step limit (${maxSteps}).` });
+  } catch (err) {
+    const isStillOwner = !currentRun || currentRun === run;
+    if (err.message === "__STOPPED__" || run.stopped) {
+      if (isStillOwner) {
+        await chrome.tabs.sendMessage(run.tabId, { type: "UA_OVERLAY_STOP" }).catch(() => {});
+      }
+      if (!run.stopEmitted) {
+        run.stopEmitted = true;
+        post({ type: "stopped", reason: "Stopped by user" });
+      }
+    } else {
+      if (isStillOwner) {
+        await chrome.tabs.sendMessage(run.tabId, { type: "UA_OVERLAY_STOP" }).catch(() => {});
+      }
+      post({ type: "error", error: err.message });
+    }
+  } finally {
+    clearInterval(swKeepalive);
+    const isStillOwner = !currentRun || currentRun === run;
+    if (!completedCleanly && isStillOwner) {
+      const touched = new Set([run.tabId, run.originTabId, ...run.tabStack, ...run.openedTabs.values()]);
+      for (const tid of touched) {
+        if (tid) chrome.tabs.sendMessage(tid, { type: "UA_OVERLAY_STOP" }).catch(() => {});
+      }
+    }
+    if (run.cdpAttached && isStillOwner) {
+      await chrome.debugger.detach({ tabId: run.tabId }).catch(() => {});
+    }
+    if (currentRun === run) currentRun = null;
+    // Only pre-warm a fresh ACP session if a newer run hasn't already taken over!
+    if (isStillOwner) {
+      void resetBridgeSession(bridgeUrl, provider, model).catch(() => {});
+    }
+  }
+}
+
+function togglePause() {
+  if (!currentRun || currentRun.stopped) {
+    post({ type: "state", state: "idle", message: "Idle" });
+    return { ok: true, active: false, paused: false };
+  }
+  currentRun.paused = !currentRun.paused;
+  const state = currentRun.paused ? "paused" : "running";
+  currentRun.statusMessage = currentRun.paused ? "Paused" : "Working…";
+  post({ type: "state", state, message: currentRun.statusMessage });
+  chrome.tabs.sendMessage(currentRun.tabId, {
+    type: "UA_OVERLAY_STATE",
+    state: currentRun.paused ? "paused" : "working",
+    message: currentRun.paused ? "Paused" : "Agate is taking over",
+  }).catch(() => {});
+  if (!currentRun.paused) {
+    const waiters = currentRun.resumeWaiters.splice(0);
+    for (const r of waiters) r();
+  }
+  return { ok: true, active: true, paused: currentRun.paused };
+}
+
+function stopRun(senderTabId = null, stopReason = "Stopped by user") {
+  // Always clear any relay-mounted overlays too so Stop dismisses every pill cleanly
+  for (const [tid, timer] of relayOverlayTimers.entries()) {
+    clearTimeout(timer);
+    relayOverlayTimers.delete(tid);
+    chrome.tabs.sendMessage(tid, { type: "UA_OVERLAY_STOP" }).catch(() => {});
+  }
+  const active = currentRun;
+  if (!active) {
+    if (senderTabId) chrome.tabs.sendMessage(senderTabId, { type: "UA_OVERLAY_STOP" }).catch(() => {});
+    getActiveTab().then((tab) => {
+      if (tab?.id) chrome.tabs.sendMessage(tab.id, { type: "UA_OVERLAY_STOP" }).catch(() => {});
+    }).catch(() => {});
+    post({ type: "stopped", reason: stopReason });
+    return { ok: true, stopped: true, hadActiveRun: false };
+  }
+  active.stopped = true;
+  active.paused = false;
+  try { active.abortController?.abort(); } catch { /* ignore */ }
+  const waiters = active.resumeWaiters.splice(0);
+  for (const r of waiters) r();
+  const touched = new Set([active.tabId, active.originTabId, senderTabId, ...active.tabStack, ...active.openedTabs.values()]);
+  for (const tid of touched) {
+    if (tid) chrome.tabs.sendMessage(tid, { type: "UA_OVERLAY_STOP" }).catch(() => {});
+  }
+  if (active.cdpAttached) {
+    chrome.debugger.detach({ tabId: active.tabId }).catch(() => {});
+    active.cdpAttached = false;
+  }
+  const base = String(active.bridgeUrl || DEFAULT_BRIDGE_URL).replace(/\/+$/, "");
+  fetch(`${base}/abort`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" }).catch(() => {});
+  if (!active.stopEmitted) {
+    active.stopEmitted = true;
+    post({ type: "stopped", reason: stopReason });
+  }
+  currentRun = null;
+  return { ok: true, stopped: true, hadActiveRun: true };
+}
+
+chrome.runtime.onConnect.addListener((port) => {
+  ensureRelayLoop();
+  if (port.name !== "ua-sidepanel") return;
+  panelPort = port;
+  port.onMessage.addListener(async (msg) => {
+    if (msg.type === "PING") {
+      return;
+    } else if (msg.type === "INIT") {
+      const tab = await getActiveTab();
+      if (tab) post({ type: "tab", title: tab.title, url: tab.url });
+      // Replay active run transcript if the side panel was closed & reopened mid-run
+      if (currentRun && !currentRun.stopped) {
+        post({
+          type: "resume_run",
+          task: currentRun.task,
+          tabTitle: currentRun.tabTitle,
+          tabUrl: currentRun.tabUrl,
+          startedAt: currentRun.startedAt,
+          events: currentRun.events || [],
+          state: currentRun.paused ? "paused" : "running",
+          message: currentRun.statusMessage || "Working…",
+        });
+      }
+      const saved = await chrome.storage.local.get(["bridgeUrl", "acpUrl", "provider", "model", "acpModel", "effort"]);
+      const url = saved.bridgeUrl || saved.acpUrl || DEFAULT_BRIDGE_URL;
+      const savedProvider = saved.provider || DEFAULT_PROVIDER;
+      const savedModel = saved.model || saved.acpModel || DEFAULT_MODEL;
+      const [health, catalog] = await Promise.all([fetchBridgeHealth(url), fetchBridgeProviders(url, false)]);
+      post({ type: "bridge_health", ...health });
+      post({ type: "providers", ...catalog });
+      if (health?.ok) {
+        const eff = await fetchModelEfforts(url, savedProvider, savedModel, saved.effort || "");
+        if (eff) post({ type: "model_efforts", ...eff });
+      }
+    } else if (msg.type === "GET_MODEL_EFFORTS") {
+      const saved = await chrome.storage.local.get(["bridgeUrl", "acpUrl"]);
+      const url = msg.bridgeUrl || saved.bridgeUrl || saved.acpUrl || DEFAULT_BRIDGE_URL;
+      const eff = await fetchModelEfforts(url, msg.provider || DEFAULT_PROVIDER, msg.model || DEFAULT_MODEL, msg.effort || "");
+      if (eff) post({ type: "model_efforts", ...eff });
+    } else if (msg.type === "CHECK_BRIDGE") {
+      const url = msg.bridgeUrl || DEFAULT_BRIDGE_URL;
+      const [health, catalog] = await Promise.all([fetchBridgeHealth(url), fetchBridgeProviders(url, Boolean(msg.refresh))]);
+      post({ type: "bridge_health", ...health });
+      post({ type: "providers", ...catalog });
+    } else if (msg.type === "RESET_SESSION") {
+      const saved = await chrome.storage.local.get(["bridgeUrl", "acpUrl", "provider", "model"]);
+      void resetBridgeSession(
+        saved.bridgeUrl || saved.acpUrl || DEFAULT_BRIDGE_URL,
+        saved.provider || DEFAULT_PROVIDER,
+        saved.model || DEFAULT_MODEL,
+      );
+    } else if (msg.type === "START_TASK") {
+      void runExtensionTask(msg);
+    } else if (msg.type === "HIGHLIGHT_PAGE") {
+      const tab = await getActiveTab();
+      if (tab?.id) {
+        await ensureContentScript(tab.id);
+        await chrome.tabs.sendMessage(tab.id, { type: "UA_HIGHLIGHT", mode: "all" });
+      }
+    } else if (msg.type === "CLEAR_HIGHLIGHTS") {
+      const tab = await getActiveTab();
+      if (tab?.id) {
+        await chrome.tabs.sendMessage(tab.id, { type: "UA_CLEAR_HIGHLIGHTS" }).catch(() => {});
+      }
+    } else if (msg.type === "STEER_TASK") {
+      const instruction = String(msg.instruction || "").trim();
+      if (currentRun && !currentRun.stopped && instruction) {
+        currentRun.steeringUpdates.push(instruction);
+        if (/\b(?:do\s+not|don'?t|never|without)\s+(?:submit|send|finish|turn\s+in)\b/i.test(instruction)) {
+          currentRun.noSubmit = true;
+        }
+        currentRun.statusMessage = "Applying updated instruction…";
+        post({ type: "state", state: currentRun.paused ? "paused" : "running", message: currentRun.statusMessage });
+      }
+    } else if (msg.type === "TOGGLE_PAUSE") {
+      togglePause();
+    } else if (msg.type === "STOP_TASK") {
+      stopRun();
+    }
+  });
+  port.onDisconnect.addListener(() => {
+    if (panelPort === port) panelPort = null;
+  });
+});
+
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (msg?.type === "OVERLAY_TOGGLE_PAUSE") {
+    sendResponse(togglePause());
+    return false;
+  }
+  if (msg?.type === "OVERLAY_STOP") {
+    sendResponse(stopRun(sender?.tab?.id ?? null, msg.reason === "USER_TAKEOVER" ? "Took back control (Esc)" : "Stopped by user"));
+    return false;
+  }
+  return false;
+});
+
+chrome.tabs.onActivated.addListener(async ({ tabId }) => {
+  ensureRelayLoop();
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  if (tab) post({ type: "tab", title: tab.title, url: tab.url });
+  if (currentRun && !currentRun.stopped) {
+    if (tabId === currentRun.tabId) {
+      // User returned to the tab the agent is controlling — ensure its in-tab overlay is visible
+      const ready = await ensureContentScript(tabId).catch(() => ({ restricted: true }));
+      if (!ready.restricted) {
+        await chrome.tabs.sendMessage(tabId, { type: "UA_OVERLAY_START", showVisuals: currentRun.showVisuals }).catch(() => {});
+        if (currentRun.paused) {
+          await chrome.tabs.sendMessage(tabId, { type: "UA_OVERLAY_STATE", state: "paused", message: "Paused" }).catch(() => {});
+        }
+      }
+      post({
+        type: "state",
+        state: currentRun.paused ? "paused" : "running",
+        message: currentRun.statusMessage || "Working…",
+      });
+    } else {
+      // User switched to another tab — let the agent keep working quietly in the background on run.tabId!
+      const bgName = String(currentRun.tabTitle || "background tab").slice(0, 26);
+      post({
+        type: "state",
+        state: currentRun.paused ? "paused" : "running",
+        message: currentRun.paused ? "Paused" : `Working in background (${bgName})…`,
+      });
+    }
+  }
+});
+
+chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
+  ensureRelayLoop();
+  if (tab.active && (info.title || info.url)) post({ type: "tab", title: tab.title, url: tab.url });
+  // Re-mount agent border & cursor automatically if the active run tab finishes navigating/reloading
+  if (currentRun && !currentRun.stopped && tabId === currentRun.tabId && info.status === "complete") {
+    const ready = await ensureContentScript(tabId).catch(() => ({ restricted: true }));
+    if (!ready.restricted) {
+      await chrome.tabs.sendMessage(tabId, { type: "UA_OVERLAY_START", showVisuals: currentRun.showVisuals }).catch(() => {});
+      if (currentRun.paused) {
+        await chrome.tabs.sendMessage(tabId, { type: "UA_OVERLAY_STATE", state: "paused", message: "Paused" }).catch(() => {});
+      }
+    }
+  }
+});
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   LIVE EXTENSION RELAY — Lets terminal coding agents (`agate mcp` / `agate ext`)
+   drive the user's real logged-in Chromium browser through the local Agate bridge.
+   ═══════════════════════════════════════════════════════════════════════════ */
+let relayLoopRunning = false;
+let lastRelayTabId = null;
+let agateGroupId = null;
+const relayOverlayTimers = new Map();
+
+/** Purple "Agate" Chrome tab group so agent tabs stay cleanly separated from personal tabs. */
+async function ensureAgateTabGroup(tabId) {
+  if (!tabId || typeof chrome.tabs?.group !== "function") return null;
+  try {
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (!tab) return null;
+    if (agateGroupId !== null && chrome.tabGroups?.get) {
+      const existing = await chrome.tabGroups.get(agateGroupId).catch(() => null);
+      if (!existing || existing.windowId !== tab.windowId) agateGroupId = null;
+    }
+    if (agateGroupId !== null) {
+      await chrome.tabs.group({ groupId: agateGroupId, tabIds: [tabId] });
+      return agateGroupId;
+    }
+    const gid = await chrome.tabs.group({ tabIds: [tabId] });
+    agateGroupId = gid;
+    if (typeof chrome.tabGroups?.update === "function") {
+      await chrome.tabGroups.update(gid, { title: "Agate", color: "purple" }).catch(() => {});
+    }
+    return gid;
+  } catch {
+    return null;
+  }
+}
+const RELAY_BROWSER = (() => {
+  const ua = String(navigator?.userAgent || "");
+  if (/\bEdg\//i.test(ua)) return "edge";
+  if (/\bOPR\//i.test(ua)) return "opera";
+  if (/\bBrave\b/i.test(ua)) return "brave";
+  return "chrome";
+})();
+const RELAY_CLIENT_ID = `${RELAY_BROWSER}_${Math.random().toString(36).slice(2, 10)}`;
+
+function bumpRelayOverlay(tabId, hideAfterMs = 6500) {
+  if (!tabId || (currentRun && currentRun.tabId === tabId)) return;
+  chrome.tabs.sendMessage(tabId, { type: "UA_OVERLAY_START", showVisuals: true }).catch(() => {});
+  const prev = relayOverlayTimers.get(tabId);
+  if (prev) clearTimeout(prev);
+  const timer = setTimeout(() => {
+    relayOverlayTimers.delete(tabId);
+    if (!currentRun || currentRun.tabId !== tabId) {
+      chrome.tabs.sendMessage(tabId, { type: "UA_OVERLAY_STOP" }).catch(() => {});
+    }
+  }, hideAfterMs);
+  relayOverlayTimers.set(tabId, timer);
+}
+
+async function resolveRelayTabId(requestedTabId) {
+  if (requestedTabId !== undefined && requestedTabId !== null && Number(requestedTabId) > 0) {
+    const t = await chrome.tabs.get(Number(requestedTabId)).catch(() => null);
+    if (t?.id) {
+      lastRelayTabId = t.id;
+      return t.id;
+    }
+    throw new Error(`Tab ${requestedTabId} not found`);
+  }
+  const active = await getActiveTab();
+  if (active?.id) {
+    lastRelayTabId = active.id;
+    return active.id;
+  }
+  // If browser window is unfocused/minimized while the user works in another app, reuse last pinned tab!
+  if (lastRelayTabId) {
+    const pinned = await chrome.tabs.get(lastRelayTabId).catch(() => null);
+    if (pinned?.id) return pinned.id;
+    lastRelayTabId = null;
+  }
+  const all = await chrome.tabs.query({});
+  const ownPrefix = chrome.runtime?.getURL?.("") || "";
+  const usable = all.find((t) => t.id && (!ownPrefix || !t.url?.startsWith(ownPrefix)));
+  if (usable?.id) {
+    lastRelayTabId = usable.id;
+    return usable.id;
+  }
+  throw new Error("No browser tab is open.");
+}
+
+async function handleRelayCommand(command, args = {}) {
+  if (command === "tabs.list") {
+    const tabs = await chrome.tabs.query({});
+    const ownPrefix = chrome.runtime?.getURL?.("") || "";
+    return {
+      ok: true,
+      tabs: tabs
+        .filter((t) => !ownPrefix || !t.url?.startsWith(ownPrefix))
+        .map((t) => ({
+          tabId: t.id,
+          windowId: t.windowId,
+          title: t.title || "",
+          url: t.url || "",
+          active: Boolean(t.active),
+          ...(agateGroupId !== null && t.groupId === agateGroupId ? { agateGroup: true } : {}),
+        })),
+    };
+  }
+
+  if (command === "tabs.open") {
+    const targetUrl = normalizeUrl(args.url);
+    if (!targetUrl) return { ok: false, error: `Invalid URL: ${args.url}` };
+    const created = await chrome.tabs.create({ url: targetUrl, active: args.active !== false });
+    if (!created?.id) return { ok: false, error: "Failed to open new tab" };
+    await ensureAgateTabGroup(created.id).catch(() => {});
+    lastRelayTabId = created.id;
+    await waitForTabReady(created.id, 12000, targetUrl).catch(() => {});
+    const tab = await chrome.tabs.get(created.id).catch(() => created);
+    const out = { ok: true, tabId: created.id, title: tab?.title || "", url: tab?.url || targetUrl };
+    if (args.snapshot || args.read) {
+      const ready = await ensureContentScript(created.id, targetUrl).catch(() => ({ restricted: true }));
+      if (!ready.restricted) {
+        if (args.read) {
+          let r = await sendTabMessage(created.id, { type: "UA_READ_PAGE" }, 7000).catch(() => null);
+          if (!r?.page?.text) {
+            await new Promise((res) => setTimeout(res, 280));
+            r = await sendTabMessage(created.id, { type: "UA_READ_PAGE" }, 7000).catch(() => null);
+          }
+          if (r?.page) out.page = r.page;
+        } else {
+          const r = await sendTabMessage(created.id, { type: "UA_OBSERVE" }, 7000).catch(() => null);
+          if (r?.observation) out.observation = r.observation;
+        }
+      }
+    }
+    return out;
+  }
+
+  if (command === "tabs.switch") {
+    const id = Number(args.tabId);
+    if (!id) return { ok: false, error: "Missing tabId" };
+    const switched = await chrome.tabs.update(id, { active: true });
+    lastRelayTabId = id;
+    // Never steal OS foreground focus from the user's current app unless explicitly requested!
+    if (args.focus === true && typeof switched?.windowId === "number") {
+      await chrome.windows.update(switched.windowId, { focused: true }).catch(() => {});
+    }
+    return { ok: true, tabId: id, title: switched?.title || "", url: switched?.url || "" };
+  }
+
+  if (command === "tabs.readBatch") {
+    // Read up to 8 open tabs (or background-opened URLs) in PARALLEL in 1 call!
+    const maxCharsPerTab = Math.max(400, Math.min(8000, Number(args.maxCharsPerTab) || 2600));
+    const ownPrefix = chrome.runtime?.getURL?.("") || "";
+    let targetIds = Array.isArray(args.tabIds) ? args.tabIds.map(Number).filter((n) => n > 0).slice(0, 8) : [];
+    const openedTempIds = [];
+
+    if (Array.isArray(args.urls) && args.urls.length > 0) {
+      const opened = await Promise.all(
+        args.urls.slice(0, 8).map(async (rawUrl) => {
+          const u = normalizeUrl(rawUrl);
+          if (!u) return null;
+          const created = await chrome.tabs.create({ url: u, active: false }).catch(() => null);
+          if (!created?.id) return null;
+          await ensureAgateTabGroup(created.id).catch(() => {});
+          openedTempIds.push(created.id);
+          await waitForTabReady(created.id, 12000, u).catch(() => {});
+          return { tabId: created.id, expectedUrl: u };
+        }),
+      );
+      targetIds = opened.filter(Boolean);
+    } else if (!targetIds.length) {
+      const all = await chrome.tabs.query({});
+      targetIds = all
+        .filter((t) => t.id && (!ownPrefix || !t.url?.startsWith(ownPrefix)) && !isRestrictedUrl(t.url))
+        .slice(0, 8)
+        .map((t) => ({ tabId: t.id, expectedUrl: "" }));
+    } else {
+      targetIds = targetIds.map((tid) => ({ tabId: tid, expectedUrl: "" }));
+    }
+
+    const pages = await Promise.all(
+      targetIds.map(async ({ tabId: tid, expectedUrl }) => {
+        try {
+          const ready = await ensureContentScript(tid, expectedUrl).catch(() => ({ restricted: true }));
+          const tab = await chrome.tabs.get(tid).catch(() => null);
+          if (ready.restricted) {
+            return { tabId: tid, url: tab?.url || expectedUrl || "", title: tab?.title || "", text: "", restricted: true };
+          }
+          let r = await sendTabMessage(tid, { type: "UA_READ_PAGE" }, 8000).catch(() => null);
+          if (!r?.page?.text) {
+            await new Promise((res) => setTimeout(res, 280));
+            r = await sendTabMessage(tid, { type: "UA_READ_PAGE" }, 8000).catch(() => null);
+          }
+          const p = r?.page || {};
+          return {
+            tabId: tid,
+            url: p.url || tab?.url || expectedUrl || "",
+            title: p.title || tab?.title || "",
+            text: String(p.text || "").slice(0, maxCharsPerTab),
+          };
+        } catch (err) {
+          return { tabId: tid, error: err?.message || String(err) };
+        }
+      }),
+    );
+
+    if (args.closeOpened === true && openedTempIds.length) {
+      await Promise.all(openedTempIds.map((tid) => chrome.tabs.remove(tid).catch(() => {})));
+    }
+    return { ok: true, count: pages.length, pages };
+  }
+
+  if (command === "tabs.close") {
+    const id = Number(args.tabId);
+    if (!id) return { ok: false, error: "Missing tabId" };
+    if (lastRelayTabId === id) lastRelayTabId = null;
+    await chrome.tabs.remove(id);
+    return { ok: true, closedTabId: id };
+  }
+
+  const tabId = await resolveRelayTabId(args.tabId);
+
+  if (command === "page.navigate") {
+    const targetUrl = normalizeUrl(args.url);
+    if (!targetUrl) return { ok: false, error: `Invalid URL: ${args.url}` };
+    await chrome.tabs.update(tabId, { url: targetUrl });
+    await waitForTabReady(tabId, 12000, targetUrl).catch(() => {});
+    const ready = await ensureContentScript(tabId, targetUrl).catch(() => ({ restricted: true }));
+    if (!ready.restricted && args.showVisuals !== false) bumpRelayOverlay(tabId);
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    const out = { ok: true, tabId, url: tab?.url || targetUrl, title: tab?.title || "" };
+    if (!ready.restricted && (args.snapshot || args.read)) {
+      if (args.read) {
+        const r = await sendTabMessage(tabId, { type: "UA_READ_PAGE" }, 6000).catch(() => null);
+        if (r?.page) out.page = r.page;
+      } else {
+        const r = await sendTabMessage(tabId, { type: "UA_OBSERVE" }, 6000).catch(() => null);
+        if (r?.observation) out.observation = r.observation;
+      }
+    }
+    return out;
+  }
+
+  if (command === "page.screenshot") {
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (!tab) return { ok: false, error: `Tab ${tabId} not found` };
+    if (!tab.active) {
+      await chrome.tabs.update(tabId, { active: true }).catch(() => {});
+      await new Promise((r) => setTimeout(r, 120));
+    }
+    const format = args.format === "png" ? "png" : "jpeg";
+    const quality = format === "jpeg" ? Math.max(30, Math.min(95, Number(args.quality) || 75)) : undefined;
+    try {
+      const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, quality ? { format, quality } : { format });
+      const m = String(dataUrl || "").match(/^data:(image\/(?:png|jpeg));base64,(.+)$/);
+      if (!m) return { ok: false, error: "Could not capture tab screenshot" };
+      return { ok: true, tabId, mimeType: m[1], data: m[2], url: tab.url || "", title: tab.title || "" };
+    } catch (err) {
+      return {
+        ok: false,
+        code: "WINDOW_MINIMIZED",
+        tabId,
+        error: `Cannot capture screenshot while browser window is minimized (${err?.message || "captureVisibleTab failed"}). Use browser_snapshot or browser_read — DOM tools continue working in the background.`,
+      };
+    }
+  }
+
+  if (command === "page.overlay") {
+    const ready = await ensureContentScript(tabId).catch(() => ({ restricted: true }));
+    if (ready.restricted) return { ok: false, error: "Cannot mount overlay on restricted tab" };
+    const prevTimer = relayOverlayTimers.get(tabId);
+    if (prevTimer) {
+      clearTimeout(prevTimer);
+      relayOverlayTimers.delete(tabId);
+    }
+    if (args.action === "stop") {
+      await sendTabMessage(tabId, { type: "UA_OVERLAY_STOP" }, 4000).catch(() => {});
+    } else {
+      await sendTabMessage(tabId, { type: "UA_OVERLAY_START", showVisuals: true }, 4000).catch(() => {});
+    }
+    return { ok: true, tabId };
+  }
+
+  const ready = await ensureContentScript(tabId);
+  if (ready.restricted) {
+    if (command === "page.observe") {
+      const obs = await restrictedObservation(tabId);
+      return { ok: true, tabId, observation: obs };
+    }
+    return { ok: false, error: `Tab ${tabId} (${ready.tab?.url || "restricted"}) cannot run DOM scripts; navigate to an https:// URL first.` };
+  }
+
+  if (command === "page.observe") {
+    const res = await sendTabMessage(tabId, { type: "UA_OBSERVE" }, 8000);
+    return { ok: true, tabId, observation: res?.observation || null };
+  }
+
+  if (command === "page.read") {
+    const res = await sendTabMessage(tabId, { type: "UA_READ_PAGE" }, 8000);
+    return { ok: true, tabId, page: res?.page || null };
+  }
+
+  if (command === "page.copyAll") {
+    const res = await sendTabMessage(tabId, { type: "UA_COPY_TEXT", scope: args.scope || "auto", maxChars: Number(args.maxChars) || 14000 }, 8000);
+    return { ...(res || { ok: false }), tabId };
+  }
+
+  if (command === "page.wait") {
+    const timeoutMs = Math.max(250, Math.min(30000, Number(args.timeoutMs) || 8000));
+    const urlContains = String(args.urlContains || "").trim().toLowerCase();
+    if (urlContains) {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        const t = await chrome.tabs.get(tabId).catch(() => null);
+        if (t?.url && t.url.toLowerCase().includes(urlContains)) {
+          await waitForTabReady(tabId, 4000).catch(() => {});
+          const readyAfter = await ensureContentScript(tabId).catch(() => ({ restricted: true }));
+          const obs = readyAfter.restricted ? null : (await sendTabMessage(tabId, { type: "UA_OBSERVE" }, 5000).catch(() => null))?.observation;
+          return { ok: true, matched: true, tabId, url: t.url, title: t.title || "", observation: obs };
+        }
+        await new Promise((r) => setTimeout(r, 120));
+      }
+      const cur = await chrome.tabs.get(tabId).catch(() => null);
+      return { ok: true, matched: false, tabId, url: cur?.url || "", title: cur?.title || "" };
+    }
+    const res = await sendTabMessage(
+      tabId,
+      { type: "UA_WAIT_CONDITION", text: args.text || "", selector: args.selector || "", quietMs: args.quietMs || 250, timeoutMs },
+      timeoutMs + 2500,
+    );
+    // If tab is hidden/backgrounded (user switched apps or tabs), drive deterministic polling from the
+    // MV3 Service Worker (never throttled!) instead of bailing out early with matched:false!
+    if (res?.background && !res?.matched) {
+      const wantText = String(args.text || "").trim();
+      const wantSelector = String(args.selector || "").trim();
+      const t0 = Date.now();
+      if (!wantText && !wantSelector) {
+        const settleMs = Math.max(120, Math.min(2000, Number(args.quietMs) || 250));
+        await new Promise((r) => setTimeout(r, settleMs));
+        const obs = (await sendTabMessage(tabId, { type: "UA_OBSERVE" }, 5000).catch(() => null))?.observation;
+        return { ok: true, matched: true, background: true, waitedMs: Date.now() - t0, tabId, observation: obs };
+      }
+      const deadline = t0 + timeoutMs;
+      while (Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 150));
+        const chk = await sendTabMessage(
+          tabId,
+          { type: "UA_CHECK_CONDITION", text: wantText, selector: wantSelector, includeObs: true },
+          5000,
+        ).catch(() => null);
+        if (chk?.matched) {
+          return { ok: true, matched: true, background: true, waitedMs: Date.now() - t0, tabId, observation: chk.observation || null };
+        }
+      }
+      const obs = (await sendTabMessage(tabId, { type: "UA_OBSERVE" }, 5000).catch(() => null))?.observation;
+      return { ok: true, matched: false, background: true, waitedMs: Date.now() - t0, tabId, observation: obs };
+    }
+    return { ...(res || { ok: false }), tabId };
+  }
+
+  if (command === "page.batch") {
+    if (args.showVisuals !== false) bumpRelayOverlay(tabId);
+    const steps = Array.isArray(args.steps) ? args.steps : [];
+    const res = await sendTabMessage(tabId, { type: "UA_BATCH", steps }, 35000);
+    return { ...(res || { ok: false }), tabId };
+  }
+
+  const domTools = new Set(["page.click", "page.type", "page.select", "page.upload", "page.dismissCookies", "page.press", "page.scroll", "page.clickAt", "page.typeAt"]);
+  if (domTools.has(command)) {
+    if (args.showVisuals !== false) bumpRelayOverlay(tabId);
+    const cleanArgs = { ...args, fast: true };
+    delete cleanArgs.tabId;
+    delete cleanArgs.showVisuals;
+    const res = await sendTabMessage(tabId, { type: "UA_ACT", action: { tool: command, args: cleanArgs } }, 10000);
+    // Auto post-action settle + compact fresh page state (avoids an extra snapshot turn!)
+    let postState = null;
+    if (res?.ok && args.includeState !== false) {
+      const tInfo = await chrome.tabs.get(tabId).catch(() => null);
+      if (tInfo?.active) {
+        await sendTabMessage(tabId, { type: "UA_WAIT_SETTLE", quietMs: 60, maxMs: 280 }, 500).catch(() => {});
+      } else {
+        await new Promise((r) => setTimeout(r, 60));
+      }
+      const readyAfter = await ensureContentScript(tabId).catch(() => ({ restricted: true }));
+      if (!readyAfter.restricted) {
+        const obsAfter = (await sendTabMessage(tabId, { type: "UA_OBSERVE" }, 4000).catch(() => null))?.observation;
+        if (obsAfter) {
+          postState = {
+            url: obsAfter.url,
+            title: obsAfter.title,
+            elementCount: obsAfter.elements?.length || 0,
+            textPreview: String(obsAfter.text || "").slice(0, 420),
+          };
+        }
+      }
+    }
+    return { ...(res || { ok: false }), tabId, ...(postState ? { postState } : {}) };
+  }
+
+  return { ok: false, error: `Unsupported relay command: ${command}` };
+}
+
+async function getRelayBridgeUrl() {
+  try {
+    const saved = await chrome.storage.local.get(["bridgeUrl", "acpUrl"]);
+    return (saved.bridgeUrl || saved.acpUrl || DEFAULT_BRIDGE_URL).trim().replace(/\/+$/, "") || DEFAULT_BRIDGE_URL;
+  } catch {
+    return DEFAULT_BRIDGE_URL;
+  }
+}
+
+function scheduleRelayKeepalive() {
+  try {
+    chrome.alarms?.create?.("agate-relay-keepalive", { periodInMinutes: 0.5 });
+  } catch {
+    /* alarms unavailable */
+  }
+}
+
+function ensureRelayLoop() {
+  scheduleRelayKeepalive();
+  if (relayLoopRunning) return;
+  relayLoopRunning = true;
+  (async () => {
+    let backoffMs = 800;
+    while (relayLoopRunning) {
+      const base = await getRelayBridgeUrl();
+      try {
+        const pollUrl = `${base}/relay/poll?waitMs=20000&browser=${encodeURIComponent(RELAY_BROWSER)}&clientId=${encodeURIComponent(RELAY_CLIENT_ID)}`;
+        const res = await fetch(pollUrl, {
+          method: "GET",
+          signal: AbortSignal.timeout(26000),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json().catch(() => null);
+        backoffMs = 800;
+        const item = data?.command;
+        if (item && item.id && item.command) {
+          let result;
+          try {
+            result = await handleRelayCommand(item.command, item.args || {});
+          } catch (err) {
+            result = { ok: false, error: err?.message || String(err) };
+          }
+          await fetch(`${base}/relay/result`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ id: item.id, result }),
+            signal: AbortSignal.timeout(8000),
+          }).catch(() => {});
+        }
+      } catch {
+        await new Promise((r) => setTimeout(r, backoffMs));
+        backoffMs = Math.min(4000, Math.round(backoffMs * 1.35));
+      }
+    }
+  })().finally(() => {
+    relayLoopRunning = false;
+  });
+}
+
+chrome.alarms?.onAlarm?.addListener((alarm) => {
+  if (alarm?.name === "agate-relay-keepalive") ensureRelayLoop();
+});
+chrome.windows?.onFocusChanged?.addListener(() => ensureRelayLoop());
+chrome.runtime.onStartup?.addListener(() => ensureRelayLoop());
+chrome.runtime.onInstalled?.addListener(() => ensureRelayLoop());
+// Defer initial relay poll until after MV3 service worker module evaluation/activation finishes
+// so Reload in chrome://extensions / edge://extensions never races with a top-level long-poll fetch.
+setTimeout(() => ensureRelayLoop(), 250);

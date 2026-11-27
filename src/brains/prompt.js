@@ -1,0 +1,197 @@
+import { BrainError } from "../core/errors.js";
+import { fenceUntrustedContent, PROMPT_INJECTION_FENCE_RULE } from "../core/security.js";
+import { formatBrowserSnapshot } from "../browser/snapshot.js";
+
+export const REPAIR_DECISION_PROMPT = [
+  "Your previous reply was not a valid JSON decision object.",
+  "Reply with ONLY one valid JSON object and no markdown:",
+  '{"thought":"...","actions":[{"tool":"...","args":{...}}]}',
+  "or",
+  '{"thought":"...","action":{"tool":"...","args":{...}}}',
+  "or",
+  '{"thought":"...","done":true,"summary":"..."}',
+].join("\n");
+
+export function buildDecisionSystemPrompt({ batch = true, product = "trycua" } = {}) {
+  const actionShape = batch
+    ? [
+        '{"thought":"short reason","actions":[{"tool":"<tool name>","args":{...}}, ...]}',
+        '{"thought":"short reason","action":{"tool":"<tool name>","args":{...}}}',
+        '{"thought":"short reason","done":true,"summary":"what happened"}',
+      ]
+    : [
+        '{"thought":"short reason","action":{"tool":"<tool name>","args":{...}}}',
+        '{"thought":"short reason","done":true,"summary":"what happened"}',
+      ];
+
+  const batchRule = batch
+    ? "- On multi-field forms on the current page, prefer batching independent actions in order inside `actions` (type fields, select dropdowns, check boxes, and click Submit last). Stop a batch at submit or navigation so the next step re-observes."
+    : "- Emit exactly one action per reply.";
+
+  return [
+    `JSON action planner for Chrome/Edge extension (${product}).`,
+    "You output ONE raw JSON object (`page.*` / `tabs.*`); the extension executes it automatically. NEVER claim browser tools are unavailable. ZERO over-reasoning, NO markdown, NO prose.",
+    "",
+    "Shapes:",
+    ...actionShape,
+    "",
+    "IF -> DO (act immediately):",
+    "- Target button/link/option visible -> click its elementId now (batch option + Next/Submit if both visible).",
+    "- Empty form fields or rough notes OR uploaded files -> batch ALL independent fills/selects/checkboxes + Submit in ONE `actions` array; attach uploaded files via `page.upload({ elementId, fileName })`. Map every detail accurately; never skip required fields or fabricate.",
+    "- Already loaded with elements -> NEVER waste a step on `page.wait`.",
+    "- NEVER return done:true until EVERY requested browser action (search, click, navigate, fill) has actually executed on the page — never answer from memory instead of searching/acting.",
+    "- Task complete on current page -> `done:true` immediately with a crisp formatted `summary`.",
+    "- `suspected_noop` -> try a different control or scroll; never repeat the same failing click.",
+    "- Use ONLY observed elementIds & listed TOOLS. Never hallucinate unobserved data.",
+    `- ${PROMPT_INJECTION_FENCE_RULE}`,
+    batchRule,
+    "- Keep `thought` to 2-6 words max. Emit JSON immediately.",
+  ].join("\n");
+}
+
+function compactElement(el) {
+  const out = { id: el.id, tag: el.tag };
+  if (el.type) out.type = el.type;
+  if (el.role) out.role = el.role;
+  if (el.label) out.label = el.label;
+  if (el.text) out.text = el.text;
+  if (el.value) out.value = el.value;
+  if (el.placeholder) out.placeholder = el.placeholder;
+  if (el.href) out.href = el.href;
+  if (el.checked !== null && el.checked !== undefined) out.checked = el.checked;
+  if (el.disabled) out.disabled = true;
+  if (el.readonly) out.readonly = true;
+  if (Array.isArray(el.options) && el.options.length) out.options = el.options;
+  return out;
+}
+
+export function formatPerceptionForModel(perception) {
+  if (!perception) return {};
+  const payload = {
+    url: perception.url,
+    title: perception.title,
+    viewport: perception.viewport,
+    scroll: perception.scroll,
+    elements: (perception.elements ?? []).map(compactElement),
+    text: String(perception.text ?? "").slice(0, 2200),
+  };
+  if (perception.selection?.text) payload.selection = perception.selection;
+  if (perception.axSummary?.nodes?.length) {
+    payload.axSummary = {
+      totalNodes: perception.axSummary.totalNodes,
+      nodes: perception.axSummary.nodes.slice(0, 35),
+    };
+  }
+  if (perception.domSnapshot) payload.domSnapshot = perception.domSnapshot;
+  if (perception.osDesktop?.windows?.length) {
+    payload.osWindows = perception.osDesktop.windows.slice(0, 20);
+  }
+  if (perception.meta?.unknown) payload.adapterWarning = perception.meta.warning;
+  return payload;
+}
+
+export function formatHistoryForModel(history = []) {
+  if (!history.length) return "(none)";
+  return history
+    .slice(-10)
+    .map((entry, index) => {
+      const result = typeof entry.result === "string" ? entry.result : JSON.stringify(entry.result);
+      const tag = entry.batchIndex !== undefined ? `${entry.step ?? index + 1}.${entry.batchIndex + 1}` : `${entry.step ?? index + 1}`;
+      return `step ${tag}: ${entry.action?.tool}(${JSON.stringify(entry.action?.args ?? {})}) -> ${String(result).slice(0, 350)}`;
+    })
+    .join("\n");
+}
+
+export function formatStepUserPrompt({ task, step, tools, perception, history }) {
+  return [
+    `TASK: ${task}`,
+    `STEP: ${step}`,
+    "",
+    "TOOLS:",
+    tools,
+    "",
+    "CURRENT PAGE (compact interactive snapshot; use elementId like \"e1\" or \"@e1\"):",
+    fenceUntrustedContent(formatBrowserSnapshot(perception, { interactiveOnly: true, includeText: true }), "snapshot"),
+    ...(perception?.osDesktop?.windows?.length
+      ? ["", "OS WINDOWS:", JSON.stringify(perception.osDesktop.windows.slice(0, 15))]
+      : []),
+    "",
+    "PREVIOUS STEPS:",
+    formatHistoryForModel(history),
+  ].join("\n");
+}
+
+/** Extract the first balanced JSON object from free-form model output. */
+export function extractJson(text) {
+  const source = String(text ?? "").trim();
+  if (!source) return null;
+
+  const fenced = source.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fenced ? fenced[1].trim() : source;
+
+  const start = candidate.indexOf("{");
+  if (start < 0) return null;
+
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = start; i < candidate.length; i++) {
+    const char = candidate[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (char === "\\") escaped = true;
+      else if (char === '"') inString = false;
+      continue;
+    }
+    if (char === '"') inString = true;
+    else if (char === "{") depth++;
+    else if (char === "}") {
+      depth--;
+      if (depth === 0) {
+        try {
+          return JSON.parse(candidate.slice(start, i + 1));
+        } catch {
+          return null;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+export function isDecision(value) {
+  if (!value || typeof value !== "object") return false;
+  if (value.done === true) return true;
+  if (typeof value.action?.tool === "string" && value.action.tool.length > 0) return true;
+  if (
+    Array.isArray(value.actions) &&
+    value.actions.length > 0 &&
+    value.actions.every((item) => item && typeof item.tool === "string" && item.tool.length > 0)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Parse a JSON decision from model text (or reasoning fallback), issuing one
+ * repair prompt if the initial reply is malformed.
+ */
+export async function resolveDecisionWithRepair(firstReply, repairCall, brainLabel = "Brain") {
+  let decision = extractJson(firstReply.text) ?? extractJson(firstReply.reasoning);
+  if (isDecision(decision)) return decision;
+
+  const secondReply = await repairCall(REPAIR_DECISION_PROMPT);
+  decision = extractJson(secondReply.text) ?? extractJson(secondReply.reasoning);
+  if (isDecision(decision)) return decision;
+
+  const seen = [firstReply.text, firstReply.reasoning, secondReply.text, secondReply.reasoning]
+    .map((part) => String(part ?? "").trim())
+    .filter(Boolean)
+    .join(" | ")
+    .slice(0, 400);
+
+  throw new BrainError(
+    `${brainLabel} returned invalid decision JSON (produced ${seen ? `"${seen}"` : "no text"}).`,
+  );
+}

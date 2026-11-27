@@ -1,0 +1,155 @@
+/**
+ * Universal Agent — Zeron & Synara Obsidian / Paper Design System
+ *
+ * Typography: Self-hosted Geist (UI) + Geist Mono (code, timings, telemetry)
+ * Signature Accent: Smoked Amethyst (#9277b0 / #b9a3d2 dark · #6b538a light)
+ * Zero yellow, zero blue, zero multi-layer backdrop-filter theme-switch jank.
+ */
+
+@font-face {
+  font-family: "Geist";
+  src: url("fonts/geist-sans.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Geist Mono";
+  src: url("fonts/geist-mono.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root {
+  color-scheme: dark;
+
+  /* Zeron Obsidian architectural surfaces (solid / crisp alpha — zero GPU blur jank) */
+  --ua-canvas: #0b0b0e;
+  --ua-window: #0e0e11;
+  --ua-surface: #141418;
+  --ua-surface-raised: #1a1a20;
+  --ua-surface-hover: #212128;
+  --ua-surface-active: #272730;
+  --ua-sheet: #101014;
+  --ua-popover: rgba(17, 17, 21, 0.96);
+
+  /* Crisp hairline structural dividers */
+  --ua-border: rgba(255, 255, 255, 0.085);
+  --ua-border-subtle: rgba(255, 255, 255, 0.055);
+  --ua-border-strong: rgba(255, 255, 255, 0.16);
+  --ua-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+
+  /* Directional depth (only on floating popovers & elevated dock) */
+  --ua-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.36);
+  --ua-shadow-md: 0 10px 28px -6px rgba(0, 0, 0, 0.56), 0 2px 6px rgba(0, 0, 0, 0.34);
+  --ua-shadow-float: 0 20px 48px -10px rgba(0, 0, 0, 0.68), 0 4px 12px rgba(0, 0, 0, 0.42);
+
+  /* Zeron high-contrast typography ink */
+  --ua-text: #ededef;
+  --ua-text-secondary: rgba(237, 237, 239, 0.68);
+  --ua-text-muted: rgba(237, 237, 239, 0.46);
+
+  /* Smoked Amethyst signature palette (zero yellow, zero blue) */
+  --ua-accent: #9277b0;
+  --ua-accent-bright: #b9a3d2;
+  --ua-accent-deep: #6b538a;
+  --ua-accent-soft: rgba(146, 119, 176, 0.16);
+  --ua-accent-border: rgba(185, 163, 210, 0.34);
+  --ua-accent-fg: #0b0b0e;
+  --ua-focus-ring: rgba(185, 163, 210, 0.38);
+
+  /* Zeron / Synara monochrome precision primary CTA */
+  --ua-primary-bg: #ececee;
+  --ua-primary-hover: #ffffff;
+  --ua-primary-text: #0b0b0d;
+
+  /* Semantic state tokens */
+  --ua-link: #b9a3d2;
+  --ua-success: #34d399;
+  --ua-success-soft: rgba(52, 211, 153, 0.14);
+  --ua-warning: #d49b6a;
+  --ua-danger: #f06e75;
+  --ua-danger-soft: rgba(240, 110, 117, 0.15);
+
+  /* Controls */
+  --ua-track: #09090c;
+  --ua-thumb: #22222a;
+  --ua-thumb-border: rgba(255, 255, 255, 0.13);
+
+  /* Typography */
+  --ua-font-sans: "Geist", "Inter", "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --ua-font-mono: "Geist Mono", "Cascadia Code", ui-monospace, SFMono-Regular, monospace;
+
+  /* Radii & Motion (Zeron standard exponential ease-out) */
+  --ua-radius-xs: 6px;
+  --ua-radius-sm: 8px;
+  --ua-radius-md: 12px;
+  --ua-radius-lg: 15px;
+  --ua-radius-pill: 999px;
+  --ua-ease: cubic-bezier(0.16, 1, 0.3, 1);
+  --ua-dur: 150ms;
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+
+  /* Synara Crisp Paper Light surfaces */
+  --ua-canvas: #f7f7f8;
+  --ua-window: #fafafa;
+  --ua-surface: #ffffff;
+  --ua-surface-raised: #f2f2f4;
+  --ua-surface-hover: #ececef;
+  --ua-surface-active: #e4e4e8;
+  --ua-sheet: #fafafa;
+  --ua-popover: rgba(255, 255, 255, 0.98);
+
+  --ua-border: rgba(10, 10, 14, 0.085);
+  --ua-border-subtle: rgba(10, 10, 14, 0.055);
+  --ua-border-strong: rgba(10, 10, 14, 0.16);
+  --ua-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.95);
+
+  --ua-shadow-sm: 0 1px 2px rgba(10, 10, 14, 0.05);
+  --ua-shadow-md: 0 8px 24px -6px rgba(10, 10, 14, 0.10), 0 1px 3px rgba(10, 10, 14, 0.05);
+  --ua-shadow-float: 0 16px 40px -10px rgba(10, 10, 14, 0.16), 0 2px 8px rgba(10, 10, 14, 0.06);
+
+  /* Synara high-contrast ink */
+  --ua-text: #0d0d10;
+  --ua-text-secondary: #52525b;
+  --ua-text-muted: #767680;
+
+  /* Deepened Smoked Amethyst for >=4.5:1 daylight contrast */
+  --ua-accent: #6b538a;
+  --ua-accent-bright: #5b4379;
+  --ua-accent-deep: #4c3766;
+  --ua-accent-soft: rgba(107, 83, 138, 0.10);
+  --ua-accent-border: rgba(107, 83, 138, 0.28);
+  --ua-accent-fg: #fafafa;
+  --ua-focus-ring: rgba(107, 83, 138, 0.28);
+
+  /* Synara crisp ink CTA */
+  --ua-primary-bg: #141417;
+  --ua-primary-hover: #27272d;
+  --ua-primary-text: #fafafa;
+
+  --ua-link: #5b4379;
+  --ua-success: #0f8a57;
+  --ua-success-soft: rgba(15, 138, 87, 0.10);
+  --ua-warning: #a15c1b;
+  --ua-danger: #c63038;
+  --ua-danger-soft: rgba(198, 48, 56, 0.10);
+
+  --ua-track: #ebebee;
+  --ua-thumb: #ffffff;
+  --ua-thumb-border: rgba(10, 10, 14, 0.10);
+}
+
+/* Instant single-frame theme swap — zero transition lag or dropped frames */
+html.ua-theme-switching,
+html.ua-theme-switching *,
+html.ua-theme-switching *::before,
+html.ua-theme-switching *::after {
+  transition: none !important;
+  animation: none !important;
+}

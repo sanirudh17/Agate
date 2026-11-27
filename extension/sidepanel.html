@@ -1,0 +1,461 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Agate</title>
+    <link rel="stylesheet" href="theme.css" />
+    <link rel="stylesheet" href="sidepanel.css" />
+  </head>
+  <body>
+    <div class="shell" id="shell">
+      <!-- Primary Unified Workspace View -->
+      <div class="view-chat" id="chatView">
+        <header class="top-bar">
+          <button
+            class="history-trigger-btn"
+            id="historyTrigger"
+            type="button"
+            title="Chat history"
+            aria-label="Open History"
+            aria-controls="historyView"
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+              <path d="M3 3v5h5" />
+              <path d="M12 7v5l3 2" />
+            </svg>
+            <span>History</span>
+          </button>
+          <div class="top-actions">
+            <button
+              class="top-icon-btn"
+              id="clearBtn"
+              type="button"
+              title="New chat"
+              aria-label="New chat"
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 20h9" />
+                <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z" />
+              </svg>
+            </button>
+            <button
+              class="top-icon-btn"
+              id="settingsTrigger"
+              type="button"
+              title="Settings"
+              aria-label="Open Settings"
+              aria-controls="settingsView"
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="3" />
+                <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+              </svg>
+            </button>
+          </div>
+        </header>
+
+        <main class="thread" id="thread" aria-live="polite">
+          <div class="empty-state" id="emptyState">
+            <div class="empty-intro">
+              <div class="empty-mark" aria-hidden="true">
+                <img src="icons/icon128.png" alt="Agate" width="38" height="38" />
+              </div>
+              <h1 class="empty-title">What should I run on this tab?</h1>
+              <p class="empty-sub" id="emptyTabHint">Ready on the current page</p>
+            </div>
+
+            <div class="suggestions">
+              <button class="suggestion" type="button" data-prompt="What is on the screen?">
+                <span class="suggestion-text">What is on the screen?</span>
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M9 6l6 6-6 6" />
+                </svg>
+              </button>
+              <button class="suggestion" type="button" data-prompt="Answer this question and select the right option without submitting">
+                <span class="suggestion-text">Answer this question without submitting</span>
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M9 6l6 6-6 6" />
+                </svg>
+              </button>
+              <button class="suggestion" type="button" data-prompt="Copy all questions, ask chatgpt.com in a new tab, then return and fill the answers without submitting">
+                <span class="suggestion-text">Solve across tabs with ChatGPT</span>
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M9 6l6 6-6 6" />
+                </svg>
+              </button>
+              <button class="suggestion" type="button" data-prompt="Summarize this page simply">
+                <span class="suggestion-text">Summarize this page simply</span>
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M9 6l6 6-6 6" />
+                </svg>
+              </button>
+            </div>
+          </div>
+        </main>
+
+        <!-- Tactile Reasoning Effort Slider Popover -->
+        <div class="reasoning-popover" id="reasoningPopover" hidden role="dialog" aria-label="Reasoning effort">
+          <div class="reasoning-level-title" id="reasoningLevelTitle">Low</div>
+          <button class="reasoning-model-link" id="reasoningModelLink" type="button">
+            <span id="reasoningModelName">beam-free</span>
+            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M9 6l6 6-6 6" />
+            </svg>
+          </button>
+          <div class="reasoning-slider" id="reasoningSlider" role="slider" tabindex="0" aria-label="Reasoning level" aria-valuemin="0" aria-valuemax="3" aria-valuenow="0" aria-valuetext="Low">
+            <div class="slider-fill" id="sliderFill"></div>
+            <div class="slider-detents" id="sliderDetents">
+              <button class="detent-dot" type="button" data-effort-idx="0" aria-label="Low"></button>
+              <button class="detent-dot" type="button" data-effort-idx="1" aria-label="Medium"></button>
+              <button class="detent-dot" type="button" data-effort-idx="2" aria-label="High"></button>
+              <button class="detent-dot" type="button" data-effort-idx="3" aria-label="XHigh"></button>
+            </div>
+            <div class="slider-thumb" id="sliderThumb"></div>
+          </div>
+        </div>
+
+        <!-- Two-Pane Provider & Model Picker Popover -->
+        <div class="model-popover" id="modelPopover" hidden role="dialog" aria-label="Select provider and model">
+          <div class="popover-head">
+            <span class="popover-title">Provider &amp; model</span>
+            <button class="popover-refresh" id="refreshProvidersBtn" type="button" title="Re-scan installed agents">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+                <path d="M21 3v6h-6" />
+              </svg>
+              <span>Scan</span>
+            </button>
+          </div>
+
+          <div class="t3-picker-grid">
+            <div class="t3-provider-col" id="providerStrip" role="tablist" aria-label="Providers"></div>
+
+            <div class="t3-model-col">
+              <div class="model-search-wrap">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="11" cy="11" r="7" />
+                  <path d="M20 20l-3.5-3.5" />
+                </svg>
+                <input id="modelSearchInput" type="text" placeholder="Search or custom ID…" autocomplete="off" />
+              </div>
+              <div class="model-list" id="modelList" role="listbox" aria-label="Models"></div>
+            </div>
+          </div>
+
+          <div class="popover-foot" id="popoverFoot"></div>
+        </div>
+
+        <!-- Unified Single-Box Composer Dock (Idle <-> Compact Inline Steering + Pause/Stop) -->
+        <footer class="dock">
+          <div class="attach-tray" id="attachTray" hidden></div>
+          <div class="queue-tray" id="queueTray" hidden></div>
+
+          <form class="composer-row" id="composerForm">
+            <button
+              class="circle-btn"
+              id="highlightBtn"
+              type="button"
+              title="Highlight elements on screen"
+              aria-label="Highlight elements on screen"
+              aria-pressed="false"
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1" />
+              </svg>
+            </button>
+
+            <div class="composer-pill" id="composerPill" data-mode="idle">
+              <span class="live-dot" id="liveDot" hidden></span>
+              <span class="sr-only" id="liveStatus">Working…</span>
+              <button
+                class="attach-btn"
+                id="attachBtn"
+                type="button"
+                title="Upload files into context"
+                aria-label="Upload files into context"
+              >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+                </svg>
+              </button>
+              <input id="fileInput" type="file" multiple hidden />
+
+              <textarea
+                id="promptInput"
+                rows="1"
+                placeholder="Ask anything or describe a workflow…"
+                autocomplete="off"
+              ></textarea>
+
+              <div class="working-controls" id="workingSurface" hidden>
+                <span class="working-elapsed" id="liveElapsed">0s</span>
+                <button
+                  class="morph-pause-btn"
+                  id="pauseBtn"
+                  type="button"
+                  title="Pause"
+                  aria-label="Pause"
+                ></button>
+                <button
+                  class="morph-stop-btn"
+                  id="stopBtn"
+                  type="button"
+                  title="Stop"
+                  aria-label="Stop agent"
+                ></button>
+              </div>
+
+              <button
+                class="send-btn"
+                id="sendBtn"
+                type="submit"
+                title="Send"
+                aria-label="Send prompt"
+              >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 19V5M6 11l6-6 6 6" />
+                </svg>
+              </button>
+            </div>
+          </form>
+
+          <div class="dock-meta">
+            <button
+              class="meta-btn engine-trigger"
+              id="modelTrigger"
+              type="button"
+              aria-haspopup="dialog"
+              aria-expanded="false"
+            >
+              <span class="provider-glyph" id="providerGlyph"></span>
+              <span id="engineLabel">beam-free</span>
+              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M6 9l6 6 6-6" />
+              </svg>
+            </button>
+
+            <button
+              class="reasoning-pill-btn"
+              id="reasoningTrigger"
+              type="button"
+              aria-haspopup="dialog"
+              aria-expanded="false"
+              title="Adjust reasoning effort"
+            >
+              <span id="reasoningLabel">Low</span>
+            </button>
+          </div>
+        </footer>
+      </div>
+
+      <!-- Persistent Chat & Run History View -->
+      <section class="settings-view" id="historyView" hidden aria-label="History">
+        <header class="settings-head">
+          <button class="back-btn" id="closeHistoryBtn" type="button">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M15 18l-6-6 6-6" />
+            </svg>
+            <span>Back</span>
+          </button>
+          <span class="settings-title">History</span>
+          <button class="inline-action history-clear-btn" id="clearHistoryBtn" type="button">Clear</button>
+        </header>
+
+        <div class="history-scroll">
+          <div class="history-list" id="historyList"></div>
+          <div class="history-empty" id="historyEmpty" hidden>
+            <p class="history-empty-title">No runs yet</p>
+            <p class="history-empty-sub">Completed tasks and answers will appear here.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- Revamped Zeron/Synara Settings View -->
+      <section class="settings-view" id="settingsView" hidden aria-label="Settings">
+        <header class="settings-head">
+          <button class="back-btn" id="closeSettingsBtn" type="button">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M15 18l-6-6 6-6" />
+            </svg>
+            <span>Back</span>
+          </button>
+          <span class="settings-title">Settings</span>
+          <span class="saved-pill" id="savedPill">Saved</span>
+        </header>
+
+        <nav class="settings-tabs" id="settingsTabs" role="tablist" aria-label="Settings sections" style="--tab-idx: 0">
+          <span class="settings-tabs-slider" id="settingsTabsSlider" aria-hidden="true"></span>
+          <button class="settings-tab active" type="button" role="tab" aria-selected="true" data-settings-tab="general" data-tab-idx="0">General</button>
+          <button class="settings-tab" type="button" role="tab" aria-selected="false" data-settings-tab="agents" data-tab-idx="1">Agents</button>
+          <button class="settings-tab" type="button" role="tab" aria-selected="false" data-settings-tab="automation" data-tab-idx="2">Automation</button>
+        </nav>
+
+        <div class="settings-scroll">
+          <!-- TAB 1: GENERAL (Appearance + Overlay Visuals) -->
+          <div class="settings-pane" data-settings-pane="general">
+            <div class="settings-group">
+              <div class="group-header">
+                <h2 class="group-title">Appearance</h2>
+              </div>
+              <div class="theme-grid" role="radiogroup" aria-label="Theme" id="themeSegment">
+                <button class="seg-btn theme-card active" type="button" data-theme-value="dark" role="radio" aria-checked="true">
+                  <div class="theme-preview theme-preview-dark" aria-hidden="true">
+                    <span class="tp-bar"></span>
+                    <span class="tp-line tp-line-lg"></span>
+                    <span class="tp-line tp-line-sm"></span>
+                    <span class="tp-accent"></span>
+                  </div>
+                  <div class="theme-card-meta">
+                    <span class="theme-card-name">Obsidian</span>
+                    <span class="theme-card-desc">Deep dark</span>
+                  </div>
+                </button>
+                <button class="seg-btn theme-card" type="button" data-theme-value="light" role="radio" aria-checked="false">
+                  <div class="theme-preview theme-preview-light" aria-hidden="true">
+                    <span class="tp-bar"></span>
+                    <span class="tp-line tp-line-lg"></span>
+                    <span class="tp-line tp-line-sm"></span>
+                    <span class="tp-accent"></span>
+                  </div>
+                  <div class="theme-card-meta">
+                    <span class="theme-card-name">Paper</span>
+                    <span class="theme-card-desc">Crisp light</span>
+                  </div>
+                </button>
+              </div>
+            </div>
+
+            <div class="settings-group">
+              <div class="group-header">
+                <h2 class="group-title">On-screen presence</h2>
+              </div>
+              <div class="group-card">
+                <label class="setting-row toggle-row">
+                  <div class="row-copy">
+                    <span class="row-label">Soft glow &amp; live cursor</span>
+                    <span class="row-sub">Smoked-amethyst screen glow, HUD pill, and crisp cursor</span>
+                  </div>
+                  <input id="visualToggle" type="checkbox" checked />
+                </label>
+
+                <div class="row-divider"></div>
+
+                <label class="setting-row toggle-row">
+                  <div class="row-copy">
+                    <span class="row-label">Highlight referenced elements</span>
+                    <span class="row-sub">Outline matching controls when inspecting a page</span>
+                  </div>
+                  <input id="highlightToggle" type="checkbox" />
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <!-- TAB 2: AGENTS (Local Bridge + Installed Providers) -->
+          <div class="settings-pane" data-settings-pane="agents" hidden>
+            <div class="settings-group">
+              <div class="group-header">
+                <h2 class="group-title">Local ACP bridge</h2>
+                <span class="status-tag" id="bridgeStatusTag">Checking…</span>
+              </div>
+              <div class="group-card">
+                <div class="input-row">
+                  <div class="input-label-row">
+                    <label for="bridgeUrlInput">Bridge endpoint</label>
+                    <button class="inline-action" id="checkBridgeBtn" type="button">Re-scan</button>
+                  </div>
+                  <input id="bridgeUrlInput" type="url" value="http://127.0.0.1:49200" placeholder="http://127.0.0.1:49200" autocomplete="off" />
+                  <span class="row-sub" id="bridgeHint">Run <code>start-bridge.cmd</code> or <code>npm run bridge</code></span>
+                </div>
+              </div>
+            </div>
+
+            <div class="settings-group">
+              <div class="group-header">
+                <h2 class="group-title">Detected runtimes</h2>
+              </div>
+              <div class="group-card">
+                <div class="detected-list" id="settingsProviderList"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- TAB 3: AUTOMATION (Transport, Step Limit, Desktop Daemon) -->
+          <div class="settings-pane" data-settings-pane="automation" hidden>
+            <div class="settings-group">
+              <div class="group-header">
+                <h2 class="group-title">Execution engine</h2>
+              </div>
+              <div class="group-card">
+                <div class="setting-row stacked">
+                  <div class="row-copy">
+                    <span class="row-label">Input transport</span>
+                    <span class="row-sub" id="transportHint">Instant DOM execution with zero debugger banner</span>
+                  </div>
+                  <div class="segmented" role="radiogroup" aria-label="Input transport" id="transportSegment" style="--seg-idx: 0">
+                    <span class="seg-slider" aria-hidden="true"></span>
+                    <button class="seg-btn active" type="button" data-transport-value="fast-dom" data-seg-idx="0" role="radio" aria-checked="true">
+                      Fast DOM
+                    </button>
+                    <button class="seg-btn" type="button" data-transport-value="cdp" data-seg-idx="1" role="radio" aria-checked="false">
+                      CDP Input
+                    </button>
+                  </div>
+                </div>
+
+                <div class="row-divider"></div>
+
+                <div class="setting-row">
+                  <div class="row-copy">
+                    <span class="row-label">Step limit</span>
+                    <span class="row-sub">Goal mode runs until complete (∞ = unlimited)</span>
+                  </div>
+                  <div class="stepper">
+                    <button class="step-btn" id="stepMinusBtn" type="button" aria-label="Decrease step limit">−</button>
+                    <span class="step-val" id="maxStepsVal">∞</span>
+                    <button class="step-btn" id="stepPlusBtn" type="button" aria-label="Increase step limit">+</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="settings-group">
+              <div class="group-header">
+                <h2 class="group-title">Desktop OS daemon</h2>
+              </div>
+              <div class="group-card">
+                <label class="setting-row toggle-row">
+                  <div class="row-copy">
+                    <span class="row-label">External OS daemon</span>
+                    <span class="row-sub">Forward <code>os:</code> prompts to a standalone daemon</span>
+                  </div>
+                  <input id="daemonToggle" type="checkbox" />
+                </label>
+
+                <div class="daemon-fields" id="daemonFields" hidden>
+                  <div class="row-divider"></div>
+                  <div class="input-row">
+                    <div class="input-label-row">
+                      <label for="daemonUrlInput">Localhost URL</label>
+                    </div>
+                    <input id="daemonUrlInput" type="url" placeholder="http://127.0.0.1:49201" />
+                  </div>
+                  <div class="input-row">
+                    <div class="input-label-row">
+                      <label for="daemonTokenInput">Bearer token</label>
+                    </div>
+                    <input id="daemonTokenInput" type="password" placeholder="Per-session bearer token" />
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <script src="sidepanel.js"></script>
+  </body>
+</html>

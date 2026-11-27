@@ -1,0 +1,2284 @@
+﻿[Console]::InputEncoding  = New-Object System.Text.UTF8Encoding($false)
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+
+$nativeDll = Join-Path $env:TEMP "universal-cua-native-v23.dll"
+$nativeCs = @"
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Windows.Forms;
+
+public class UniversalWinInfo {
+  public long hwnd;
+  public string title;
+  public int x;
+  public int y;
+  public int width;
+  public int height;
+}
+
+public class UniversalNativeInput {
+  [StructLayout(LayoutKind.Sequential)]
+  public struct INPUT {
+    public uint type;
+    public INPUTUNION u;
+  }
+  [StructLayout(LayoutKind.Explicit)]
+  public struct INPUTUNION {
+    [FieldOffset(0)] public MOUSEINPUT mi;
+    [FieldOffset(0)] public KEYBDINPUT ki;
+  }
+  [StructLayout(LayoutKind.Sequential)]
+  public struct MOUSEINPUT {
+    public int dx; public int dy; public uint mouseData; public uint dwFlags; public uint time; public IntPtr dwExtraInfo;
+  }
+  [StructLayout(LayoutKind.Sequential)]
+  public struct KEYBDINPUT {
+    public ushort wVk; public ushort wScan; public uint dwFlags; public uint time; public IntPtr dwExtraInfo;
+  }
+  [StructLayout(LayoutKind.Sequential)]
+  public struct RECT { public int Left, Top, Right, Bottom; }
+  [StructLayout(LayoutKind.Sequential)]
+  public struct POINT { public int X, Y; }
+
+  public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
+  [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT lpPoint);
+  [DllImport("user32.dll")] public static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+  [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+  [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+  [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hWnd, IntPtr hdcBlt, uint nFlags);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+  [DllImport("user32.dll")] public static extern int GetWindowTextLength(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+  [DllImport("user32.dll")] public static extern int GetSystemMetrics(int nIndex);
+  [DllImport("user32.dll")] private static extern IntPtr SetProcessDpiAwarenessContext(IntPtr value);
+  [DllImport("user32.dll")] private static extern bool SetProcessDPIAware();
+  [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(IntPtr hWnd, int attribute, out int value, int size);
+
+  private static bool dpiInitialized = false;
+  public static void EnableDpiAwareness() {
+    if (dpiInitialized) return;
+    dpiInitialized = true;
+    try {
+      // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (HANDLE)-4
+      if (SetProcessDpiAwarenessContext(new IntPtr(-4)) != IntPtr.Zero) return;
+    } catch {}
+    try { SetProcessDPIAware(); } catch {}
+  }
+
+  public static Rectangle GetFullScreenBounds() {
+    EnableDpiAwareness();
+    Rectangle b = Screen.PrimaryScreen.Bounds;
+    int smW = GetSystemMetrics(0);
+    int smH = GetSystemMetrics(1);
+    int w = Math.Max(b.Width, smW);
+    int h = Math.Max(b.Height, smH);
+    return new Rectangle(b.Left, b.Top, w, h);
+  }
+  [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", SetLastError = true)]
+  private static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam, uint flags, uint timeout, out IntPtr result);
+  [DllImport("user32.dll")] private static extern bool IsHungAppWindow(IntPtr hWnd);
+
+  // Orca-grade DWMWA_CLOAKED check: skips windows hidden on other Win11 virtual desktops
+  public static bool IsWindowCloaked(IntPtr hWnd) {
+    try {
+      int cloaked = 0;
+      return DwmGetWindowAttribute(hWnd, 14, out cloaked, sizeof(int)) == 0 && cloaked != 0;
+    } catch { return false; }
+  }
+
+  public static bool IsWindowHung(IntPtr hWnd, uint timeoutMs) {
+    IntPtr res;
+    if (SendMessageTimeout(hWnd, 0, IntPtr.Zero, IntPtr.Zero, 0x0002, timeoutMs, out res) != IntPtr.Zero) return false;
+    return Marshal.GetLastWin32Error() == 1460 || IsHungAppWindow(hWnd);
+  }
+
+  public static string GetClassNameSafe(IntPtr hWnd) {
+    try {
+      var sb = new StringBuilder(256);
+      int n = GetClassName(hWnd, sb, sb.Capacity);
+      return n > 0 ? sb.ToString() : "";
+    } catch { return ""; }
+  }
+
+  // Silently wake a minimized window behind the user's active app (SW_SHOWNOACTIVATE + HWND_BOTTOM)
+  // so Windows UIA controls become drivable in the background without stealing foreground focus!
+  public static bool RestoreBackgroundWindow(IntPtr hWnd) {
+    if (hWnd == IntPtr.Zero || !IsIconic(hWnd)) return false;
+    try {
+      ShowWindow(hWnd, 4); // SW_SHOWNOACTIVATE
+      SetWindowPos(hWnd, new IntPtr(1), 0, 0, 0, 0, 0x0013); // HWND_BOTTOM | SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
+      Thread.Sleep(55);
+      return true;
+    } catch { return false; }
+  }
+
+  public static string GetTitleSafe(IntPtr hWnd) {
+    if (hWnd == IntPtr.Zero) return "";
+    int len = GetWindowTextLength(hWnd);
+    if (len <= 0) return "";
+    var sb = new StringBuilder(len + 1);
+    GetWindowText(hWnd, sb, sb.Capacity);
+    return sb.ToString();
+  }
+
+  public static void Click(int x, int y, uint downFlag, uint upFlag, int clickCount) {
+    SetCursorPos(x, y);
+    int n = Math.Max(1, Math.Min(3, clickCount));
+    var inputs = new INPUT[n * 2];
+    for (int i = 0; i < n; i++) {
+      inputs[i * 2].type = 0; inputs[i * 2].u.mi.dwFlags = downFlag;
+      inputs[i * 2 + 1].type = 0; inputs[i * 2 + 1].u.mi.dwFlags = upFlag;
+    }
+    SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(INPUT)));
+  }
+
+  public static void Hover(int x, int y) {
+    SetCursorPos(x, y);
+  }
+
+  public static void SmoothMove(int tx, int ty, int steps) {
+    POINT cur;
+    if (!GetCursorPos(out cur)) {
+      SetCursorPos(tx, ty);
+      return;
+    }
+    int n = Math.Max(1, Math.Min(8, steps));
+    for (int i = 1; i <= n; i++) {
+      double t = (double)i / n;
+      double ease = 1.0 - Math.Pow(1.0 - t, 3.0);
+      int nx = cur.X + (int)Math.Round((tx - cur.X) * ease);
+      int ny = cur.Y + (int)Math.Round((ty - cur.Y) * ease);
+      SetCursorPos(nx, ny);
+      if (i < n) Thread.Sleep(5);
+    }
+  }
+
+  public static void Wheel(int x, int y, int deltaY) {
+    SetCursorPos(x, y);
+    var inputs = new INPUT[1];
+    inputs[0].type = 0;
+    inputs[0].u.mi.dwFlags = 0x0800; // MOUSEEVENTF_WHEEL
+    inputs[0].u.mi.mouseData = unchecked((uint)deltaY);
+    SendInput(1, inputs, Marshal.SizeOf(typeof(INPUT)));
+  }
+
+  public static void Drag(int x1, int y1, int x2, int y2, int steps) {
+    int count = Math.Max(6, Math.Min(40, steps));
+    SetCursorPos(x1, y1);
+    Thread.Sleep(40);
+    var down = new INPUT[1];
+    down[0].type = 0; down[0].u.mi.dwFlags = 0x0002;
+    SendInput(1, down, Marshal.SizeOf(typeof(INPUT)));
+    Thread.Sleep(55);
+    for (int i = 1; i <= count; i++) {
+      double t = (double)i / count;
+      double ease = t < 0.5 ? 2.0 * t * t : 1.0 - Math.Pow(-2.0 * t + 2.0, 2.0) / 2.0;
+      int cx = x1 + (int)Math.Round((x2 - x1) * ease);
+      int cy = y1 + (int)Math.Round((y2 - y1) * ease);
+      SetCursorPos(cx, cy);
+      Thread.Sleep(11);
+    }
+    Thread.Sleep(55);
+    var up = new INPUT[1];
+    up[0].type = 0; up[0].u.mi.dwFlags = 0x0004;
+    SendInput(1, up, Marshal.SizeOf(typeof(INPUT)));
+  }
+
+  public static void TypeUnicode(string text) {
+    var list = new List<INPUT>(text.Length * 2);
+    foreach (char c in text) {
+      if (c == '\r') continue;
+      if (c == '\n' || c == '\t') {
+        ushort vk = (ushort)(c == '\n' ? 0x0D : 0x09);
+        var kd = new INPUT { type = 1 }; kd.u.ki.wVk = vk; list.Add(kd);
+        var ku = new INPUT { type = 1 }; ku.u.ki.wVk = vk; ku.u.ki.dwFlags = 0x0002; list.Add(ku);
+        continue;
+      }
+      var down = new INPUT { type = 1 };
+      down.u.ki.wScan = c;
+      down.u.ki.dwFlags = 0x0004;
+      var up = new INPUT { type = 1 };
+      up.u.ki.wScan = c;
+      up.u.ki.dwFlags = 0x0004 | 0x0002;
+      list.Add(down); list.Add(up);
+    }
+    if (list.Count > 0) SendInput((uint)list.Count, list.ToArray(), Marshal.SizeOf(typeof(INPUT)));
+  }
+
+  public static void KeyChord(ushort[] mods, ushort vk) {
+    var list = new List<INPUT>();
+    foreach (ushort m in mods) {
+      var d = new INPUT { type = 1 }; d.u.ki.wVk = m; list.Add(d);
+    }
+    var kd = new INPUT { type = 1 }; kd.u.ki.wVk = vk; list.Add(kd);
+    var ku = new INPUT { type = 1 }; ku.u.ki.wVk = vk; ku.u.ki.dwFlags = 0x0002; list.Add(ku);
+    for (int i = mods.Length - 1; i >= 0; i--) {
+      var u = new INPUT { type = 1 }; u.u.ki.wVk = mods[i]; u.u.ki.dwFlags = 0x0002; list.Add(u);
+    }
+    SendInput((uint)list.Count, list.ToArray(), Marshal.SizeOf(typeof(INPUT)));
+  }
+
+  public static List<UniversalWinInfo> ListWindows() {
+    var results = new List<UniversalWinInfo>();
+    EnumWindows((hWnd, lParam) => {
+      if (!IsWindowVisible(hWnd) || IsWindowCloaked(hWnd)) return true;
+      int len = GetWindowTextLength(hWnd);
+      if (len <= 0) return true;
+      var sb = new StringBuilder(len + 1);
+      GetWindowText(hWnd, sb, sb.Capacity);
+      string t = sb.ToString();
+      if (t.IndexOf("UniversalAgentDesktopOverlay", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+      if (string.Equals(t, "Program Manager", StringComparison.OrdinalIgnoreCase)) return true;
+      RECT r;
+      GetWindowRect(hWnd, out r);
+      results.Add(new UniversalWinInfo {
+        hwnd = hWnd.ToInt64(),
+        title = t,
+        x = r.Left, y = r.Top,
+        width = r.Right - r.Left, height = r.Bottom - r.Top
+      });
+      return true;
+    }, IntPtr.Zero);
+    return results;
+  }
+
+  public static string NormalizeText(string s) {
+    if (string.IsNullOrEmpty(s)) return "";
+    return s
+      .Replace('\u2018', '\'').Replace('\u2019', '\'')
+      .Replace('\u201C', '"').Replace('\u201D', '"')
+      .Replace('\u2013', '-').Replace('\u2014', '-')
+      .Replace('\u00A0', ' ')
+      .Trim();
+  }
+
+  private static string GetProcessNameCached(IntPtr hWnd, Dictionary<uint, string> cache) {
+    try {
+      uint pid;
+      GetWindowThreadProcessId(hWnd, out pid);
+      if (pid == 0) return "";
+      string cached;
+      if (cache.TryGetValue(pid, out cached)) return cached;
+      string name = "";
+      try {
+        using (var p = Process.GetProcessById((int)pid)) {
+          name = p.ProcessName ?? "";
+        }
+      } catch {}
+      cache[pid] = name;
+      return name;
+    } catch {
+      return "";
+    }
+  }
+
+  private static bool IsShellNoiseWindow(string title, string proc) {
+    if (string.Equals(title, "Program Manager", StringComparison.OrdinalIgnoreCase)) return true;
+    if (title.StartsWith("Jump List", StringComparison.OrdinalIgnoreCase)) return true;
+    if (title.IndexOf("AgentCursorOverlay", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+    if (title.IndexOf("UniversalAgentDesktopOverlay", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+    if (string.Equals(proc, "ShellExperienceHost", StringComparison.OrdinalIgnoreCase)) return true;
+    if (string.Equals(proc, "StartMenuExperienceHost", StringComparison.OrdinalIgnoreCase)) return true;
+    if (string.Equals(proc, "SearchHost", StringComparison.OrdinalIgnoreCase)) return true;
+    return false;
+  }
+
+  private static bool IsHostTerminalOrEditor(string proc) {
+    if (string.IsNullOrEmpty(proc)) return false;
+    string p = proc.ToLowerInvariant();
+    return p == "windowsterminal" || p == "openconsole" || p == "cmd" || p == "pwsh" ||
+           p == "powershell" || p == "conhost" || p == "code" || p == "cursor" ||
+           p == "windsurf" || p == "opencode" || p == "goat";
+  }
+
+  private static bool MatchesExpectedProc(string proc, string expectedProcs) {
+    if (string.IsNullOrEmpty(expectedProcs)) return true;
+    if (string.IsNullOrEmpty(proc)) return false;
+    foreach (string part in expectedProcs.Split('|')) {
+      string p = part.Trim();
+      if (!string.IsNullOrEmpty(p) && string.Equals(proc, p, StringComparison.OrdinalIgnoreCase)) return true;
+    }
+    return false;
+  }
+
+  public static IntPtr FindWindowByTitle(string needle) {
+    return FindWindowByTitle(needle, "");
+  }
+
+  public static IntPtr FindWindowByTitle(string needle, string expectedProcs) {
+    string q = NormalizeText(needle);
+    if (string.IsNullOrEmpty(q)) return IntPtr.Zero;
+    bool hasProcConstraint = !string.IsNullOrWhiteSpace(expectedProcs);
+    var procCache = new Dictionary<uint, string>(32);
+    IntPtr exactOnScreen = IntPtr.Zero;
+    IntPtr suffixOnScreen = IntPtr.Zero;
+    IntPtr appOnScreen = IntPtr.Zero;
+    IntPtr terminalOnScreen = IntPtr.Zero;
+    IntPtr visibleMin = IntPtr.Zero;
+    IntPtr hiddenMatch = IntPtr.Zero;
+
+    EnumWindows((hWnd, lParam) => {
+      int len = GetWindowTextLength(hWnd);
+      if (len <= 0) return true;
+      var sb = new StringBuilder(len + 1);
+      GetWindowText(hWnd, sb, sb.Capacity);
+      string title = NormalizeText(sb.ToString());
+      if (title.StartsWith("Jump List", StringComparison.OrdinalIgnoreCase) ||
+          title.IndexOf("AgentCursorOverlay", StringComparison.OrdinalIgnoreCase) >= 0) {
+        return true;
+      }
+
+      bool visible = IsWindowVisible(hWnd) && !IsWindowCloaked(hWnd);
+      bool exact = string.Equals(title, q, StringComparison.OrdinalIgnoreCase);
+      bool suffix = title.EndsWith(" - " + q, StringComparison.OrdinalIgnoreCase) ||
+                    title.EndsWith(" | " + q, StringComparison.OrdinalIgnoreCase);
+      bool titleSub = exact || suffix || title.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0;
+
+      string proc = "";
+      if (hasProcConstraint) {
+        proc = GetProcessNameCached(hWnd, procCache);
+        if (!MatchesExpectedProc(proc, expectedProcs)) return true;
+        // ApplicationFrameHost hosts multiple Win11 UWP apps (Calculator, Settings, Photos):
+        // require exact title match when matched through ApplicationFrameHost.
+        if (string.Equals(proc, "ApplicationFrameHost", StringComparison.OrdinalIgnoreCase) && !exact) return true;
+        if (!titleSub && !string.Equals(proc, q, StringComparison.OrdinalIgnoreCase)) {
+          // Process matched an explicit known alias (e.g. CalculatorApp, Notepad, msedge, chrome, explorer)
+          titleSub = true;
+        }
+      } else {
+        if (!titleSub && visible) {
+          proc = GetProcessNameCached(hWnd, procCache);
+          if (!string.IsNullOrEmpty(proc) &&
+              (string.Equals(proc, q, StringComparison.OrdinalIgnoreCase) ||
+               proc.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0)) {
+            titleSub = true;
+          }
+        }
+      }
+      if (!titleSub) return true;
+
+      if (visible && string.IsNullOrEmpty(proc)) {
+        proc = GetProcessNameCached(hWnd, procCache);
+      }
+      if (IsShellNoiseWindow(title, proc)) return true;
+
+      bool isHostTerm = !hasProcConstraint && IsHostTerminalOrEditor(proc) &&
+                        !string.Equals(proc, q, StringComparison.OrdinalIgnoreCase) &&
+                        q.IndexOf("terminal", StringComparison.OrdinalIgnoreCase) < 0 &&
+                        q.IndexOf("code", StringComparison.OrdinalIgnoreCase) < 0;
+
+      if (visible) {
+        RECT r;
+        GetWindowRect(hWnd, out r);
+        if (!IsIconic(hWnd) && r.Left > -10000 && r.Top > -10000 && (r.Right - r.Left) > 80) {
+          if (exact && !isHostTerm) {
+            exactOnScreen = hWnd;
+            return false;
+          }
+          if (suffix && !isHostTerm && suffixOnScreen == IntPtr.Zero) {
+            suffixOnScreen = hWnd;
+          } else if (!isHostTerm && appOnScreen == IntPtr.Zero) {
+            appOnScreen = hWnd;
+          } else if (isHostTerm && terminalOnScreen == IntPtr.Zero) {
+            terminalOnScreen = hWnd;
+          }
+        } else if (visibleMin == IntPtr.Zero && !isHostTerm) {
+          visibleMin = hWnd;
+        }
+      } else if (hiddenMatch == IntPtr.Zero && !isHostTerm) {
+        hiddenMatch = hWnd;
+      }
+      return true;
+    }, IntPtr.Zero);
+
+    if (exactOnScreen != IntPtr.Zero) return exactOnScreen;
+    if (suffixOnScreen != IntPtr.Zero) return suffixOnScreen;
+    if (appOnScreen != IntPtr.Zero) return appOnScreen;
+    if (visibleMin != IntPtr.Zero) return visibleMin;
+    if (terminalOnScreen != IntPtr.Zero) return terminalOnScreen;
+    return hiddenMatch;
+  }
+
+  public static long FocusHwnd(IntPtr hWnd) {
+    if (hWnd == IntPtr.Zero) return 0;
+    RECT r;
+    GetWindowRect(hWnd, out r);
+    if (!IsWindowVisible(hWnd) || IsIconic(hWnd) || r.Left < -10000 || r.Top < -10000) {
+      ShowWindow(hWnd, 9); // SW_RESTORE
+    }
+    uint fgPid;
+    IntPtr fg = GetForegroundWindow();
+    uint fgTid = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, out fgPid) : 0;
+    uint curTid = GetCurrentThreadId();
+    bool attached = false;
+    if (fgTid != 0 && fgTid != curTid) {
+      attached = AttachThreadInput(curTid, fgTid, true);
+    }
+    try {
+      BringWindowToTop(hWnd);
+      SetForegroundWindow(hWnd);
+    } finally {
+      if (attached) AttachThreadInput(curTid, fgTid, false);
+    }
+    return hWnd.ToInt64();
+  }
+
+  public static long FocusWindow(string needle) {
+    return FocusWindow(needle, "");
+  }
+
+  public static long FocusWindow(string needle, string expectedProcs) {
+    IntPtr hWnd = FindWindowByTitle(needle, expectedProcs);
+    return FocusHwnd(hWnd);
+  }
+
+  public static long SetWindowState(string needle, int cmd) {
+    IntPtr hWnd = FindWindowByTitle(needle);
+    if (hWnd == IntPtr.Zero) return 0;
+    ShowWindow(hWnd, cmd);
+    return hWnd.ToInt64();
+  }
+
+  public static long MoveResizeWindow(string needle, int x, int y, int width, int height) {
+    IntPtr hWnd = FindWindowByTitle(needle);
+    if (hWnd == IntPtr.Zero) return 0;
+    SetWindowPos(hWnd, IntPtr.Zero, x, y, width, height, 0x0004); // SWP_NOZORDER
+    return hWnd.ToInt64();
+  }
+}
+
+public class UniversalDesktopOverlayForm : Form {
+  [StructLayout(LayoutKind.Sequential)]
+  private struct BLENDFUNCTION {
+    public byte BlendOp;
+    public byte BlendFlags;
+    public byte SourceConstantAlpha;
+    public byte AlphaFormat;
+  }
+  [StructLayout(LayoutKind.Sequential)]
+  private struct SIZE { public int cx; public int cy; }
+
+  [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
+  private static extern bool UpdateLayeredWindow(
+    IntPtr hwnd, IntPtr hdcDst, ref UniversalNativeInput.POINT pptDst, ref SIZE psize,
+    IntPtr hdcSrc, ref UniversalNativeInput.POINT pptSrc, uint crKey,
+    ref BLENDFUNCTION pblend, uint dwFlags);
+  [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
+  private static extern IntPtr GetDC(IntPtr hWnd);
+  [DllImport("user32.dll", ExactSpelling = true)]
+  private static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+  [DllImport("gdi32.dll", ExactSpelling = true, SetLastError = true)]
+  private static extern IntPtr CreateCompatibleDC(IntPtr hDC);
+  [DllImport("gdi32.dll", ExactSpelling = true, SetLastError = true)]
+  private static extern bool DeleteDC(IntPtr hdc);
+  [DllImport("gdi32.dll", ExactSpelling = true)]
+  private static extern IntPtr SelectObject(IntPtr hDC, IntPtr hObject);
+  [DllImport("gdi32.dll", ExactSpelling = true, SetLastError = true)]
+  private static extern bool DeleteObject(IntPtr hObject);
+
+  private int cursorX = -200;
+  private int cursorY = -200;
+  private bool showCursor = false;
+  private int pulseStage = 0;
+  private string statusText = "Agate working";
+  private bool hasSelectionBox = false;
+  private Rectangle selectionBox = Rectangle.Empty;
+  private Bitmap cachedBmp = null;
+  private readonly System.Windows.Forms.Timer idleTimer;
+  private readonly System.Windows.Forms.Timer pulseTimer;
+  private readonly System.Windows.Forms.Timer statusResetTimer;
+
+  public UniversalDesktopOverlayForm() {
+    UniversalNativeInput.EnableDpiAwareness();
+    this.Text = "UniversalAgentDesktopOverlay";
+    this.AutoScaleMode = AutoScaleMode.None;
+    this.FormBorderStyle = FormBorderStyle.None;
+    this.ShowInTaskbar = false;
+    this.TopMost = true;
+    this.StartPosition = FormStartPosition.Manual;
+    this.Bounds = UniversalNativeInput.GetFullScreenBounds();
+
+    // Keep overlay steady across multi-step LLM thinking pauses (12s) so it never blinks off/on mid-task
+    this.idleTimer = new System.Windows.Forms.Timer();
+    this.idleTimer.Interval = 12000;
+    this.idleTimer.Tick += (s, e) => {
+      this.idleTimer.Stop();
+      this.statusResetTimer.Stop();
+      this.pulseTimer.Stop();
+      this.showCursor = false;
+      this.hasSelectionBox = false;
+      this.Hide();
+      if (this.cachedBmp != null) { this.cachedBmp.Dispose(); this.cachedBmp = null; }
+    };
+
+    // Prevents transient action labels ("Pressing Enter") from lingering after the action finishes
+    this.statusResetTimer = new System.Windows.Forms.Timer();
+    this.statusResetTimer.Interval = 900;
+    this.statusResetTimer.Tick += (s, e) => {
+      this.statusResetTimer.Stop();
+      if (this.Visible && this.statusText != "Agate working") {
+        this.statusText = "Agate working";
+        this.RenderLayered();
+      }
+    };
+
+    this.pulseTimer = new System.Windows.Forms.Timer();
+    this.pulseTimer.Interval = 32;
+    this.pulseTimer.Tick += (s, e) => {
+      if (this.pulseStage > 0) {
+        this.pulseStage--;
+        this.RenderLayered();
+      } else {
+        this.pulseTimer.Stop();
+      }
+    };
+  }
+
+  protected override void Dispose(bool disposing) {
+    if (disposing) {
+      try { this.idleTimer.Dispose(); } catch {}
+      try { this.statusResetTimer.Dispose(); } catch {}
+      try { this.pulseTimer.Dispose(); } catch {}
+      if (this.cachedBmp != null) { this.cachedBmp.Dispose(); this.cachedBmp = null; }
+    }
+    base.Dispose(disposing);
+  }
+
+  protected override bool ShowWithoutActivation { get { return true; } }
+
+  protected override CreateParams CreateParams {
+    get {
+      CreateParams cp = base.CreateParams;
+      // WS_EX_TOPMOST (0x8) | WS_EX_TRANSPARENT (0x20) | WS_EX_TOOLWINDOW (0x80) | WS_EX_LAYERED (0x80000) | WS_EX_NOACTIVATE (0x08000000)
+      cp.ExStyle |= 0x080800A8;
+      return cp;
+    }
+  }
+
+  private void SyncFullBounds() {
+    Rectangle full = UniversalNativeInput.GetFullScreenBounds();
+    if (this.Bounds != full) this.Bounds = full;
+  }
+
+  public void ActivateOverlay(string label) {
+    string next = string.IsNullOrEmpty(label) ? "Agate working" : label;
+    this.statusText = next;
+    SyncFullBounds();
+    if (!this.showCursor || this.cursorX < 0 || this.cursorY < 0) {
+      this.cursorX = this.Width / 2;
+      this.cursorY = (int)Math.Round(this.Height * 0.09);
+      this.showCursor = true;
+    }
+    if (!this.Visible) this.Show();
+    this.statusResetTimer.Stop();
+    if (next != "Agate working") this.statusResetTimer.Start();
+    this.idleTimer.Stop();
+    this.idleTimer.Start();
+    this.RenderLayered();
+  }
+
+  public void SetAgentCursor(int x, int y, bool pulse) {
+    SyncFullBounds();
+    this.cursorX = x - this.Bounds.Left;
+    this.cursorY = y - this.Bounds.Top;
+    this.showCursor = true;
+    if (!this.Visible) this.Show();
+    if (pulse) {
+      this.pulseStage = 7;
+      this.pulseTimer.Start();
+    }
+    this.idleTimer.Stop();
+    this.idleTimer.Start();
+    this.RenderLayered();
+  }
+
+  public void SetSelectionBox(int x1, int y1, int x2, int y2) {
+    SyncFullBounds();
+    int left = Math.Min(x1, x2) - this.Bounds.Left;
+    int top = Math.Min(y1, y2) - this.Bounds.Top;
+    int width = Math.Max(2, Math.Abs(x2 - x1));
+    int height = Math.Max(2, Math.Abs(y2 - y1));
+    this.selectionBox = new Rectangle(left, top, width, height);
+    this.hasSelectionBox = true;
+    if (!this.Visible) this.Show();
+    this.idleTimer.Stop();
+    this.idleTimer.Start();
+    this.RenderLayered();
+  }
+
+  public void ClearSelectionBox() {
+    this.hasSelectionBox = false;
+    if (this.Visible) this.RenderLayered();
+  }
+
+  public void HideOverlay() {
+    this.idleTimer.Stop();
+    this.statusResetTimer.Stop();
+    this.pulseTimer.Stop();
+    this.showCursor = false;
+    this.hasSelectionBox = false;
+    this.Hide();
+    if (this.cachedBmp != null) { this.cachedBmp.Dispose(); this.cachedBmp = null; }
+  }
+
+  private static GraphicsPath RoundedRect(RectangleF r, float radius) {
+    var path = new GraphicsPath();
+    float d = Math.Min(radius * 2f, Math.Min(r.Width, r.Height));
+    path.AddArc(r.X, r.Y, d, d, 180, 90);
+    path.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+    path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+    path.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+    path.CloseFigure();
+    return path;
+  }
+
+  private static Font CreateHudFont(float fontPx) {
+    try { return new Font("Segoe UI Variable Text", fontPx, FontStyle.Regular, GraphicsUnit.Pixel); } catch {}
+    try { return new Font("Segoe UI Semibold", fontPx, FontStyle.Regular, GraphicsUnit.Pixel); } catch {}
+    return new Font(FontFamily.GenericSansSerif, fontPx, FontStyle.Regular, GraphicsUnit.Pixel);
+  }
+
+  // True 32-bit premultiplied ARGB compositing via UpdateLayeredWindow with reusable Bitmap buffer
+  // (avoids allocating 8MB full-screen bitmaps on every cursor frame so desktop stays buttery smooth).
+  private void RenderLayered() {
+    if (!this.IsHandleCreated || this.IsDisposed) return;
+    int w = Math.Max(1, this.Width);
+    int h = Math.Max(1, this.Height);
+
+    if (this.cachedBmp == null || this.cachedBmp.Width != w || this.cachedBmp.Height != h) {
+      if (this.cachedBmp != null) this.cachedBmp.Dispose();
+      this.cachedBmp = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+    }
+    var bmp = this.cachedBmp;
+    {
+      using (var g = Graphics.FromImage(bmp)) {
+        g.Clear(Color.Transparent);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+        g.CompositingQuality = CompositingQuality.HighQuality;
+        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+
+        float scale = 1f;
+        try {
+          using (var sg = this.CreateGraphics()) { scale = Math.Max(1f, sg.DpiX / 96f); }
+        } catch {}
+
+        // 1. Screen perimeter glow
+        {
+          float glowDepth = (float)Math.Round(34f * scale);
+          Color glowEdge = Color.FromArgb(208, 140, 98, 196);  // Luminous Agate amethyst edge
+          Color glowMid  = Color.FromArgb(88, 108, 74, 160);   // Deep dusk amethyst mid-falloff
+          Color glowZero = Color.FromArgb(0, 102, 68, 152);
+          var blend = new ColorBlend(3) {
+            Colors = new Color[] { glowEdge, glowMid, glowZero },
+            Positions = new float[] { 0f, 0.44f, 1f }
+          };
+
+          using (var topBr = new LinearGradientBrush(new PointF(0, 0), new PointF(0, glowDepth), glowEdge, glowZero)) {
+            topBr.InterpolationColors = blend;
+            g.FillRectangle(topBr, 0, 0, w, glowDepth);
+          }
+          using (var botBr = new LinearGradientBrush(new PointF(0, h), new PointF(0, h - glowDepth), glowEdge, glowZero)) {
+            botBr.InterpolationColors = blend;
+            g.FillRectangle(botBr, 0, h - glowDepth, w, glowDepth);
+          }
+          using (var leftBr = new LinearGradientBrush(new PointF(0, 0), new PointF(glowDepth, 0), glowEdge, glowZero)) {
+            leftBr.InterpolationColors = blend;
+            g.FillRectangle(leftBr, 0, 0, glowDepth, h);
+          }
+          using (var rightBr = new LinearGradientBrush(new PointF(w, 0), new PointF(w - glowDepth, 0), glowEdge, glowZero)) {
+            rightBr.InterpolationColors = blend;
+            g.FillRectangle(rightBr, w - glowDepth, 0, glowDepth, h);
+          }
+          float rimW = Math.Max(2.5f, 2.5f * scale);
+          using (var rimPen = new Pen(Color.FromArgb(232, 174, 138, 224), rimW)) {
+            g.DrawRectangle(rimPen, rimW / 2f, rimW / 2f, w - rimW, h - rimW);
+          }
+        }
+
+        // Optional live Google Lens precision selection box
+        if (this.hasSelectionBox && this.selectionBox.Width > 4 && this.selectionBox.Height > 4) {
+          var sr = new RectangleF(this.selectionBox.X, this.selectionBox.Y, this.selectionBox.Width, this.selectionBox.Height);
+          using (var sp = RoundedRect(sr, 10f * scale)) {
+            using (var sFill = new SolidBrush(Color.FromArgb(26, 146, 119, 176))) { g.FillPath(sFill, sp); }
+            using (var sStroke = new Pen(Color.FromArgb(228, 185, 163, 210), 2f * scale)) { g.DrawPath(sStroke, sp); }
+          }
+        }
+
+        // 2. Slim Agate floating HUD pill with exact vertical text centering
+        {
+          string text = string.IsNullOrEmpty(this.statusText) ? "Agate working" : this.statusText;
+          float fontPx = 11.5f * scale;
+          using (var font = CreateHudFont(fontPx))
+          using (var sfMeasure = new StringFormat(StringFormat.GenericTypographic) { FormatFlags = StringFormatFlags.NoWrap | StringFormatFlags.MeasureTrailingSpaces })
+          using (var sfDraw = new StringFormat(StringFormat.GenericTypographic) { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Near, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap }) {
+            float padL = 11f * scale;
+            float padR = 12f * scale;
+            float dotSize = 6f * scale;
+            float dotGap = 8f * scale;
+            float maxTextW = 360f * scale;
+            SizeF measured = g.MeasureString(text, font, (int)Math.Ceiling(maxTextW), sfMeasure);
+            float textW = Math.Min(maxTextW, (float)Math.Ceiling(measured.Width) + 2f * scale);
+            float pillW = (float)Math.Round(padL + dotSize + dotGap + textW + padR);
+            float pillH = (float)Math.Round(28f * scale);
+            float pillX = (float)Math.Round((w - pillW) / 2f);
+            float pillY = (float)Math.Round(12f * scale);
+
+            var shFar = new RectangleF(pillX - 1.5f * scale, pillY + 5f * scale, pillW + 3f * scale, pillH + 1.5f * scale);
+            using (var spFar = RoundedRect(shFar, (pillH + 1.5f * scale) / 2f))
+            using (var sbFar = new SolidBrush(Color.FromArgb(30, 0, 0, 0))) { g.FillPath(sbFar, spFar); }
+
+            var shNear = new RectangleF(pillX - 0.5f * scale, pillY + 2f * scale, pillW + 1f * scale, pillH + 0.5f * scale);
+            using (var spNear = RoundedRect(shNear, pillH / 2f))
+            using (var sbNear = new SolidBrush(Color.FromArgb(56, 0, 0, 0))) { g.FillPath(sbNear, spNear); }
+
+            var pillRect = new RectangleF(pillX, pillY, pillW, pillH);
+            using (var pillPath = RoundedRect(pillRect, pillH / 2f)) {
+              using (var bgGrad = new LinearGradientBrush(
+                new PointF(pillX, pillY), new PointF(pillX, pillY + pillH),
+                Color.FromArgb(242, 26, 26, 33), Color.FromArgb(244, 13, 13, 17))) {
+                g.FillPath(bgGrad, pillPath);
+              }
+              using (var outerRim = new Pen(Color.FromArgb(52, 255, 255, 255), Math.Max(1f, scale))) {
+                g.DrawPath(outerRim, pillPath);
+              }
+            }
+            var innerRect = new RectangleF(pillX + 1f * scale, pillY + 1f * scale, pillW - 2f * scale, pillH - 2f * scale);
+            using (var innerPath = RoundedRect(innerRect, (pillH - 2f * scale) / 2f))
+            using (var innerPen = new Pen(Color.FromArgb(24, 185, 163, 210), Math.Max(1f, 0.9f * scale))) {
+              g.DrawPath(innerPen, innerPath);
+            }
+
+            float dx = pillX + padL;
+            float dy = pillY + (pillH - dotSize) / 2f;
+            float haloPad = 2.6f * scale;
+            using (var haloBr = new SolidBrush(Color.FromArgb(84, 146, 119, 176))) {
+              g.FillEllipse(haloBr, dx - haloPad, dy - haloPad, dotSize + haloPad * 2f, dotSize + haloPad * 2f);
+            }
+            using (var dotBrush = new SolidBrush(Color.FromArgb(255, 196, 175, 224))) {
+              g.FillEllipse(dotBrush, dx, dy, dotSize, dotSize);
+            }
+
+            float textBoxX = dx + dotSize + dotGap;
+            float textBoxW = (pillX + pillW - padR) - textBoxX;
+            float textY = pillY + (pillH - measured.Height) / 2f - 0.4f * scale;
+            var txtRect = new RectangleF(textBoxX, textY, textBoxW, measured.Height + 2f * scale);
+            using (var txtBrush = new SolidBrush(Color.FromArgb(248, 237, 237, 239))) {
+              g.DrawString(text, font, txtBrush, txtRect, sfDraw);
+            }
+          }
+        }
+
+        // 3. Crisp Obsidian + Amethyst Agate agent arrow cursor + click ripple ring
+        if (this.showCursor) {
+          float cx = (float)Math.Round((double)this.cursorX);
+          float cy = (float)Math.Round((double)this.cursorY);
+          if (this.pulseStage > 0) {
+            float prog = (8 - this.pulseStage) / 7f;
+            float rad = (6f + prog * 18f) * scale;
+            int alpha = Math.Max(18, (int)(225 * (1f - prog)));
+            using (var rp = new Pen(Color.FromArgb(alpha, 185, 163, 210), 1.8f * scale)) {
+              g.DrawEllipse(rp, cx - rad, cy - rad, rad * 2f, rad * 2f);
+            }
+          }
+          PointF[] outerArrow = new PointF[] {
+            new PointF(cx, cy),
+            new PointF(cx + 16.5f * scale, cy + 8.6f * scale),
+            new PointF(cx + 9.2f * scale, cy + 10.8f * scale),
+            new PointF(cx + 6.1f * scale, cy + 18.2f * scale),
+          };
+          PointF[] shadowArrow = new PointF[] {
+            new PointF(cx + 1f * scale, cy + 1.5f * scale),
+            new PointF(cx + 17.5f * scale, cy + 10.1f * scale),
+            new PointF(cx + 10.2f * scale, cy + 12.3f * scale),
+            new PointF(cx + 7.1f * scale, cy + 19.7f * scale),
+          };
+          PointF[] accentArrow = new PointF[] {
+            new PointF(cx + 2.4f * scale, cy + 2.7f * scale),
+            new PointF(cx + 12.6f * scale, cy + 8.0f * scale),
+            new PointF(cx + 8.0f * scale, cy + 9.4f * scale),
+            new PointF(cx + 6.0f * scale, cy + 14.2f * scale),
+          };
+          using (var shBr = new SolidBrush(Color.FromArgb(72, 0, 0, 0)))
+          using (var fillBr = new SolidBrush(Color.FromArgb(250, 12, 12, 16)))
+          using (var rimPen = new Pen(Color.FromArgb(245, 243, 238, 248), 1.6f * scale) { LineJoin = LineJoin.Miter })
+          using (var accPen = new Pen(Color.FromArgb(230, 162, 130, 206), 1.1f * scale) { LineJoin = LineJoin.Miter }) {
+            g.FillPolygon(shBr, shadowArrow);
+            g.FillPolygon(fillBr, outerArrow);
+            g.DrawPolygon(rimPen, outerArrow);
+            g.DrawPolygon(accPen, accentArrow);
+          }
+        }
+      }
+
+      IntPtr screenDc = GetDC(IntPtr.Zero);
+      IntPtr memDc = CreateCompatibleDC(screenDc);
+      IntPtr hBitmap = IntPtr.Zero;
+      IntPtr oldBitmap = IntPtr.Zero;
+      try {
+        hBitmap = bmp.GetHbitmap(Color.FromArgb(0));
+        oldBitmap = SelectObject(memDc, hBitmap);
+        var size = new SIZE { cx = w, cy = h };
+        var pointSource = new UniversalNativeInput.POINT { X = 0, Y = 0 };
+        var topPos = new UniversalNativeInput.POINT { X = this.Bounds.Left, Y = this.Bounds.Top };
+        var blendFn = new BLENDFUNCTION {
+          BlendOp = 0, // AC_SRC_OVER
+          BlendFlags = 0,
+          SourceConstantAlpha = 255,
+          AlphaFormat = 1 // AC_SRC_ALPHA
+        };
+        UpdateLayeredWindow(this.Handle, screenDc, ref topPos, ref size, memDc, ref pointSource, 0, ref blendFn, 2); // ULW_ALPHA = 2
+      } finally {
+        if (oldBitmap != IntPtr.Zero) SelectObject(memDc, oldBitmap);
+        if (hBitmap != IntPtr.Zero) DeleteObject(hBitmap);
+        DeleteDC(memDc);
+        ReleaseDC(IntPtr.Zero, screenDc);
+      }
+    }
+  }
+}
+
+public static class UniversalDesktopOverlay {
+  public static volatile bool Suppressed = false;
+  private static readonly object sync = new object();
+  private static UniversalDesktopOverlayForm form = null;
+  private static Thread uiThread = null;
+  private static ManualResetEvent readyEvent = null;
+  private static int lastX = -1;
+  private static int lastY = -1;
+
+  private static void EnsureStarted() {
+    lock (sync) {
+      if (form != null && !form.IsDisposed && form.IsHandleCreated) return;
+      UniversalNativeInput.EnableDpiAwareness();
+      readyEvent = new ManualResetEvent(false);
+      uiThread = new Thread(() => {
+        try {
+          UniversalNativeInput.EnableDpiAwareness();
+          Application.EnableVisualStyles();
+          form = new UniversalDesktopOverlayForm();
+          var h = form.Handle; // force handle creation
+          readyEvent.Set();
+          Application.Run();
+        } catch {
+          readyEvent.Set();
+        }
+      });
+      uiThread.SetApartmentState(ApartmentState.STA);
+      uiThread.IsBackground = true;
+      uiThread.Start();
+    }
+    readyEvent.WaitOne(1200);
+  }
+
+  public static void Show(string label) {
+    if (Suppressed) return;
+    try {
+      EnsureStarted();
+      if (form != null && !form.IsDisposed && form.IsHandleCreated) {
+        form.BeginInvoke((Action)(() => form.ActivateOverlay(label)));
+      }
+    } catch {}
+  }
+
+  public static void ShowSelection(int x1, int y1, int x2, int y2) {
+    if (Suppressed) return;
+    try {
+      EnsureStarted();
+      if (form != null && !form.IsDisposed && form.IsHandleCreated) {
+        form.BeginInvoke((Action)(() => form.SetSelectionBox(x1, y1, x2, y2)));
+      }
+    } catch {}
+  }
+
+  public static void ClearSelection() {
+    if (Suppressed) return;
+    try {
+      if (form != null && !form.IsDisposed && form.IsHandleCreated) {
+        form.BeginInvoke((Action)(() => form.ClearSelectionBox()));
+      }
+    } catch {}
+  }
+
+  public static void GlideFast(int tx, int ty, bool pulse) {
+    if (Suppressed) return;
+    try {
+      EnsureStarted();
+      if (form == null || form.IsDisposed || !form.IsHandleCreated) return;
+      form.BeginInvoke((Action)(() => form.SetAgentCursor(tx, ty, pulse)));
+      lastX = tx;
+      lastY = ty;
+    } catch {}
+  }
+
+  public static void GlideTo(int tx, int ty, bool pulse) {
+    if (Suppressed) return;
+    try {
+      EnsureStarted();
+      if (form == null || form.IsDisposed || !form.IsHandleCreated) return;
+      var bounds = UniversalNativeInput.GetFullScreenBounds();
+      int sx = lastX >= 0 ? lastX : bounds.Left + (bounds.Width / 2);
+      int sy = lastY >= 0 ? lastY : bounds.Top + (int)Math.Round(bounds.Height * 0.09);
+      int steps = 6;
+      for (int i = 1; i <= steps; i++) {
+        double t = (double)i / steps;
+        double ease = 1.0 - Math.Pow(1.0 - t, 3.0);
+        int nx = sx + (int)Math.Round((tx - sx) * ease);
+        int ny = sy + (int)Math.Round((ty - sy) * ease);
+        bool isLast = (i == steps);
+        form.BeginInvoke((Action)(() => form.SetAgentCursor(nx, ny, pulse && isLast)));
+        if (!isLast) Thread.Sleep(12);
+      }
+      lastX = tx;
+      lastY = ty;
+    } catch {}
+  }
+
+  public static void ShowAtWindow(long hwndVal, string label) {
+    try {
+      Show(label);
+      if (hwndVal != 0) {
+        UniversalNativeInput.RECT r;
+        if (UniversalNativeInput.GetWindowRect(new IntPtr(hwndVal), out r) && (r.Right - r.Left) > 80 && (r.Bottom - r.Top) > 60) {
+          GlideTo((r.Left + r.Right) / 2, r.Top + Math.Min(120, (r.Bottom - r.Top) / 3), false);
+        }
+      }
+    } catch {}
+  }
+
+  public static void Hide() {
+    try {
+      if (form != null && !form.IsDisposed && form.IsHandleCreated) {
+        form.BeginInvoke((Action)(() => form.HideOverlay()));
+      }
+    } catch {}
+  }
+}
+"@
+
+if (Test-Path $nativeDll) {
+  try {
+    [void][System.Reflection.Assembly]::LoadFrom($nativeDll)
+  } catch {
+    Add-Type -TypeDefinition $nativeCs -ReferencedAssemblies @("System.Drawing", "System.Windows.Forms")
+  }
+} else {
+  try {
+    Add-Type -TypeDefinition $nativeCs -ReferencedAssemblies @("System.Drawing", "System.Windows.Forms") -OutputAssembly $nativeDll -OutputType Library
+    [void][System.Reflection.Assembly]::LoadFrom($nativeDll)
+  } catch {
+    Add-Type -TypeDefinition $nativeCs -ReferencedAssemblies @("System.Drawing", "System.Windows.Forms")
+  }
+}
+
+# Enable Per-Monitor-V2 DPI awareness immediately so screen bounds, WinForms overlay,
+# and UIA coordinates match physical pixels 1:1 on 125%/150%/200% Windows scaling.
+[UniversalNativeInput]::EnableDpiAwareness()
+
+$script:uiaMap = @{}
+$script:uiaGen = 0
+$script:prevSnapshotByWindow = @{}
+
+function Resolve-KnownExecutable([string]$name) {
+  switch -Regex ($name.Trim().ToLowerInvariant()) {
+    "^(google )?chrome$" { return @("C:\Program Files\Google\Chrome\Application\chrome.exe", "Chrome", "chrome") }
+    "^(microsoft )?edge$" { return @("C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", "Edge", "msedge") }
+    "^(calc|calculator)$" { return @("calc.exe", "Calculator", "CalculatorApp|ApplicationFrameHost") }
+    "^notepad$" { return @("notepad.exe", "Notepad", "Notepad|notepad") }
+    "^(vs ?code|code)$" { return @("code", "Visual Studio Code", "Code") }
+    "^(file )?explorer$" { return @("explorer.exe", "File Explorer", "explorer") }
+    "^(terminal|wt)$" { return @("wt.exe", "Terminal", "WindowsTerminal") }
+    default { return @($name, $name, "") }
+  }
+}
+
+function Get-UiaTargetWindow([string]$appFilter) {
+  $root = [System.Windows.Automation.AutomationElement]::RootElement
+  if ([string]::IsNullOrWhiteSpace($appFilter)) {
+    $fg = [UniversalNativeInput]::GetForegroundWindow()
+    if ($fg -ne [IntPtr]::Zero) {
+      try { return [System.Windows.Automation.AutomationElement]::FromHandle($fg) } catch {}
+    }
+    return $root
+  }
+  $resolved = Resolve-KnownExecutable $appFilter
+  $expectedProc = if ($resolved.Count -ge 3) { [string]$resolved[2] } else { "" }
+  $needle = if (-not [string]::IsNullOrWhiteSpace($expectedProc)) { [string]$resolved[1] } else { $appFilter }
+  # Process-aware Win32 lookup so e.g. "Calculator" never matches a terminal tab titled "OC | Agate Calculator"
+  $hwnd = [UniversalNativeInput]::FindWindowByTitle($needle, $expectedProc)
+  if ($hwnd -ne [IntPtr]::Zero) {
+    # Minimized windows cannot expose live UIA trees until woken; restore silently BEHIND the user's
+    # active app (SW_SHOWNOACTIVATE + HWND_BOTTOM) so background agents drive minimized apps with zero focus stealing!
+    if ([UniversalNativeInput]::IsIconic($hwnd)) {
+      [void][UniversalNativeInput]::RestoreBackgroundWindow($hwnd)
+    }
+    try { return [System.Windows.Automation.AutomationElement]::FromHandle($hwnd) } catch {}
+  }
+  # Fallback: normalized UIA root walk
+  $normFilter = [UniversalNativeInput]::NormalizeText($appFilter)
+  $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+  $child = $walker.GetFirstChild($root)
+  while ($null -ne $child) {
+    try {
+      $name = [UniversalNativeInput]::NormalizeText([string]$child.Current.Name)
+      if ($name -and $name.IndexOf($normFilter, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+        return $child
+      }
+    } catch {}
+    $child = $walker.GetNextSibling($child)
+  }
+  return $null
+}
+
+function Matches-Query($el, [string]$query) {
+  if ([string]::IsNullOrWhiteSpace($query)) { return $true }
+  $hay = "$($el.role) $($el.name) $($el.automationId) $($el.value)".ToLowerInvariant()
+  $q = $query.Trim().ToLowerInvariant()
+  if ($hay.Contains($q)) { return $true }
+  foreach ($word in ($q -split '\s+')) {
+    if ($word.Length -gt 1 -and $hay.Contains($word)) { return $true }
+  }
+  return $false
+}
+
+function Get-QuickWindowState([long]$hwndVal = 0) {
+  $fg = if ($hwndVal -ne 0) { [IntPtr]$hwndVal } else { [UniversalNativeInput]::GetForegroundWindow() }
+  $title = [UniversalNativeInput]::GetTitleSafe($fg)
+  $focused = $null
+  try {
+    $fe = [System.Windows.Automation.AutomationElement]::FocusedElement
+    if ($null -ne $fe) {
+      $fc = $fe.Current
+      $fRole = ($fc.ControlType.ProgrammaticName -replace '^ControlType\.', '')
+      $fVal = $null
+      $fvp = $null
+      if ($fe.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$fvp)) {
+        try { $fVal = $fvp.Current.Value } catch {}
+      }
+      $focused = @{ role = $fRole; name = $fc.Name; automationId = $fc.AutomationId; value = $fVal }
+    }
+  } catch {}
+  return @{ windowTitle = $title; focused = $focused }
+}
+
+function Take-UiaSnapshot([string]$appFilter, [int]$maxDepth, [int]$maxNodes, [string]$query, [bool]$disableDiffing, [string]$rootRef = "") {
+  $target = $null
+  if (-not [string]::IsNullOrWhiteSpace($rootRef)) {
+    $rk = if ($rootRef.StartsWith("@")) { $rootRef } else { "@$rootRef" }
+    $target = $script:uiaMap[$rk]
+    if ($null -eq $target) {
+      return @{ ok = $false; code = "STALE_REF"; error = "STALE_REF: Subtree root $rk not found - take a fresh os.snapshot" }
+    }
+  } else {
+    $target = Get-UiaTargetWindow $appFilter
+  }
+  if ($null -eq $target) {
+    $avail = @([UniversalNativeInput]::ListWindows() | Select-Object -First 8 | ForEach-Object { $_.title })
+    return @{ ok = $false; error = "No window matching '$appFilter'. Available: $($avail -join ' | ')"; code = "WINDOW_NOT_FOUND"; availableWindows = $avail }
+  }
+  $script:uiaGen += 1
+  if ([string]::IsNullOrWhiteSpace($rootRef)) { $script:uiaMap = @{} }
+  $isChromiumWin = $false
+  try {
+    $th = [IntPtr]$target.Current.NativeWindowHandle
+    if ($th -ne [IntPtr]::Zero) {
+      $cls = [UniversalNativeInput]::GetClassNameSafe($th)
+      $isChromiumWin = ($cls -match 'Chrome_WidgetWin|Electron')
+    }
+  } catch {}
+  $allElements = New-Object System.Collections.ArrayList
+  $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+  # SOTA UIA CacheRequest: prefetch all properties & pattern availability flags in batched COM calls
+  # instead of 10-12 cross-process COM round-trips per control (5x-15x faster snapshots on WinUI/UWP/Win32).
+  $cr = New-Object System.Windows.Automation.CacheRequest
+  $cr.TreeScope = [System.Windows.Automation.TreeScope]::Element -bor [System.Windows.Automation.TreeScope]::Children
+  $cr.TreeFilter = [System.Windows.Automation.Automation]::ControlViewCondition
+  $cr.Add([System.Windows.Automation.AutomationElement]::ControlTypeProperty)
+  $cr.Add([System.Windows.Automation.AutomationElement]::NameProperty)
+  $cr.Add([System.Windows.Automation.AutomationElement]::AutomationIdProperty)
+  $cr.Add([System.Windows.Automation.AutomationElement]::IsEnabledProperty)
+  $cr.Add([System.Windows.Automation.AutomationElement]::IsOffscreenProperty)
+  $cr.Add([System.Windows.Automation.AutomationElement]::BoundingRectangleProperty)
+  $cr.Add([System.Windows.Automation.AutomationElement]::IsInvokePatternAvailableProperty)
+  $cr.Add([System.Windows.Automation.AutomationElement]::IsValuePatternAvailableProperty)
+  $cr.Add([System.Windows.Automation.AutomationElement]::IsTogglePatternAvailableProperty)
+  $cr.Add([System.Windows.Automation.AutomationElement]::IsSelectionItemPatternAvailableProperty)
+  $cr.Add([System.Windows.Automation.AutomationElement]::IsExpandCollapsePatternAvailableProperty)
+  $cr.Add([System.Windows.Automation.AutomationElement]::IsScrollPatternAvailableProperty)
+  $cr.Add([System.Windows.Automation.ScrollPattern]::VerticallyScrollableProperty)
+  $cr.Add([System.Windows.Automation.ScrollPattern]::HorizontallyScrollableProperty)
+  $cr.Add([System.Windows.Automation.ValuePattern]::ValueProperty)
+
+  $queue = New-Object System.Collections.Queue
+  $scope = $cr.Activate()
+  try {
+    $cachedRoot = $target.GetUpdatedCache($cr)
+    $queue.Enqueue(@($cachedRoot, 0, 0))
+    $idx = $script:uiaMap.Count
+
+    while ($queue.Count -gt 0 -and $idx -lt $maxNodes) {
+      $pair = $queue.Dequeue()
+      $node = $pair[0]
+      $depth = $pair[1]
+      $rawDepth = if ($pair.Count -ge 3) { $pair[2] } else { $depth }
+      try {
+        $c = $node.Cached
+        $role = ($c.ControlType.ProgrammaticName -replace '^ControlType\.', '')
+        $patterns = @()
+        $val = $null
+        if ([bool]$node.GetCachedPropertyValue([System.Windows.Automation.AutomationElement]::IsInvokePatternAvailableProperty)) { $patterns += "Invoke" }
+        if ([bool]$node.GetCachedPropertyValue([System.Windows.Automation.AutomationElement]::IsValuePatternAvailableProperty)) {
+          $patterns += "Value"
+          try {
+            $rawVal = $node.GetCachedPropertyValue([System.Windows.Automation.ValuePattern]::ValueProperty, $true)
+            if ($rawVal -ne [System.Windows.Automation.AutomationElement]::NotSupported) { $val = [string]$rawVal }
+          } catch {}
+        }
+        if ([string]::IsNullOrEmpty($val) -and $role -eq "Edit") {
+          $tp = $null
+          if ($node.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$tp)) {
+            try { $val = $tp.DocumentRange.GetText(256).Trim() } catch {}
+          }
+        }
+        if ([bool]$node.GetCachedPropertyValue([System.Windows.Automation.AutomationElement]::IsTogglePatternAvailableProperty)) { $patterns += "Toggle" }
+        if ([bool]$node.GetCachedPropertyValue([System.Windows.Automation.AutomationElement]::IsSelectionItemPatternAvailableProperty)) { $patterns += "Select" }
+        if ([bool]$node.GetCachedPropertyValue([System.Windows.Automation.AutomationElement]::IsExpandCollapsePatternAvailableProperty)) { $patterns += "Expand" }
+        $scrollable = $false
+        if ([bool]$node.GetCachedPropertyValue([System.Windows.Automation.AutomationElement]::IsScrollPatternAvailableProperty)) {
+          try {
+            $vScr = $node.GetCachedPropertyValue([System.Windows.Automation.ScrollPattern]::VerticallyScrollableProperty, $true)
+            $hScr = $node.GetCachedPropertyValue([System.Windows.Automation.ScrollPattern]::HorizontallyScrollableProperty, $true)
+            if (($vScr -eq $true) -or ($hScr -eq $true)) {
+              $patterns += "Scroll"
+              $scrollable = $true
+            }
+          } catch {}
+        }
+
+        $isInteractive = ($patterns.Count -gt 0) -or ($role -in @("Button","Edit","CheckBox","RadioButton","ComboBox","MenuItem","TabItem","Hyperlink","ListItem","TreeItem","Slider"))
+        if ($isInteractive -and -not $c.IsOffscreen) {
+          $idx += 1
+          $ref = "@d$idx"
+          $script:uiaMap[$ref] = $node
+          $r = $c.BoundingRectangle
+          $rect = $null
+          if (-not [double]::IsInfinity($r.Left) -and -not [double]::IsNaN($r.Left)) {
+            $rect = @{ x = [int][Math]::Round($r.Left); y = [int][Math]::Round($r.Top); width = [int][Math]::Round($r.Width); height = [int][Math]::Round($r.Height) }
+          }
+          [void]$allElements.Add(@{
+            ref = $ref
+            role = $role
+            name = $c.Name
+            automationId = $c.AutomationId
+            value = $val
+            enabled = $c.IsEnabled
+            scrollable = $scrollable
+            patterns = $patterns
+            rect = $rect
+          })
+        }
+
+        # agent-desktop Web Wrapper depth-skipping: anonymous Chromium/Electron Group/Custom/Pane containers
+        # do not burn logical depth budget (guarded by rawDepth < 24 so deep DOM trees stay fast).
+        $isTransparentWrapper = $isChromiumWin -and (-not $isInteractive) -and ($role -in @("Group","Custom","Pane")) -and [string]::IsNullOrWhiteSpace($c.Name) -and [string]::IsNullOrWhiteSpace($c.AutomationId) -and [string]::IsNullOrWhiteSpace($val)
+        $nextDepth = if ($isTransparentWrapper) { $depth } else { $depth + 1 }
+        if ($depth -lt $maxDepth -and $rawDepth -lt 24) {
+          $children = $node.CachedChildren
+          for ($ci = 0; $ci -lt $children.Count; $ci++) {
+            $child = $children[$ci]
+            if ($nextDepth -lt $maxDepth -and ($rawDepth + 1) -lt 24) {
+              try { $child = $child.GetUpdatedCache($cr) } catch {}
+            }
+            $queue.Enqueue(@($child, $nextDepth, $rawDepth + 1))
+          }
+        }
+      } catch {}
+    }
+  } finally {
+    if ($null -ne $scope) { $scope.Dispose() }
+  }
+
+  $winTitle = ""
+  try { $winTitle = $target.Current.Name } catch {}
+  $filtered = @($allElements | Where-Object { Matches-Query $_ $query })
+
+  # Incremental AX state diffing (unless disableDiffing or query filter requested)
+  $winKey = if ([string]::IsNullOrWhiteSpace($winTitle)) { "__root__" } else { $winTitle }
+  $prevSigs = $script:prevSnapshotByWindow[$winKey]
+  $currSigs = @{}
+  foreach ($el in $allElements) {
+    $k = "$($el.role)|$($el.automationId)|$($el.name)"
+    $currSigs[$k] = "$($el.value)|$($el.enabled)|$($el.ref)"
+  }
+  $script:prevSnapshotByWindow[$winKey] = $currSigs
+
+  $diffInfo = $null
+  if (-not $disableDiffing -and [string]::IsNullOrWhiteSpace($query) -and $null -ne $prevSigs) {
+    $added = @()
+    $changed = @()
+    $removed = @()
+    foreach ($el in $allElements) {
+      $k = "$($el.role)|$($el.automationId)|$($el.name)"
+      if (-not $prevSigs.ContainsKey($k)) { $added += $el }
+      elseif ($prevSigs[$k] -ne $currSigs[$k]) { $changed += $el }
+    }
+    foreach ($k in $prevSigs.Keys) {
+      if (-not $currSigs.ContainsKey($k)) { $removed += $k }
+    }
+    $diffInfo = @{
+      isDiff = $true
+      addedCount = $added.Count
+      changedCount = $changed.Count
+      removedCount = $removed.Count
+      added = $added
+      changed = $changed
+      removed = $removed
+    }
+  }
+
+  $statusBarTexts = @()
+  if ([string]::IsNullOrWhiteSpace($query)) {
+    try {
+      $sbCond = New-Object System.Windows.Automation.PropertyCondition(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+        [System.Windows.Automation.ControlType]::StatusBar
+      )
+      $sb = $target.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $sbCond)
+      if ($null -ne $sb) {
+        $txtCond = New-Object System.Windows.Automation.PropertyCondition(
+          [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+          [System.Windows.Automation.ControlType]::Text
+        )
+        $txts = $sb.FindAll([System.Windows.Automation.TreeScope]::Descendants, $txtCond)
+        foreach ($t in $txts) {
+          $nm = [string]$t.Current.Name
+          if (-not [string]::IsNullOrWhiteSpace($nm)) { $statusBarTexts += $nm.Trim() }
+        }
+      }
+    } catch {}
+  }
+
+  return @{
+    ok = $true
+    gen = $script:uiaGen
+    windowTitle = $winTitle
+    statusBar = ($statusBarTexts -join " | ")
+    totalCount = $allElements.Count
+    truncated = ($queue.Count -gt 0)
+    remainingCount = $queue.Count
+    elements = $filtered
+    diff = $diffInfo
+  }
+}
+
+[Console]::Out.WriteLine('{"ready":true}')
+[Console]::Out.Flush()
+
+while (($line = [Console]::In.ReadLine()) -ne $null) {
+  if ([string]::IsNullOrWhiteSpace($line)) { continue }
+  try {
+    $req = $line | ConvertFrom-Json
+    $id = $req.id
+    $res = $null
+    [UniversalDesktopOverlay]::Suppressed = [bool]$req.silentOverlay
+    if ([UniversalDesktopOverlay]::Suppressed) { [UniversalDesktopOverlay]::Hide() }
+    switch ($req.op) {
+      "clipboard" {
+        $cAct = if ($req.action) { [string]$req.action } else { "get" }
+        if ($cAct -eq "set") {
+          [System.Windows.Forms.Clipboard]::SetText([string]$req.text)
+          $res = @{ ok = $true; action = "set"; chars = ([string]$req.text).Length }
+        } elseif ($cAct -eq "clear") {
+          [System.Windows.Forms.Clipboard]::Clear()
+          $res = @{ ok = $true; action = "clear" }
+        } else {
+          $txt = ""
+          try { if ([System.Windows.Forms.Clipboard]::ContainsText()) { $txt = [System.Windows.Forms.Clipboard]::GetText() } } catch {}
+          $res = @{ ok = $true; action = "get"; text = $txt; chars = $txt.Length }
+        }
+      }
+      "click" {
+        $down = if ($req.button -eq "right") { 0x0008 } elseif ($req.button -eq "middle") { 0x0020 } else { 0x0002 }
+        $up   = if ($req.button -eq "right") { 0x0010 } elseif ($req.button -eq "middle") { 0x0040 } else { 0x0004 }
+        $cnt  = if ($req.clickCount) { [int]$req.clickCount } else { 1 }
+        [UniversalDesktopOverlay]::Show("Agate is taking over")
+        [UniversalDesktopOverlay]::GlideTo([int]$req.x, [int]$req.y, $true)
+        [UniversalNativeInput]::Click([int]$req.x, [int]$req.y, [uint32]$down, [uint32]$up, $cnt)
+        $res = @{ ok = $true; x = [int]$req.x; y = [int]$req.y; button = $req.button; clickCount = $cnt; mode = "sendinput" }
+      }
+      "overlay" {
+        if ($req.action -eq "hide" -or $req.action -eq "off") {
+          [UniversalDesktopOverlay]::Hide()
+          $res = @{ ok = $true; visible = $false }
+        } else {
+          $lbl = if ($req.label) { [string]$req.label } else { "Agate is taking over" }
+          [UniversalDesktopOverlay]::Show($lbl)
+          $res = @{ ok = $true; visible = $true; label = $lbl }
+        }
+      }
+      "hover" {
+        [UniversalDesktopOverlay]::Show("Moving cursor")
+        if ($req.ref) {
+          $ref = [string]$req.ref
+          if (-not $ref.StartsWith("@")) { $ref = "@$ref" }
+          $el = $script:uiaMap[$ref]
+          if ($null -eq $el) {
+            $res = @{ ok = $false; code = "STALE_REF"; error = "STALE_REF: Desktop ref $ref not found" }
+          } else {
+            $r = $el.Current.BoundingRectangle
+            $cx = [int][Math]::Round($r.Left + $r.Width / 2)
+            $cy = [int][Math]::Round($r.Top + $r.Height / 2)
+            [UniversalDesktopOverlay]::GlideTo($cx, $cy, $false)
+            [UniversalNativeInput]::Hover($cx, $cy)
+            $res = @{ ok = $true; ref = $ref; x = $cx; y = $cy }
+          }
+        } else {
+          [UniversalDesktopOverlay]::GlideTo([int]$req.x, [int]$req.y, $false)
+          [UniversalNativeInput]::Hover([int]$req.x, [int]$req.y)
+          $res = @{ ok = $true; x = [int]$req.x; y = [int]$req.y }
+        }
+      }
+      "drag" {
+        [UniversalDesktopOverlay]::Show("Dragging")
+        [UniversalDesktopOverlay]::GlideTo([int]$req.x1, [int]$req.y1, $true)
+        $steps = if ($req.steps) { [int]$req.steps } else { 8 }
+        [UniversalNativeInput]::Drag([int]$req.x1, [int]$req.y1, [int]$req.x2, [int]$req.y2, $steps)
+        [UniversalDesktopOverlay]::GlideTo([int]$req.x2, [int]$req.y2, $true)
+        $res = @{ ok = $true; from = @([int]$req.x1, [int]$req.y1); to = @([int]$req.x2, [int]$req.y2) }
+      }
+      "scroll" {
+        [UniversalDesktopOverlay]::Show("Scrolling")
+        [UniversalDesktopOverlay]::GlideTo([int]$req.x, [int]$req.y, $false)
+        $delta = [int](-1 * ([int]$req.dy))
+        [UniversalNativeInput]::Wheel([int]$req.x, [int]$req.y, $delta)
+        $res = @{ ok = $true; x = [int]$req.x; y = [int]$req.y; dy = [int]$req.dy }
+      }
+      "type" {
+        $preview = ([string]$req.text)
+        if ($preview.Length -gt 24) { $preview = $preview.Substring(0, 24) + "..." }
+        [UniversalDesktopOverlay]::Show("Typing $preview")
+        [UniversalNativeInput]::TypeUnicode([string]$req.text)
+        $qs = Get-QuickWindowState
+        $res = @{ ok = $true; typed = ([string]$req.text).Length; mode = "sendinput"; windowTitle = $qs.windowTitle; focused = $qs.focused }
+      }
+      "paste" {
+        [UniversalDesktopOverlay]::Show("Pasting text")
+        $hadText = $false
+        $prevText = ""
+        try {
+          if ([System.Windows.Forms.Clipboard]::ContainsText()) {
+            $hadText = $true
+            $prevText = [System.Windows.Forms.Clipboard]::GetText()
+          }
+        } catch {}
+        [System.Windows.Forms.Clipboard]::SetText([string]$req.text)
+        [UniversalNativeInput]::KeyChord([uint16[]]@(0x11), [uint16]0x56) # Ctrl+V
+        try {
+          if ($hadText) { [System.Windows.Forms.Clipboard]::SetText($prevText) }
+          else { [System.Windows.Forms.Clipboard]::Clear() }
+        } catch {}
+        $qs = Get-QuickWindowState
+        $res = @{ ok = $true; pasted = ([string]$req.text).Length; clipboardRestored = $true; mode = "clipboard-paste"; windowTitle = $qs.windowTitle; focused = $qs.focused }
+      }
+      "key" {
+        [UniversalDesktopOverlay]::Show("Pressing $($req.key)")
+        $mods = @()
+        if ($req.modifiers) { $mods = @($req.modifiers | ForEach-Object { [uint16]$_ }) }
+        [UniversalNativeInput]::KeyChord([uint16[]]$mods, [uint16]$req.vk)
+        Start-Sleep -Milliseconds 60
+        $qs = Get-QuickWindowState
+        $res = @{ ok = $true; key = $req.key; mode = "sendinput"; windowTitle = $qs.windowTitle; focused = $qs.focused }
+      }
+      "wait" {
+        $appFilter = if ($req.app) { [string]$req.app } else { "" }
+        $wantText = if ($req.text) { [string]$req.text } else { "" }
+        $wantEnabled = if ($req.enabled) { [string]$req.enabled } else { "" }
+        $wantWinTitle = if ($req.windowTitle) { [string]$req.windowTitle } else { "" }
+        $timeoutMs = if ($req.timeoutMs) { [Math]::Min(120000, [Math]::Max(200, [int]$req.timeoutMs)) } else { 10000 }
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $deadline = [DateTime]::UtcNow.AddMilliseconds($timeoutMs)
+        $matchedResult = $null
+        while ([DateTime]::UtcNow -lt $deadline) {
+          if (-not [string]::IsNullOrWhiteSpace($wantWinTitle)) {
+            $wins = @([UniversalNativeInput]::ListWindows() | Where-Object { $_.title.IndexOf($wantWinTitle, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 })
+            if ($wins.Count -gt 0) {
+              $matchedResult = @{ ok = $true; condition = "windowTitle"; windows = $wins; waitedMs = [int]$sw.ElapsedMilliseconds }
+              break
+            }
+          } else {
+            $needle = if (-not [string]::IsNullOrWhiteSpace($wantEnabled)) { $wantEnabled } else { $wantText }
+            $snap = Take-UiaSnapshot $appFilter 5 180 $needle $true ""
+            if ($snap.ok -and $snap.elements.Count -gt 0) {
+              if (-not [string]::IsNullOrWhiteSpace($wantEnabled)) {
+                $allEnabled = @($snap.elements | Where-Object { $_.enabled -eq $false }).Count -eq 0
+                if ($allEnabled) {
+                  $matchedResult = @{ ok = $true; condition = "enabled"; windowTitle = $snap.windowTitle; matched = $snap.elements; waitedMs = [int]$sw.ElapsedMilliseconds }
+                  break
+                }
+              } else {
+                $matchedResult = @{ ok = $true; condition = "text"; windowTitle = $snap.windowTitle; matched = $snap.elements; waitedMs = [int]$sw.ElapsedMilliseconds }
+                break
+              }
+            }
+          }
+          Start-Sleep -Milliseconds 80
+        }
+        $sw.Stop()
+        if ($null -ne $matchedResult) {
+          $res = $matchedResult
+        } else {
+          $res = @{ ok = $false; code = "wait_timeout"; error = "Timed out after $($timeoutMs)ms waiting for condition"; waitedMs = [int]$sw.ElapsedMilliseconds }
+        }
+      }
+      "windows" {
+        $wins = [UniversalNativeInput]::ListWindows()
+        $res = @{ ok = $true; windows = $wins }
+      }
+      "launch" {
+        $target = [string]$req.app
+        $pair = Resolve-KnownExecutable $target
+        $exe = $pair[0]
+        $needle = if ($req.title) { [string]$req.title } else { $pair[1] }
+        $expectedProc = if ($req.title) { "" } elseif ($pair.Count -ge 3) { [string]$pair[2] } else { "" }
+        [UniversalDesktopOverlay]::Show("Opening $needle")
+        $existing = [UniversalNativeInput]::FocusWindow($needle, $expectedProc)
+        if ($existing -ne 0) {
+          [UniversalDesktopOverlay]::ShowAtWindow($existing, "Focused $needle")
+          $res = @{ ok = $true; hwnd = $existing; app = $target; launched = $false; focused = $true }
+        } else {
+          Start-Process -FilePath $exe
+          $deadline = [DateTime]::UtcNow.AddMilliseconds(6000)
+          $hwnd = 0
+          while ([DateTime]::UtcNow -lt $deadline) {
+            $hwnd = [UniversalNativeInput]::FocusWindow($needle, $expectedProc)
+            if ($hwnd -ne 0) { break }
+            Start-Sleep -Milliseconds 60
+          }
+          if ($hwnd -eq 0) { throw "Launched '$exe' but no matching window '$needle' appeared within 6s" }
+          [UniversalDesktopOverlay]::ShowAtWindow($hwnd, "Opened $needle")
+          $res = @{ ok = $true; hwnd = $hwnd; app = $exe; launched = $true; focused = $true }
+        }
+      }
+      "focus" {
+        $t = [string]$req.title
+        $pair = Resolve-KnownExecutable $t
+        $needle = $pair[1]
+        $expectedProc = if ($pair.Count -ge 3) { [string]$pair[2] } else { "" }
+        [UniversalDesktopOverlay]::Show("Focusing $needle")
+        $hwnd = [UniversalNativeInput]::FocusWindow($t, $expectedProc)
+        if ($hwnd -eq 0 -and $needle -ne $t) { $hwnd = [UniversalNativeInput]::FocusWindow($needle, $expectedProc) }
+        $launched = $false
+        if ($hwnd -eq 0 -and ($req.launchIfMissing -ne $false)) {
+          try {
+            Start-Process -FilePath $pair[0]
+            $launched = $true
+            $deadline = [DateTime]::UtcNow.AddMilliseconds(6000)
+            while ([DateTime]::UtcNow -lt $deadline) {
+              $hwnd = [UniversalNativeInput]::FocusWindow($needle)
+              if ($hwnd -ne 0) { break }
+              Start-Sleep -Milliseconds 60
+            }
+          } catch {}
+        }
+        if ($hwnd -eq 0) {
+          $avail = ([UniversalNativeInput]::ListWindows() | Select-Object -First 8 | ForEach-Object { $_.title }) -join " | "
+          throw "No window matching '$t'. Open windows: $avail"
+        }
+        [UniversalDesktopOverlay]::ShowAtWindow($hwnd, "Controlling $needle")
+        $res = @{ ok = $true; hwnd = $hwnd; title = $t; launched = $launched }
+      }
+      "omnibox" {
+        $appName = if ($req.app) { [string]$req.app } else { "Chrome" }
+        $query = [string]$req.query
+        $matchSub = if ($req.match) { [string]$req.match } else { $query }
+        [UniversalDesktopOverlay]::Show("Navigating $appName")
+        $hwnd = [UniversalNativeInput]::FocusWindow($appName)
+        if ($hwnd -eq 0) {
+          $exe = if ($appName -match "edge") { "C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe" } else { "C:\Program Files\Google\Chrome\Application\chrome.exe" }
+          Start-Process -FilePath $exe
+          $deadline = [DateTime]::UtcNow.AddMilliseconds(6000)
+          while ([DateTime]::UtcNow -lt $deadline) {
+            $hwnd = [UniversalNativeInput]::FocusWindow($appName)
+            if ($hwnd -ne 0) { break }
+            Start-Sleep -Milliseconds 60
+          }
+        }
+        if ($hwnd -eq 0) { throw "Could not focus or launch browser '$appName'" }
+        $winEl = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$hwnd)
+        $editCond = New-Object System.Windows.Automation.PropertyCondition(
+          [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+          [System.Windows.Automation.ControlType]::Edit
+        )
+        $edits = $winEl.FindAll([System.Windows.Automation.TreeScope]::Descendants, $editCond)
+        $addr = $null
+        foreach ($e in $edits) {
+          if ($e.Current.Name -match "Address") { $addr = $e; break }
+        }
+        if ($null -eq $addr) { throw "Address bar not found in '$appName'" }
+        $vp = $null
+        if ($addr.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {
+          $vp.SetValue($query)
+        } else {
+          $addr.SetFocus()
+          [UniversalNativeInput]::TypeUnicode($query)
+        }
+        Start-Sleep -Milliseconds 350
+        $itemCond = New-Object System.Windows.Automation.PropertyCondition(
+          [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+          [System.Windows.Automation.ControlType]::ListItem
+        )
+        $items = $winEl.FindAll([System.Windows.Automation.TreeScope]::Descendants, $itemCond)
+        $picked = $null
+        foreach ($it in $items) {
+          $nm = [string]$it.Current.Name
+          if ($nm -match "location from history" -and $nm.IndexOf($matchSub, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            $picked = $it; break
+          }
+        }
+        if ($null -eq $picked) {
+          foreach ($it in $items) {
+            $nm = [string]$it.Current.Name
+            if ($nm.IndexOf($matchSub, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+              $picked = $it; break
+            }
+          }
+        }
+        if ($null -ne $picked) {
+          $ip = $null
+          $pickedName = [string]$picked.Current.Name
+          if ($picked.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$ip)) {
+            $ip.Invoke()
+          } else {
+            [UniversalNativeInput]::KeyChord([uint16[]]@(), [uint16]0x0D)
+          }
+          $res = @{ ok = $true; app = $appName; query = $query; selected = $pickedName; mode = "uia-omnibox-invoke" }
+        } else {
+          [UniversalNativeInput]::KeyChord([uint16[]]@(), [uint16]0x0D)
+          $res = @{ ok = $true; app = $appName; query = $query; selected = $null; mode = "uia-omnibox-enter" }
+        }
+      }
+      "minimize" {
+        $hwnd = [UniversalNativeInput]::SetWindowState([string]$req.title, 6) # SW_MINIMIZE
+        if ($hwnd -eq 0) { throw "No visible window matching '$($req.title)'" }
+        $res = @{ ok = $true; hwnd = $hwnd; state = "minimized" }
+      }
+      "restore" {
+        $hwnd = [UniversalNativeInput]::SetWindowState([string]$req.title, 9) # SW_RESTORE
+        if ($hwnd -eq 0) { throw "No visible window matching '$($req.title)'" }
+        $res = @{ ok = $true; hwnd = $hwnd; state = "restored" }
+      }
+      "setWindowFrame" {
+        $hwnd = [UniversalNativeInput]::MoveResizeWindow([string]$req.title, [int]$req.x, [int]$req.y, [int]$req.width, [int]$req.height)
+        if ($hwnd -eq 0) { throw "No visible window matching '$($req.title)'" }
+        $res = @{ ok = $true; hwnd = $hwnd; frame = @{ x = [int]$req.x; y = [int]$req.y; width = [int]$req.width; height = [int]$req.height } }
+      }
+      "snapshot" {
+        $appLabel = if ($req.app) { [string]$req.app } else { "screen" }
+        [UniversalDesktopOverlay]::Show("Reading $appLabel")
+        $depth = if ($req.maxDepth) { [int]$req.maxDepth } else { 5 }
+        $nodes = if ($req.maxNodes) { [int]$req.maxNodes } else { 120 }
+        $query = if ($req.query) { [string]$req.query } else { "" }
+        $disableDiff = [bool]$req.disableDiffing
+        $rootRef = if ($req.rootRef) { [string]$req.rootRef } else { "" }
+        $res = Take-UiaSnapshot ([string]$req.app) $depth $nodes $query $disableDiff $rootRef
+      }
+      "scrollCollect" {
+        $appLabel = if ($req.app) { [string]$req.app } else { "window" }
+        [UniversalDesktopOverlay]::Show("Scanning $appLabel")
+        $target = Get-UiaTargetWindow ([string]$req.app)
+        if ($null -eq $target) {
+          $res = @{ ok = $false; code = "WINDOW_NOT_FOUND"; error = "No window matching '$appLabel'" }
+        } else {
+          $sw = [System.Diagnostics.Stopwatch]::StartNew()
+          $winTitle = ""
+          try { $winTitle = $target.Current.Name } catch {}
+          $wr = $target.Current.BoundingRectangle
+          $sx = if ($req.x) { [int]$req.x } else { [int][Math]::Round($wr.Left + $wr.Width * 0.55) }
+          $sy = if ($req.y) { [int]$req.y } else { [int][Math]::Round($wr.Top + $wr.Height * 0.55) }
+          $dy = if ($req.dy) { [int]$req.dy } else { 700 }
+          $maxScrolls = if ($req.maxScrolls) { [Math]::Min(60, [Math]::Max(1, [int]$req.maxScrolls)) } else { 24 }
+          $seen = New-Object 'System.Collections.Generic.Dictionary[string,hashtable]'
+          $listItemCond = New-Object System.Windows.Automation.PropertyCondition(
+            [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+            [System.Windows.Automation.ControlType]::ListItem
+          )
+          $typePropCond = New-Object System.Windows.Automation.PropertyCondition(
+            [System.Windows.Automation.AutomationElement]::AutomationIdProperty,
+            "System.ItemTypeText"
+          )
+          $staleRounds = 0
+          $scrollCount = 0
+          for ($iter = 0; $iter -le $maxScrolls; $iter++) {
+            $beforeCount = $seen.Count
+            $rows = $target.FindAll([System.Windows.Automation.TreeScope]::Descendants, $listItemCond)
+            foreach ($row in $rows) {
+              try {
+                $nm = [string]$row.Current.Name
+                if ([string]::IsNullOrWhiteSpace($nm)) { continue }
+                if (-not $seen.ContainsKey($nm)) {
+                  $itemType = ""
+                  try {
+                    $typeNode = $row.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $typePropCond)
+                    if ($null -ne $typeNode) {
+                      $tvp = $null
+                      if ($typeNode.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$tvp)) {
+                        $itemType = [string]$tvp.Current.Value
+                      }
+                    }
+                  } catch {}
+                  $seen[$nm] = @{ name = $nm; type = $itemType }
+                }
+              } catch {}
+            }
+            if ($iter -gt 0 -and $seen.Count -eq $beforeCount) {
+              $staleRounds += 1
+              if ($staleRounds -ge 2) { break }
+            } else {
+              $staleRounds = 0
+            }
+            if ($iter -lt $maxScrolls) {
+              $scrollCount += 1
+              [UniversalDesktopOverlay]::Show("Scanning $appLabel ($($seen.Count) items)")
+              [UniversalDesktopOverlay]::GlideTo($sx, $sy, $false)
+              [UniversalNativeInput]::Wheel($sx, $sy, [int](-1 * $dy))
+              Start-Sleep -Milliseconds 110
+            }
+          }
+          $sbText = ""
+          try {
+            $sbCond = New-Object System.Windows.Automation.PropertyCondition(
+              [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+              [System.Windows.Automation.ControlType]::StatusBar
+            )
+            $sb = $target.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $sbCond)
+            if ($null -ne $sb) {
+              $txtCond = New-Object System.Windows.Automation.PropertyCondition(
+                [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+                [System.Windows.Automation.ControlType]::Text
+              )
+              $parts = @()
+              foreach ($t in $sb.FindAll([System.Windows.Automation.TreeScope]::Descendants, $txtCond)) {
+                $tn = [string]$t.Current.Name
+                if (-not [string]::IsNullOrWhiteSpace($tn)) { $parts += $tn.Trim() }
+              }
+              $sbText = ($parts -join " | ")
+            }
+          } catch {}
+          $itemsList = @($seen.Values)
+          $folders = @($itemsList | Where-Object { $_.type -match "folder" })
+          $sw.Stop()
+          $res = @{
+            ok = $true
+            windowTitle = $winTitle
+            statusBar = $sbText
+            count = $itemsList.Count
+            folderCount = $folders.Count
+            fileCount = ($itemsList.Count - $folders.Count)
+            scrolls = $scrollCount
+            ms = [int]$sw.ElapsedMilliseconds
+            items = $itemsList
+          }
+        }
+      }
+      "clickRef" {
+        $ref = [string]$req.ref
+        if (-not $ref.StartsWith("@")) { $ref = "@$ref" }
+        $el = $script:uiaMap[$ref]
+        if ($null -eq $el) {
+          $res = @{ ok = $false; code = "STALE_REF"; error = "STALE_REF: Desktop ref $ref not found - take a fresh os.snapshot" }
+        } else {
+          try {
+            $wantWinCheck = [bool]$req.waitForWindow
+            $beforeHwnds = $null
+            if ($wantWinCheck) {
+              $beforeHwnds = @{}
+              foreach ($w in [UniversalNativeInput]::ListWindows()) { $beforeHwnds[$w.hwnd] = $true }
+            }
+
+            # Glide HD dark agent cursor overlay + whole-screen takeover frame (never hijacks user's hardware mouse on UIA invoke)
+            [UniversalDesktopOverlay]::Show("Agate is taking over")
+            try {
+              $r = $el.Current.BoundingRectangle
+              if (-not [double]::IsInfinity($r.Left) -and $r.Left -gt -10000 -and $r.Width -gt 0 -and $r.Height -gt 0) {
+                [UniversalDesktopOverlay]::GlideTo([int][Math]::Round($r.Left + $r.Width / 2), [int][Math]::Round($r.Top + $r.Height / 2), $true)
+              }
+            } catch {}
+
+            $p = $null
+            $mode = "uia-invoke"
+            if ($el.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$p)) {
+              $p.Invoke()
+              $mode = "uia-invoke"
+            } elseif ($el.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$p)) {
+              $p.Toggle()
+              $mode = "uia-toggle"
+            } elseif ($el.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$p)) {
+              $p.Select()
+              $mode = "uia-select"
+            } else {
+              $r = $el.Current.BoundingRectangle
+              $cx = [int][Math]::Round($r.Left + $r.Width / 2)
+              $cy = [int][Math]::Round($r.Top + $r.Height / 2)
+              [UniversalNativeInput]::Click($cx, $cy, 0x0002, 0x0004, 1)
+              $mode = "sendinput-fallback"
+            }
+
+            $openedWin = $null
+            if ($wantWinCheck) {
+              $winDeadline = [DateTime]::UtcNow.AddMilliseconds(350)
+              do {
+                foreach ($w in [UniversalNativeInput]::ListWindows()) {
+                  if (-not $beforeHwnds.ContainsKey($w.hwnd) -and $w.width -gt 120 -and $w.height -gt 80) {
+                    [void][UniversalNativeInput]::FocusHwnd([IntPtr]$w.hwnd)
+                    $openedWin = @{ hwnd = $w.hwnd; title = $w.title }
+                    break
+                  }
+                }
+                if ($null -ne $openedWin) { break }
+                Start-Sleep -Milliseconds 40
+              } while ([DateTime]::UtcNow -lt $winDeadline)
+            }
+
+            $res = @{ ok = $true; ref = $ref; mode = $mode }
+            if ($null -ne $openedWin) { $res.openedWindow = $openedWin }
+          } catch [System.Windows.Automation.ElementNotAvailableException] {
+            $res = @{ ok = $false; code = "STALE_REF"; error = "STALE_REF: Desktop ref $ref is no longer available - take a fresh os.snapshot" }
+          }
+        }
+      }
+      "batch" {
+        [UniversalDesktopOverlay]::Show("Agate is taking over")
+        $batchResults = @()
+        foreach ($step in @($req.steps)) {
+          $sop = [string]$step.op
+          $sres = $null
+          if ($sop -eq "clickRef") {
+            $sref = [string]$step.ref
+            if (-not $sref.StartsWith("@")) { $sref = "@$sref" }
+            $sel = $script:uiaMap[$sref]
+            if ($null -eq $sel) {
+              $sres = @{ ok = $false; code = "STALE_REF"; error = "STALE_REF: $sref" }
+            } else {
+              try {
+                try {
+                  $sr = $sel.Current.BoundingRectangle
+                  if (-not [double]::IsInfinity($sr.Left) -and $sr.Left -gt -10000 -and $sr.Width -gt 0) {
+                    [UniversalDesktopOverlay]::GlideFast([int][Math]::Round($sr.Left + $sr.Width / 2), [int][Math]::Round($sr.Top + $sr.Height / 2), $true)
+                  }
+                } catch {}
+                $sp = $null
+                if ($sel.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$sp)) {
+                  $sp.Invoke()
+                  $sres = @{ ok = $true; ref = $sref; mode = "uia-invoke" }
+                } elseif ($sel.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$sp)) {
+                  $sp.Toggle()
+                  $sres = @{ ok = $true; ref = $sref; mode = "uia-toggle" }
+                } elseif ($sel.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$sp)) {
+                  $sp.Select()
+                  $sres = @{ ok = $true; ref = $sref; mode = "uia-select" }
+                } else {
+                  $sr = $sel.Current.BoundingRectangle
+                  [UniversalNativeInput]::Click([int][Math]::Round($sr.Left + $sr.Width / 2), [int][Math]::Round($sr.Top + $sr.Height / 2), 0x0002, 0x0004, 1)
+                  $sres = @{ ok = $true; ref = $sref; mode = "sendinput-fallback" }
+                }
+              } catch {
+                $sres = @{ ok = $false; error = $_.Exception.Message }
+              }
+            }
+          } elseif ($sop -eq "fillRef") {
+            $sref = [string]$step.ref
+            if (-not $sref.StartsWith("@")) { $sref = "@$sref" }
+            $sel = $script:uiaMap[$sref]
+            if ($null -eq $sel) {
+              $sres = @{ ok = $false; code = "STALE_REF"; error = "STALE_REF: $sref" }
+            } else {
+              $svp = $null
+              if ($sel.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$svp)) {
+                $svp.SetValue([string]$step.text)
+                $sres = @{ ok = $true; ref = $sref; mode = "uia-value" }
+              } else {
+                $sel.SetFocus()
+                [UniversalNativeInput]::TypeUnicode([string]$step.text)
+                $sres = @{ ok = $true; ref = $sref; mode = "sendinput-fallback" }
+              }
+            }
+          } elseif ($sop -eq "launch") {
+            $lTarget = [string]$step.app
+            $lPair = Resolve-KnownExecutable $lTarget
+            $lNeedle = if ($step.title) { [string]$step.title } else { $lPair[1] }
+            $lProc = if ($step.title) { "" } elseif ($lPair.Count -ge 3) { [string]$lPair[2] } else { "" }
+            [UniversalDesktopOverlay]::Show("Opening $lNeedle")
+            $lHwnd = [UniversalNativeInput]::FocusWindow($lNeedle, $lProc)
+            $lLaunched = $false
+            if ($lHwnd -eq 0) {
+              Start-Process -FilePath $lPair[0]
+              $lLaunched = $true
+              $lDeadline = [DateTime]::UtcNow.AddMilliseconds(6000)
+              while ([DateTime]::UtcNow -lt $lDeadline) {
+                $lHwnd = [UniversalNativeInput]::FocusWindow($lNeedle, $lProc)
+                if ($lHwnd -ne 0) { break }
+                Start-Sleep -Milliseconds 60
+              }
+            }
+            if ($lHwnd -eq 0) {
+              $sres = @{ ok = $false; error = "Launched '$($lPair[0])' but no window matching '$lNeedle' appeared" }
+            } else {
+              [UniversalDesktopOverlay]::ShowAtWindow($lHwnd, "Opened $lNeedle")
+              $sres = @{ ok = $true; hwnd = $lHwnd; app = $lTarget; launched = $lLaunched }
+            }
+          } elseif ($sop -eq "focus") {
+            $fTitle = [string]$step.title
+            $fPair = Resolve-KnownExecutable $fTitle
+            $fNeedle = $fPair[1]
+            $fProc = if ($fPair.Count -ge 3) { [string]$fPair[2] } else { "" }
+            [UniversalDesktopOverlay]::Show("Focusing $fNeedle")
+            $fHwnd = [UniversalNativeInput]::FocusWindow($fTitle, $fProc)
+            if ($fHwnd -eq 0 -and $fNeedle -ne $fTitle) { $fHwnd = [UniversalNativeInput]::FocusWindow($fNeedle, $fProc) }
+            if ($fHwnd -eq 0) {
+              $sres = @{ ok = $false; error = "No window matching '$fTitle'" }
+            } else {
+              [UniversalDesktopOverlay]::ShowAtWindow($fHwnd, "Controlling $fNeedle")
+              $sres = @{ ok = $true; hwnd = $fHwnd; title = $fTitle }
+            }
+          } elseif ($sop -eq "key") {
+            [UniversalDesktopOverlay]::Show("Pressing $($step.key)")
+            $kMods = @()
+            if ($step.modifiers) { $kMods = @($step.modifiers | ForEach-Object { [uint16]$_ }) }
+            [UniversalNativeInput]::KeyChord([uint16[]]$kMods, [uint16]$step.vk)
+            $sres = @{ ok = $true; key = $step.key; mode = "sendinput" }
+          } elseif ($sop -eq "type") {
+            $tp = [string]$step.text
+            $tpShort = if ($tp.Length -gt 24) { $tp.Substring(0, 24) + "..." } else { $tp }
+            [UniversalDesktopOverlay]::Show("Typing $tpShort")
+            [UniversalNativeInput]::TypeUnicode($tp)
+            $sres = @{ ok = $true; typed = $tp.Length; mode = "sendinput" }
+          } elseif ($sop -eq "paste") {
+            [UniversalDesktopOverlay]::Show("Pasting text")
+            $hadText = $false; $prevText = ""
+            try { if ([System.Windows.Forms.Clipboard]::ContainsText()) { $hadText = $true; $prevText = [System.Windows.Forms.Clipboard]::GetText() } } catch {}
+            [System.Windows.Forms.Clipboard]::SetText([string]$step.text)
+            [UniversalNativeInput]::KeyChord([uint16[]]@(0x11), [uint16]0x56)
+            try { if ($hadText) { [System.Windows.Forms.Clipboard]::SetText($prevText) } else { [System.Windows.Forms.Clipboard]::Clear() } } catch {}
+            $sres = @{ ok = $true; pasted = ([string]$step.text).Length; mode = "clipboard-paste" }
+          } elseif ($sop -eq "scroll") {
+            $sx = if ($step.x) { [int]$step.x } else { 640 }
+            $sy = if ($step.y) { [int]$step.y } else { 450 }
+            $sdy = if ($step.dy) { [int]$step.dy } else { 300 }
+            [UniversalDesktopOverlay]::Show("Scrolling")
+            [UniversalDesktopOverlay]::GlideTo($sx, $sy, $false)
+            [UniversalNativeInput]::Wheel($sx, $sy, [int](-1 * $sdy))
+            $sres = @{ ok = $true; x = $sx; y = $sy; dy = $sdy }
+          } elseif ($sop -eq "click") {
+            $cx = [int]$step.x; $cy = [int]$step.y
+            [UniversalDesktopOverlay]::Show("Clicking ($cx, $cy)")
+            [UniversalDesktopOverlay]::GlideTo($cx, $cy, $true)
+            [UniversalNativeInput]::Click($cx, $cy, 0x0002, 0x0004, 1)
+            $sres = @{ ok = $true; x = $cx; y = $cy; mode = "sendinput" }
+          } elseif ($sop -eq "snapshot") {
+            $sNodes = if ($step.maxNodes) { [int]$step.maxNodes } else { 120 }
+            $sDepth = if ($step.maxDepth) { [int]$step.maxDepth } else { 5 }
+            $sres = Take-UiaSnapshot ([string]$step.app) $sDepth $sNodes ([string]$step.query) ([bool]$step.disableDiffing)
+          } elseif ($sop -eq "wait") {
+            [UniversalDesktopOverlay]::Show("Agate working")
+            $ms = [Math]::Max(0, [Math]::Min(10000, [int]$step.ms))
+            Start-Sleep -Milliseconds $ms
+            $sres = @{ ok = $true; waitedMs = $ms }
+          } elseif ($sop -eq "overlay") {
+            if ($step.action -eq "hide" -or $step.action -eq "off") { [UniversalDesktopOverlay]::Hide() }
+            else { [UniversalDesktopOverlay]::Show($(if ($step.label) { [string]$step.label } else { "Agate working" })) }
+            $sres = @{ ok = $true }
+          } else {
+            $sres = @{ ok = $false; error = "Unsupported batch op: $sop" }
+          }
+          $batchResults += $sres
+          if ($sres.ok -eq $false) { break }
+        }
+        $lastStep = if (@($req.steps).Count -gt 0) { @($req.steps)[-1] } else { $null }
+        if ($null -eq $lastStep -or $lastStep.op -ne "overlay") {
+          [UniversalDesktopOverlay]::Show("Agate working")
+        }
+        $res = @{ ok = $true; count = $batchResults.Count; results = $batchResults }
+      }
+      "fillRef" {
+        $ref = [string]$req.ref
+        if (-not $ref.StartsWith("@")) { $ref = "@$ref" }
+        $el = $script:uiaMap[$ref]
+        if ($null -eq $el) {
+          $res = @{ ok = $false; code = "STALE_REF"; error = "STALE_REF: Desktop ref $ref not found - take a fresh os.snapshot" }
+        } else {
+          try {
+            [UniversalDesktopOverlay]::Show("Typing into $ref")
+            try {
+              $fr = $el.Current.BoundingRectangle
+              if (-not [double]::IsInfinity($fr.Left) -and $fr.Left -gt -10000 -and $fr.Width -gt 0 -and $fr.Height -gt 0) {
+                [UniversalDesktopOverlay]::GlideTo([int][Math]::Round($fr.Left + $fr.Width / 2), [int][Math]::Round($fr.Top + $fr.Height / 2), $true)
+              }
+            } catch {}
+            $p = $null
+            $role = ($el.Current.ControlType.ProgrammaticName -replace '^ControlType\.', '')
+            if ($role -eq "ComboBox") {
+              $cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, [string]$req.text)
+              $item = $el.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
+              $sel = $null
+              if ($null -ne $item -and $item.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$sel)) {
+                $sel.Select()
+                $res = @{ ok = $true; ref = $ref; selected = [string]$req.text; mode = "uia-combobox-select" }
+              }
+            }
+            if ($null -eq $res) {
+              if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$p) -and -not $p.Current.IsReadOnly) {
+                $p.SetValue([string]$req.text)
+                $res = @{ ok = $true; ref = $ref; typed = ([string]$req.text).Length; mode = "uia-value" }
+              } else {
+                $el.SetFocus()
+                [UniversalNativeInput]::TypeUnicode([string]$req.text)
+                $res = @{ ok = $true; ref = $ref; typed = ([string]$req.text).Length; mode = "sendinput-fallback" }
+              }
+            }
+          } catch [System.Windows.Automation.ElementNotAvailableException] {
+            $res = @{ ok = $false; code = "STALE_REF"; error = "STALE_REF: Desktop ref $ref is no longer available - take a fresh os.snapshot" }
+          }
+        }
+      }
+      "googleLens" {
+        $appName = if ($req.app) { [string]$req.app } else { "" }
+        $x1 = [int]$req.x1; $y1 = [int]$req.y1
+        $x2 = [int]$req.x2; $y2 = [int]$req.y2
+        $closePanel = if ($null -ne $req.closePanel) { [bool]$req.closePanel } else { $true }
+        $timeoutMs = if ($req.timeoutMs) { [Math]::Max(4000, [Math]::Min(35000, [int]$req.timeoutMs)) } else { 15000 }
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+
+        [UniversalDesktopOverlay]::Show("Opening Google Lens")
+        $hwnd = [IntPtr]::Zero
+        if ($appName) {
+          $h = [UniversalNativeInput]::FocusWindow($appName)
+          if ($h -ne 0) { $hwnd = [IntPtr]$h }
+        }
+        if ($hwnd -eq [IntPtr]::Zero) {
+          $fg = [UniversalNativeInput]::GetForegroundWindow()
+          $fgTitle = [UniversalNativeInput]::GetTitleSafe($fg)
+          if ($fgTitle -match "Chrome|Edge|Brave|Chromium") {
+            $hwnd = $fg
+          } else {
+            foreach ($cand in @("Chrome", "Edge")) {
+              $h = [UniversalNativeInput]::FocusWindow($cand)
+              if ($h -ne 0) { $hwnd = [IntPtr]$h; break }
+            }
+          }
+        }
+        if ($hwnd -eq [IntPtr]::Zero) { throw "No visible Chrome/Edge browser window found for Google Lens" }
+        [void][UniversalNativeInput]::FocusHwnd($hwnd)
+        Start-Sleep -Milliseconds 120
+
+        $winRect = New-Object UniversalNativeInput+RECT
+        [UniversalNativeInput]::GetWindowRect($hwnd, [ref]$winRect) | Out-Null
+        $winW = [Math]::Max(1, $winRect.Right - $winRect.Left)
+        $winH = [Math]::Max(1, $winRect.Bottom - $winRect.Top)
+        if ($x1 -eq 0 -and $y1 -eq 0 -and $x2 -eq 0 -and $y2 -eq 0) {
+          $x1 = [int][Math]::Round($winRect.Left + $winW * 0.10)
+          $y1 = [int][Math]::Round($winRect.Top + $winH * 0.16)
+          $x2 = [int][Math]::Round($winRect.Left + $winW * 0.68)
+          $y2 = [int][Math]::Round($winRect.Top + $winH * 0.84)
+        }
+        $winEl = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+
+        # Step 1: Activate Google Lens via toolbar button OR right-click context menu
+        $activationMode = "none"
+        $btnCond = New-Object System.Windows.Automation.PropertyCondition(
+          [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+          [System.Windows.Automation.ControlType]::Button
+        )
+        $lensBtn = $null
+        try {
+          $buttons = $winEl.FindAll([System.Windows.Automation.TreeScope]::Descendants, $btnCond)
+          foreach ($b in $buttons) {
+            try {
+              $nm = [string]$b.Current.Name
+              if ($nm -match "Google Lens|Search with Google Lens|Visual Search") {
+                $br = $b.Current.BoundingRectangle
+                if (-not [double]::IsInfinity($br.Left) -and $br.Width -gt 4 -and $br.Height -gt 4) {
+                  $lensBtn = $b; break
+                }
+              }
+            } catch {}
+          }
+        } catch {}
+
+        if ($null -ne $lensBtn) {
+          $br = $lensBtn.Current.BoundingRectangle
+          $bx = [int][Math]::Round($br.Left + $br.Width / 2)
+          $by = [int][Math]::Round($br.Top + $br.Height / 2)
+          [UniversalDesktopOverlay]::GlideTo($bx, $by, $true)
+          $ip = $null
+          if ($lensBtn.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$ip)) {
+            $ip.Invoke()
+            $activationMode = "toolbar-invoke"
+          } else {
+            [UniversalNativeInput]::Click($bx, $by, 0x0002, 0x0004, 1)
+            $activationMode = "toolbar-click"
+          }
+        } else {
+          $safeX = if ($req.safeX) { [int]$req.safeX } else { [Math]::Max($winRect.Left + 24, [Math]::Min($winRect.Right - 40, $x1 - 12)) }
+          $safeY = if ($req.safeY) { [int]$req.safeY } else { [Math]::Max($winRect.Top + 130, [Math]::Min($winRect.Bottom - 40, $y1 - 12)) }
+          [UniversalDesktopOverlay]::GlideTo($safeX, $safeY, $true)
+          [UniversalNativeInput]::Click($safeX, $safeY, 0x0008, 0x0010, 1) # Right-click
+          $menuItemCond = New-Object System.Windows.Automation.PropertyCondition(
+            [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+            [System.Windows.Automation.ControlType]::MenuItem
+          )
+          $menuItem = $null
+          $menuDeadline = [DateTime]::UtcNow.AddMilliseconds(1400)
+          while ([DateTime]::UtcNow -lt $menuDeadline) {
+            try {
+              $items = [System.Windows.Automation.AutomationElement]::RootElement.FindAll([System.Windows.Automation.TreeScope]::Descendants, $menuItemCond)
+              foreach ($it in $items) {
+                try {
+                  $nm = [string]$it.Current.Name
+                  if ($nm -match "Search with Google Lens|Search image with Google Lens|Visual Search") {
+                    $menuItem = $it; break
+                  }
+                } catch {}
+              }
+            } catch {}
+            if ($null -ne $menuItem) { break }
+            Start-Sleep -Milliseconds 70
+          }
+          if ($null -eq $menuItem) {
+            [UniversalNativeInput]::KeyChord([uint16[]]@(), [uint16]0x1B)
+            throw "Google Lens button/menu item not found in this browser window"
+          }
+          $mr = $menuItem.Current.BoundingRectangle
+          if (-not [double]::IsInfinity($mr.Left) -and $mr.Width -gt 4) {
+            [UniversalDesktopOverlay]::GlideTo([int][Math]::Round($mr.Left + $mr.Width / 2), [int][Math]::Round($mr.Top + $mr.Height / 2), $true)
+          }
+          $mip = $null
+          if ($menuItem.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$mip)) {
+            $mip.Invoke()
+            $activationMode = "context-menu-invoke"
+          } else {
+            [UniversalNativeInput]::Click([int][Math]::Round($mr.Left + $mr.Width / 2), [int][Math]::Round($mr.Top + $mr.Height / 2), 0x0002, 0x0004, 1)
+            $activationMode = "context-menu-click"
+          }
+        }
+
+        # Step 2: Wait briefly for the Google Lens overlay canvas to arm, then drag the selection box
+        Start-Sleep -Milliseconds 480
+        [UniversalDesktopOverlay]::Show("Selecting question with Lens")
+        [UniversalDesktopOverlay]::ShowSelection($x1, $y1, $x2, $y2)
+        [UniversalDesktopOverlay]::GlideTo($x1, $y1, $false)
+        [UniversalNativeInput]::Drag($x1, $y1, $x2, $y2, 20)
+        [UniversalDesktopOverlay]::GlideTo($x2, $y2, $true)
+        Start-Sleep -Milliseconds 220
+        [UniversalDesktopOverlay]::ClearSelection()
+
+        # Step 3: Poll Google Lens side panel UIA subtree until results stabilize
+        [UniversalDesktopOverlay]::Show("Reading Google Lens answer")
+        $pollDeadline = [DateTime]::UtcNow.AddMilliseconds($timeoutMs)
+        $bestLines = @()
+        $lastText = ""
+        $quietStart = $null
+        $panelEl = $null
+        $panelRect = $null
+        $paneOrDocCond = New-Object System.Windows.Automation.OrCondition(
+          (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Pane)),
+          (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Document))
+        )
+        $textCond = New-Object System.Windows.Automation.OrCondition(
+          (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Text)),
+          (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Hyperlink))
+        )
+
+        while ([DateTime]::UtcNow -lt $pollDeadline) {
+          $curLines = New-Object 'System.Collections.Generic.List[string]'
+          $seenSet = New-Object 'System.Collections.Generic.HashSet[string]'
+          try {
+            $panes = $winEl.FindAll([System.Windows.Automation.TreeScope]::Descendants, $paneOrDocCond)
+            $sideCand = $null
+            foreach ($p in $panes) {
+              try {
+                $pName = [string]$p.Current.Name
+                $pr = $p.Current.BoundingRectangle
+                if ([double]::IsInfinity($pr.Left) -or $pr.Width -lt 180 -or $pr.Height -lt 220) { continue }
+                $isSideWidth = $pr.Width -lt ($winW * 0.52)
+                if ($pName -match "Google Lens|Side Panel|Lens|Visual Search" -and $isSideWidth) {
+                  $sideCand = $p; $panelRect = $pr; break
+                }
+                # Fallback: Chromium side panel WebView sits flush on right or left edge at <=45% width
+                $atRight = ($winRect.Right - ($pr.Left + $pr.Width)) -lt 60
+                $atLeft = ($pr.Left - $winRect.Left) -lt 80
+                if ($isSideWidth -and ($atRight -or $atLeft) -and $pr.Height -gt ($winH * 0.55) -and $p.Current.ControlType -eq [System.Windows.Automation.ControlType]::Document) {
+                  $sideCand = $p; $panelRect = $pr
+                }
+              } catch {}
+            }
+            if ($null -ne $sideCand) {
+              $panelEl = $sideCand
+              $tNodes = $sideCand.FindAll([System.Windows.Automation.TreeScope]::Descendants, $textCond)
+              foreach ($tn in $tNodes) {
+                try {
+                  $txt = ([string]$tn.Current.Name).Trim()
+                  if ($txt.Length -ge 2 -and $txt -notmatch "^(Close|Feedback|Send feedback|Sign in|Google Lens)$") {
+                    if ($seenSet.Add($txt)) { $curLines.Add($txt) }
+                  }
+                } catch {}
+              }
+            }
+          } catch {}
+
+          $joined = ($curLines -join "`n").Trim()
+          if ($joined.Length -ge 24) {
+            $bestLines = @($curLines)
+            if ($joined -eq $lastText) {
+              if ($null -eq $quietStart) { $quietStart = [DateTime]::UtcNow }
+              elseif (([DateTime]::UtcNow - $quietStart).TotalMilliseconds -ge 1100) { break }
+            } else {
+              $lastText = $joined
+              $quietStart = $null
+            }
+          }
+          Start-Sleep -Milliseconds 300
+        }
+
+        # Optional side-panel screenshot capture for vision backup
+        $savedShot = $null
+        if ($req.screenshotPath -and $null -ne $panelRect) {
+          try {
+            $sw2 = [Math]::Max(1, [int][Math]::Round($panelRect.Width))
+            $sh2 = [Math]::Max(1, [int][Math]::Round($panelRect.Height))
+            $sbmp = New-Object System.Drawing.Bitmap($sw2, $sh2)
+            $sg = [System.Drawing.Graphics]::FromImage($sbmp)
+            $sg.CopyFromScreen([int][Math]::Round($panelRect.Left), [int][Math]::Round($panelRect.Top), 0, 0, $sbmp.Size)
+            $sg.Dispose()
+            $sbmp.Save([string]$req.screenshotPath, [System.Drawing.Imaging.ImageFormat]::Png)
+            $sbmp.Dispose()
+            $savedShot = [string]$req.screenshotPath
+          } catch {}
+        }
+
+        # Step 4: Close the Google Lens side panel (X button) so the webpage is ready for answer entry
+        $closeClicked = $false
+        if ($closePanel) {
+          [UniversalDesktopOverlay]::Show("Closing Google Lens")
+          $closeBtn = $null
+          try {
+            $allBtns = $winEl.FindAll([System.Windows.Automation.TreeScope]::Descendants, $btnCond)
+            foreach ($b in $allBtns) {
+              try {
+                $bn = [string]$b.Current.Name
+                $br = $b.Current.BoundingRectangle
+                if ([double]::IsInfinity($br.Left) -or $br.Width -lt 6 -or $br.Height -lt 6) { continue }
+                if ($bn -match "Close side panel|Close Google Lens") {
+                  $closeBtn = $b; break
+                }
+                if ($bn -eq "Close" -and $null -ne $panelRect) {
+                  $inPanelX = ($br.Left -ge ($panelRect.Left - 30)) -and ($br.Left -le ($panelRect.Left + $panelRect.Width + 30))
+                  $inHeaderY = ($br.Top -ge ($winRect.Top + 40)) -and ($br.Top -le ($panelRect.Top + 120))
+                  if ($inPanelX -and $inHeaderY) { $closeBtn = $b; break }
+                }
+              } catch {}
+            }
+          } catch {}
+
+          if ($null -ne $closeBtn) {
+            $cr = $closeBtn.Current.BoundingRectangle
+            $cx = [int][Math]::Round($cr.Left + $cr.Width / 2)
+            $cy = [int][Math]::Round($cr.Top + $cr.Height / 2)
+            [UniversalDesktopOverlay]::GlideTo($cx, $cy, $true)
+            $cip = $null
+            if ($closeBtn.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$cip)) {
+              $cip.Invoke()
+            } else {
+              [UniversalNativeInput]::Click($cx, $cy, 0x0002, 0x0004, 1)
+            }
+            $closeClicked = $true
+          } else {
+            # Fallback: Escape dismisses the Lens overlay cleanly
+            [UniversalNativeInput]::KeyChord([uint16[]]@(), [uint16]0x1B)
+          }
+          Start-Sleep -Milliseconds 180
+        }
+
+        [UniversalDesktopOverlay]::Show("Agate working")
+        $answerText = ($bestLines -join "`n").Trim()
+        if ($answerText.Length -gt 8000) { $answerText = $answerText.Substring(0, 8000) }
+        $res = @{
+          ok = $true
+          activationMode = $activationMode
+          answerText = $answerText
+          lineCount = $bestLines.Count
+          closeClicked = $closeClicked
+          waitedMs = [int]$sw.ElapsedMilliseconds
+          rect = @{ x1 = $x1; y1 = $y1; x2 = $x2; y2 = $y2 }
+          screenshotPath = $savedShot
+        }
+      }
+      "screenshot" {
+        $bmp = $null
+        $scope = "virtual-screen"
+        if ($req.app) {
+          $hWnd = [UniversalNativeInput]::FindWindowByTitle([string]$req.app)
+          if ($hWnd -eq [IntPtr]::Zero) { throw "No visible window matching '$($req.app)'" }
+          $r = New-Object UniversalNativeInput+RECT
+          [UniversalNativeInput]::GetWindowRect($hWnd, [ref]$r) | Out-Null
+          $w = [Math]::Max(1, $r.Right - $r.Left)
+          $h = [Math]::Max(1, $r.Bottom - $r.Top)
+          $bmp = New-Object System.Drawing.Bitmap($w, $h)
+          $g = [System.Drawing.Graphics]::FromImage($bmp)
+          $hdc = $g.GetHdc()
+          $okPw = [UniversalNativeInput]::PrintWindow($hWnd, $hdc, 2) # PW_RENDERFULLCONTENT
+          $g.ReleaseHdc($hdc)
+          if (-not $okPw) { $g.CopyFromScreen($r.Left, $r.Top, 0, 0, $bmp.Size) }
+          $g.Dispose()
+          $scope = "window:$($req.app)"
+        } else {
+          $bounds = [System.Windows.Forms.SystemInformation]::VirtualScreen
+          $bmp = New-Object System.Drawing.Bitmap($bounds.Width, $bounds.Height)
+          $g = [System.Drawing.Graphics]::FromImage($bmp)
+          $g.CopyFromScreen($bounds.Left, $bounds.Top, 0, 0, $bmp.Size)
+          $g.Dispose()
+        }
+        $sz = "$($bmp.Width)x$($bmp.Height)"
+        if ($req.path) {
+          $bmp.Save([string]$req.path, [System.Drawing.Imaging.ImageFormat]::Png)
+          $res = @{ ok = $true; path = [string]$req.path; size = $sz; scope = $scope }
+        } else {
+          $ms = New-Object System.IO.MemoryStream
+          $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
+          $b64 = [Convert]::ToBase64String($ms.ToArray())
+          $ms.Dispose()
+          $res = @{ ok = $true; format = "png"; data = $b64; size = $sz; scope = $scope }
+        }
+        $bmp.Dispose()
+      }
+      default { throw "Unknown op: $($req.op)" }
+    }
+    $out = @{ id = $id; ok = $true; result = $res } | ConvertTo-Json -Compress -Depth 6
+    [Console]::Out.WriteLine($out)
+    [Console]::Out.Flush()
+  } catch {
+    $err = @{ id = $req.id; ok = $false; error = $_.Exception.Message } | ConvertTo-Json -Compress
+    [Console]::Out.WriteLine($err)
+    [Console]::Out.Flush()
+  }
+}

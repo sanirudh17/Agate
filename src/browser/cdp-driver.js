@@ -1,0 +1,1510 @@
+import { spawn } from "node:child_process";
+import { existsSync, watch } from "node:fs";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { CdpConnection } from "./cdp.js";
+import { buildOverlayScript, OVERLAY_REMOVE_SCRIPT } from "./overlay.js";
+import { normalizeRef } from "./snapshot.js";
+import { ToolError } from "../core/errors.js";
+
+export function resolveChromePath(explicit) {
+  const candidates = [
+    explicit,
+    process.env.CHROME_PATH,
+    "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+    "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+    `${process.env.LOCALAPPDATA ?? ""}\\Google\\Chrome\\Application\\chrome.exe`,
+    "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    "/usr/bin/google-chrome",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+  ].filter(Boolean);
+  return candidates.find((candidate) => existsSync(candidate)) ?? null;
+}
+
+/**
+ * Event-driven DevTools readiness without sleep-polling:
+ * races Chrome stderr (`DevTools listening on ws://...`) against `fs.watch` on
+ * `DevToolsActivePort` inside the temporary user-data-dir.
+ */
+function awaitDevToolsEndpoint(child, userDataDir, timeoutMs = 20000) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let stderrTail = "";
+    let watcher = null;
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      child.stderr?.off("data", onStderr);
+      child.off("exit", onExit);
+      child.off("error", onError);
+      try {
+        watcher?.close();
+      } catch {
+        /* ignore */
+      }
+    };
+
+    const done = (wsUrl) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      const parsed = new URL(wsUrl);
+      resolve({ wsUrl, port: Number(parsed.port) });
+    };
+
+    const fail = (error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(error);
+    };
+
+    const timer = setTimeout(() => {
+      fail(new Error(`Chrome DevTools did not announce readiness within ${timeoutMs}ms: ${stderrTail}`));
+    }, timeoutMs);
+
+    const onStderr = (chunk) => {
+      stderrTail = (stderrTail + chunk).slice(-4000);
+      const match = stderrTail.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+      if (match) done(match[1]);
+    };
+
+    const tryActivePortFile = async () => {
+      const file = join(userDataDir, "DevToolsActivePort");
+      if (!existsSync(file)) return;
+      try {
+        const content = await readFile(file, "utf8");
+        const [portLine, pathLine] = content.trim().split(/\r?\n/);
+        const port = Number(portLine);
+        if (port > 0 && pathLine) done(`ws://127.0.0.1:${port}${pathLine.trim()}`);
+      } catch {
+        /* file may still be flushing */
+      }
+    };
+
+    const onExit = (code, signal) => {
+      fail(new Error(`Chrome exited before DevTools became ready (code ${code}, signal ${signal ?? "none"}): ${stderrTail}`));
+    };
+
+    const onError = (error) => fail(error);
+
+    child.stderr?.setEncoding("utf8");
+    child.stderr?.on("data", onStderr);
+    child.once("exit", onExit);
+    child.once("error", onError);
+
+    try {
+      watcher = watch(userDataDir, (_eventType, filename) => {
+        if (!filename || filename === "DevToolsActivePort") void tryActivePortFile();
+      });
+    } catch {
+      /* stderr path remains primary */
+    }
+    void tryActivePortFile();
+  });
+}
+
+export async function resolveCdpWsUrl(portOrUrl = 9222) {
+  const raw = String(portOrUrl || "").trim();
+  if (raw.startsWith("ws://") || raw.startsWith("wss://")) return raw;
+  const base = raw.startsWith("http://") || raw.startsWith("https://")
+    ? raw.replace(/\/+$/, "")
+    : `http://127.0.0.1:${Number(raw) || 9222}`;
+  const res = await fetch(`${base}/json/version`, { signal: AbortSignal.timeout(1500) });
+  if (!res.ok) throw new Error(`CDP endpoint ${base}/json/version returned HTTP ${res.status}`);
+  const info = await res.json();
+  if (!info.webSocketDebuggerUrl) throw new Error(`No webSocketDebuggerUrl at ${base}/json/version`);
+  return info.webSocketDebuggerUrl;
+}
+
+export async function launchChrome({
+  chromePath,
+  headless = true,
+  incognito = false,
+  port = 0,
+  userDataDir: customUserDataDir = null,
+  extraArgs = [],
+  keepProfile = false,
+  timeoutMs = 20000,
+} = {}) {
+  const executable = resolveChromePath(chromePath);
+  if (!executable) {
+    throw new Error("Could not find Chrome or Edge. Pass --chrome <path> or set CHROME_PATH.");
+  }
+
+  const userDataDir = customUserDataDir || (await mkdtemp(join(tmpdir(), "universal-cua-")));
+  const args = [
+    `--remote-debugging-port=${port}`,
+    `--user-data-dir=${userDataDir}`,
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-background-networking",
+    "--disable-component-update",
+    "--disable-default-apps",
+    "--disable-sync",
+    "--disable-extensions",
+    "--disable-popup-blocking",
+    "--disable-prompt-on-repost",
+    "--disable-renderer-backgrounding",
+    "--disable-background-timer-throttling",
+    "--disable-backgrounding-occluded-windows",
+    "--metrics-recording-only",
+    "--mute-audio",
+    "--no-pings",
+    "--password-store=basic",
+    "--disable-features=Translate,MediaRouter,OptimizationHints",
+    ...(incognito ? ["--incognito"] : []),
+    ...(headless ? ["--headless=new", "--disable-gpu", "--window-size=1280,900"] : ["--start-maximized"]),
+    ...extraArgs,
+    "about:blank",
+  ];
+
+  const child = spawn(executable, args, {
+    stdio: ["ignore", "ignore", "pipe"],
+    windowsHide: headless,
+  });
+
+  const { wsUrl, port: actualPort } = await awaitDevToolsEndpoint(child, userDataDir, timeoutMs);
+
+  return {
+    process: child,
+    port: actualPort,
+    wsUrl,
+    userDataDir,
+    executable,
+    async close() {
+      if (child.exitCode === null && child.signalCode === null) {
+        const exited = new Promise((resolve) => {
+          const timer = setTimeout(resolve, 2000);
+          child.once("exit", () => {
+            clearTimeout(timer);
+            resolve();
+          });
+        });
+        try {
+          child.kill();
+        } catch {
+          /* ignore */
+        }
+        await exited;
+      }
+      if (!keepProfile) {
+        await rm(userDataDir, { recursive: true, force: true, maxRetries: 4, retryDelay: 50 }).catch(() => {});
+      }
+    },
+  };
+}
+
+const OBSERVE_EXPRESSION = String.raw`
+(() => {
+  const SELECTOR = [
+    'a[href]','button','input','textarea','select','summary',
+    '[role="button"]','[role="link"]','[role="checkbox"]','[role="radio"]','[role="tab"]',
+    '[role="menuitem"]','[role="menuitemcheckbox"]','[role="menuitemradio"]','[role="option"]',
+    '[role="textbox"]','[role="combobox"]','[role="switch"]','[role="searchbox"]',
+    '[contenteditable="true"]','[tabindex]:not([tabindex="-1"])'
+  ].join(',');
+
+  const clean = (value) => String(value ?? '').replace(/\s+/g, ' ').trim();
+  const buildSelector = (el) => {
+    if (el.id) return '#' + CSS.escape(el.id);
+    const name = el.getAttribute && el.getAttribute('name');
+    const tag = el.tagName.toLowerCase();
+    if (name) return tag + '[name="' + String(name).replace(/"/g, '\\"') + '"]';
+    return tag;
+  };
+  const labelFor = (el) => {
+    const by = el.getAttribute && el.getAttribute('aria-labelledby');
+    if (by) {
+      const text = by.split(/\s+/).map((id) => document.getElementById(id)?.innerText ?? '').join(' ');
+      if (clean(text)) return clean(text).slice(0, 120);
+    }
+    const aria = el.getAttribute && el.getAttribute('aria-label');
+    if (clean(aria)) return clean(aria).slice(0, 120);
+    if (el.labels && el.labels.length) {
+      const text = clean(el.labels[0].innerText);
+      if (text) return text.slice(0, 120);
+    }
+    const placeholder = el.getAttribute && el.getAttribute('placeholder');
+    if (clean(placeholder)) return clean(placeholder).slice(0, 120);
+    const wrap = el.closest && el.closest('label');
+    if (wrap) {
+      const text = clean(wrap.innerText);
+      if (text) return text.slice(0, 120);
+    }
+    const title = el.getAttribute && el.getAttribute('title');
+    if (clean(title)) return clean(title).slice(0, 120);
+    const testId = el.getAttribute && el.getAttribute('data-testid');
+    if (clean(testId)) return clean(testId).slice(0, 120);
+    const name = el.getAttribute && el.getAttribute('name');
+    if (clean(name)) return clean(name).slice(0, 120);
+    return '';
+  };
+
+  const map = new Map();
+  const elements = [];
+  const nodes = Array.from(document.querySelectorAll(SELECTOR));
+  let index = 0;
+
+  for (const el of nodes) {
+    if (index >= 250) break;
+    if (el.closest && el.closest('#__agent_overlay_host')) continue;
+    const tag = el.tagName.toLowerCase();
+    const type = clean(el.getAttribute('type')).toLowerCase();
+    const role = clean(el.getAttribute('role')).toLowerCase();
+    const isFileInput = tag === 'input' && type === 'file';
+    const rect = el.getBoundingClientRect();
+    const style = getComputedStyle(el);
+    if (isFileInput) {
+      if (el.disabled || (el.closest && el.closest('template'))) continue;
+    } else {
+      const visible =
+        rect.width > 1 && rect.height > 1 &&
+        style.display !== 'none' && style.visibility !== 'hidden' &&
+        style.opacity !== '0' && style.pointerEvents !== 'none';
+      if (!visible) continue;
+    }
+
+    index += 1;
+    const id = 'e' + index;
+    map.set(id, el);
+    el.setAttribute('data-agent-id', id);
+
+    const isButtonInput = tag === 'input' && (type === 'submit' || type === 'button' || type === 'reset');
+    const isFieldControl = (tag === 'input' && !isButtonInput) || tag === 'textarea' || tag === 'select' || el.isContentEditable;
+    let text = isFieldControl ? '' : clean(el.innerText || (isButtonInput ? el.value : ''));
+    if (!text && !isFieldControl) text = clean(el.getAttribute('aria-label'));
+
+    const checkedState = (type === 'checkbox' || type === 'radio')
+      ? Boolean(el.checked)
+      : (role === 'checkbox' || role === 'switch' || role === 'radio')
+        ? el.getAttribute('aria-checked') === 'true'
+        : null;
+    const controlValue = isFileInput
+      ? Array.from(el.files || []).map((f) => f.name).join(', ').slice(0, 140)
+      : 'value' in el
+        ? (type === 'password' ? (el.value ? '••••' : '') : String(el.value ?? '').slice(0, 140))
+        : el.isContentEditable
+          ? clean(el.innerText || el.textContent || '').slice(0, 140)
+          : null;
+
+    elements.push({
+      id,
+      ref: '@' + id,
+      tag,
+      type: type || (el.isContentEditable ? 'contenteditable' : null),
+      role: role || null,
+      name: clean(el.getAttribute('name')) || null,
+      label: labelFor(el) || (isFileInput ? 'Attach file' : ''),
+      text: text.slice(0, 140),
+      value: controlValue,
+      placeholder: clean(el.getAttribute('placeholder')) || null,
+      href: tag === 'a' ? el.getAttribute('href') : null,
+      alt: clean(el.getAttribute('alt')) || null,
+      src: clean(el.getAttribute('src')) || null,
+      selector: buildSelector(el),
+      checked: checkedState,
+      required: Boolean(el.required) || el.getAttribute('aria-required') === 'true',
+      sensitive: type === 'password',
+      disabled: Boolean(el.disabled) || el.getAttribute('aria-disabled') === 'true',
+      readonly: Boolean(el.readOnly),
+      options: tag === 'select'
+        ? Array.from(el.options || []).map((option) => ({
+            value: option.value,
+            text: clean(option.text).slice(0, 80),
+          }))
+        : null,
+      rect: {
+        x: Math.round(rect.left * 10) / 10,
+        y: Math.round(rect.top * 10) / 10,
+        width: Math.round(rect.width * 10) / 10,
+        height: Math.round(rect.height * 10) / 10,
+      },
+    });
+  }
+
+  window.__agentEls = map;
+  const sel = typeof window.getSelection === 'function' ? window.getSelection() : null;
+  const selText = sel ? clean(sel.toString()).slice(0, 500) : '';
+  const mainEl = document.querySelector('main, [role="main"], article') || document.body;
+  const rawText = clean(mainEl ? mainEl.innerText : (document.body ? document.body.innerText : ''));
+  const compactText = rawText.length <= 4200
+    ? rawText
+    : rawText.slice(0, 2000) + ' … ' + rawText.slice(-2000);
+
+  return {
+    url: location.href,
+    title: document.title,
+    viewport: { width: window.innerWidth, height: window.innerHeight },
+    scroll: {
+      x: Math.round(window.scrollX),
+      y: Math.round(window.scrollY),
+      height: Math.round(document.documentElement.scrollHeight),
+    },
+    pageFacts: {
+      devicePixelRatio: window.devicePixelRatio || 1,
+      origin: location.origin,
+      readyState: document.readyState,
+    },
+    selection: selText ? { text: selText, url: location.href } : null,
+    elements,
+    text: compactText,
+  };
+})()
+`;
+
+const KEY_MAP = {
+  Enter: { key: "Enter", code: "Enter", vk: 13, text: "\r" },
+  Tab: { key: "Tab", code: "Tab", vk: 9 },
+  Escape: { key: "Escape", code: "Escape", vk: 27 },
+  Backspace: { key: "Backspace", code: "Backspace", vk: 8 },
+  Delete: { key: "Delete", code: "Delete", vk: 46 },
+  ArrowUp: { key: "ArrowUp", code: "ArrowUp", vk: 38 },
+  ArrowDown: { key: "ArrowDown", code: "ArrowDown", vk: 40 },
+  ArrowLeft: { key: "ArrowLeft", code: "ArrowLeft", vk: 37 },
+  ArrowRight: { key: "ArrowRight", code: "ArrowRight", vk: 39 },
+  Home: { key: "Home", code: "Home", vk: 36 },
+  End: { key: "End", code: "End", vk: 35 },
+  PageUp: { key: "PageUp", code: "PageUp", vk: 33 },
+  PageDown: { key: "PageDown", code: "PageDown", vk: 34 },
+  Space: { key: " ", code: "Space", vk: 32, text: " " },
+};
+
+const MODIFIER_BITS = {
+  alt: 1,
+  ctrl: 2,
+  control: 2,
+  meta: 4,
+  cmd: 4,
+  command: 4,
+  win: 4,
+  shift: 8,
+};
+
+function parseCdpKeySpec(input) {
+  const parts = String(input ?? "").split("+").map((p) => p.trim()).filter(Boolean);
+  if (!parts.length) return null;
+  let modifiers = 0;
+  while (parts.length > 1) {
+    const bit = MODIFIER_BITS[parts[0].toLowerCase()];
+    if (!bit) break;
+    modifiers |= bit;
+    parts.shift();
+  }
+  const keyName = parts.join("+");
+  const named = KEY_MAP[keyName];
+  if (named) return { ...named, modifiers };
+  if (/^[a-zA-Z0-9]$/.test(keyName)) {
+    const upper = keyName.toUpperCase();
+    const isDigit = /^[0-9]$/.test(keyName);
+    return {
+      key: keyName,
+      code: isDigit ? `Digit${keyName}` : `Key${upper}`,
+      vk: upper.charCodeAt(0),
+      modifiers,
+    };
+  }
+  return null;
+}
+
+const AX_INTERESTING_ROLES = new Set([
+  "button",
+  "link",
+  "textbox",
+  "searchbox",
+  "combobox",
+  "checkbox",
+  "radio",
+  "menuitem",
+  "option",
+  "tab",
+  "switch",
+  "heading",
+  "RootWebArea",
+]);
+
+function summarizeAxNodes(nodes = [], maxNodes = 80) {
+  const summary = [];
+  for (const node of nodes) {
+    if (node.ignored) continue;
+    const role = node.role?.value ?? "";
+    const name = node.name?.value ?? "";
+    const value = node.value?.value;
+    if (!AX_INTERESTING_ROLES.has(role) && !name) continue;
+    summary.push({
+      nodeId: node.nodeId,
+      backendDOMNodeId: node.backendDOMNodeId ?? null,
+      role,
+      name: String(name).slice(0, 120),
+      ...(value !== undefined ? { value: String(value).slice(0, 120) } : {}),
+    });
+    if (summary.length >= maxNodes) break;
+  }
+  return { totalNodes: nodes.length, nodes: summary };
+}
+
+function summarizeDomSnapshot(snapshot) {
+  const docs = snapshot?.documents ?? [];
+  const strings = snapshot?.strings ?? [];
+  let nodeCount = 0;
+  let layoutNodeCount = 0;
+  for (const doc of docs) {
+    nodeCount += doc.nodes?.nodeType?.length ?? 0;
+    layoutNodeCount += doc.layout?.nodeIndex?.length ?? 0;
+  }
+  return {
+    documentCount: docs.length,
+    nodeCount,
+    layoutNodeCount,
+    stringTableSize: strings.length,
+  };
+}
+
+/**
+ * Shared Chrome DevTools Protocol driver used by all product adapters.
+ * Exposes both real CDP Input.* primitives (Comet / TryCua) and realistic
+ * DOM-automation primitives (Aside content-script path), plus parallel
+ * perception (DOM descriptors, DOMSnapshot, AXTree, Page.captureScreenshot,
+ * and Page.startScreencast).
+ */
+export class CdpDriver {
+  #boundSessions = new Set();
+  #bindingListenerAdded = false;
+  #overlayActive = false;
+  #controlHandler = null;
+  #overlayOptions = { variant: "universal", blockInput: false, label: null };
+  #navigationHooked = false;
+  #screencastOff = null;
+
+  constructor({ cdp, sessionId = null, targetId = null }) {
+    this.cdp = cdp;
+    this.sessionId = sessionId;
+    this.targetId = targetId;
+    this.agentTargets = new Set();
+    this.aiTabsGroup = new Set();
+    if (targetId) this.agentTargets.add(targetId);
+  }
+
+  static async connect(portOrWsUrl, options = {}) {
+    const raw = String(portOrWsUrl);
+    let wsUrl = raw;
+    if (!raw.startsWith("ws://") && !raw.startsWith("wss://")) {
+      const response = await fetch(`http://127.0.0.1:${raw}/json/version`);
+      if (!response.ok) throw new Error(`DevTools HTTP error ${response.status}`);
+      const version = await response.json();
+      wsUrl = version.webSocketDebuggerUrl;
+    }
+    const cdp = await CdpConnection.connect(wsUrl, options);
+    const driver = new CdpDriver({ cdp });
+    // Ego-Lite safety: auto-dismiss unexpected JS alert/confirm/beforeunload dialogs so background runs never freeze!
+    cdp.on("Page.javascriptDialogOpening", () => {
+      void cdp.send("Page.handleJavaScriptDialog", { accept: true }, driver.sessionId ?? undefined).catch(() => {});
+    });
+    return driver;
+  }
+
+  #send(method, params = {}) {
+    return this.cdp.send(method, params, this.sessionId ?? undefined);
+  }
+
+  async #eval(expression) {
+    const result = await this.#send("Runtime.evaluate", {
+      expression,
+      returnByValue: true,
+      awaitPromise: true,
+      userGesture: true,
+    });
+    if (result?.exceptionDetails) {
+      const detail =
+        result.exceptionDetails.exception?.description ??
+        result.exceptionDetails.text ??
+        "evaluation failed";
+      throw new ToolError(`Page evaluation failed: ${detail}`, "page.eval");
+    }
+    return result?.result?.value;
+  }
+
+  async attach(targetId) {
+    const { sessionId } = await this.cdp.send("Target.attachToTarget", { targetId, flatten: true });
+    this.sessionId = sessionId;
+    this.targetId = targetId;
+    await Promise.all([
+      this.#send("Page.enable"),
+      this.#send("Runtime.enable"),
+    ]);
+    return this;
+  }
+
+  async open(url, { agentOwned = true, group = true, waitUntil = "domcontentloaded", timeoutMs = 10000 } = {}) {
+    let targetId = null;
+    // Reuse Chrome's initial blank page tab on first open to avoid spawning a second renderer process
+    if (!this.targetId) {
+      try {
+        const { targetInfos } = await this.cdp.send("Target.getTargets");
+        const blank = targetInfos.find((t) => t.type === "page" && (!t.url || t.url === "about:blank"));
+        if (blank) targetId = blank.targetId;
+      } catch {
+        /* fall through to Target.createTarget */
+      }
+    }
+    if (!targetId) {
+      const created = await this.cdp.send("Target.createTarget", { url: "about:blank" });
+      targetId = created.targetId;
+    }
+    if (agentOwned) {
+      this.agentTargets.add(targetId);
+      if (group) this.aiTabsGroup.add(targetId);
+    }
+    await this.attach(targetId);
+    if (url) {
+      const navEvent =
+        waitUntil === "load"
+          ? this.cdp.once(`${this.sessionId}:Page.loadEventFired`, timeoutMs).catch(() => null)
+          : Promise.race([
+              this.cdp.once(`${this.sessionId}:Page.domContentEventFired`, timeoutMs).catch(() => null),
+              this.cdp.once(`${this.sessionId}:Page.loadEventFired`, timeoutMs).catch(() => null),
+            ]);
+      await this.#send("Page.navigate", { url });
+      await navEvent;
+      if (waitUntil === "load") {
+        await this.waitForLoad(Math.min(3000, timeoutMs));
+      }
+    }
+    return this;
+  }
+
+  ownsTarget(targetId = this.targetId) {
+    return this.agentTargets.has(targetId);
+  }
+
+  ensureTabInAiTabsGroup(targetId = this.targetId) {
+    if (!targetId) throw new ToolError("No targetId to add to Agent Tabs", "tabs.group");
+    this.agentTargets.add(targetId);
+    this.aiTabsGroup.add(targetId);
+    return { ok: true, groupName: "Agent Tabs", targetId, count: this.aiTabsGroup.size };
+  }
+
+  async clearAiTabsGroup(keepTargetIds = []) {
+    const keep = new Set(keepTargetIds);
+    let closedCount = 0;
+    for (const targetId of [...this.aiTabsGroup]) {
+      if (keep.has(targetId)) continue;
+      await this.closeTab(targetId).catch(() => {});
+      closedCount += 1;
+    }
+    return { ok: true, closedCount };
+  }
+
+  async listTabs() {
+    const { targetInfos } = await this.cdp.send("Target.getTargets");
+    return targetInfos
+      .filter((target) => target.type === "page")
+      .map((target) => ({
+        targetId: target.targetId,
+        title: target.title,
+        url: target.url,
+        attached: target.attached,
+        agentOwned: this.agentTargets.has(target.targetId),
+        inAgentGroup: this.aiTabsGroup.has(target.targetId),
+      }));
+  }
+
+  async closeTab(targetId) {
+    await this.cdp.send("Target.closeTarget", { targetId });
+    this.agentTargets.delete(targetId);
+    this.aiTabsGroup.delete(targetId);
+    if (targetId === this.targetId) {
+      this.targetId = null;
+      this.sessionId = null;
+    }
+    return { ok: true, closed: targetId };
+  }
+
+  async activateTab(targetId) {
+    await this.attach(targetId);
+    await this.waitForLoad();
+    if (this.#overlayActive) {
+      await this.installOverlay(this.#controlHandler, this.#overlayOptions).catch(() => {});
+    }
+    return { ok: true, targetId, url: await this.#eval("location.href"), navigated: true };
+  }
+
+  /** Event-driven page load wait (no sleep-polling). */
+  async waitForLoad(timeoutMs = 15000) {
+    const waitPromise = this.cdp
+      .once(`${this.sessionId}:Page.loadEventFired`, timeoutMs)
+      .then(() => true)
+      .catch(() => false);
+
+    try {
+      const state = await this.#eval("document.readyState");
+      if (state === "complete") return true;
+    } catch {
+      /* navigation swap in progress */
+    }
+    return waitPromise;
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* Perception primitives (all parallelizable via Promise.all)       */
+  /* ---------------------------------------------------------------- */
+
+  async evaluate(expression) {
+    return this.#eval(expression);
+  }
+
+  async collectDomDescriptors() {
+    return this.#eval(OBSERVE_EXPRESSION);
+  }
+
+  async captureDomSnapshot() {
+    await this.#send("DOMSnapshot.enable").catch(() => {});
+    const snapshot = await this.#send("DOMSnapshot.captureSnapshot", {
+      computedStyles: ["display", "visibility", "opacity", "pointer-events"],
+      includeDOMRects: true,
+    });
+    return {
+      ok: true,
+      summary: summarizeDomSnapshot(snapshot),
+    };
+  }
+
+  async captureAxTree({ depth = 6, maxNodes = 80 } = {}) {
+    await this.#send("Accessibility.enable").catch(() => {});
+    const result = await this.#send("Accessibility.getFullAXTree", { depth });
+    return summarizeAxNodes(result?.nodes ?? [], maxNodes);
+  }
+
+  async waitForDomChange({ timeoutMs = 8000, settleMs = 450 } = {}) {
+    const start = performance.now();
+    const res = await this.#eval(`new Promise((resolve) => {
+      const root = document.querySelector('main, [role="main"], article') || document.body || document.documentElement;
+      const beforeLen = (root?.innerText || '').length;
+      let changed = false;
+      let settleTimer = null;
+      const done = (reason) => {
+        obs.disconnect();
+        clearTimeout(hardTimer);
+        clearTimeout(settleTimer);
+        resolve({ changed, reason, textLength: (root?.innerText || '').length });
+      };
+      const obs = new MutationObserver(() => {
+        const nowLen = (root?.innerText || '').length;
+        if (nowLen !== beforeLen) changed = true;
+        if (changed) {
+          clearTimeout(settleTimer);
+          settleTimer = setTimeout(() => done('settled'), ${Math.max(100, Number(settleMs) || 450)});
+        }
+      });
+      obs.observe(root, { childList: true, subtree: true, characterData: true });
+      const hardTimer = setTimeout(() => done(changed ? 'timeout-after-change' : 'timeout'), ${Math.max(500, Number(timeoutMs) || 8000)});
+    })`);
+    return { ok: true, ...(res || {}), elapsedMs: Math.round(performance.now() - start) };
+  }
+
+  async screenshot({
+    format = "jpeg",
+    quality = 75,
+    fromSurface = true,
+    optimizeForSpeed = true,
+  } = {}) {
+    const params = { format, fromSurface, optimizeForSpeed, captureBeyondViewport: false };
+    if (format === "jpeg") params.quality = quality;
+    const { data } = await this.#send("Page.captureScreenshot", params);
+    return {
+      ok: true,
+      format,
+      mimeType: format === "jpeg" ? "image/jpeg" : "image/png",
+      data,
+      bytes: Math.floor((data.length * 3) / 4),
+    };
+  }
+
+  async startScreencast(
+    onFrame,
+    { format = "jpeg", quality = 60, maxWidth = 960, maxHeight = 600, everyNthFrame = 2 } = {},
+  ) {
+    await this.stopScreencast();
+    this.#screencastOff = this.cdp.on(`${this.sessionId}:Page.screencastFrame`, (params) => {
+      void this.#send("Page.screencastFrameAck", { sessionId: params.sessionId }).catch(() => {});
+      onFrame?.({
+        data: params.data,
+        metadata: params.metadata,
+        format,
+      });
+    });
+    await this.#send("Page.startScreencast", {
+      format,
+      quality,
+      maxWidth,
+      maxHeight,
+      everyNthFrame,
+    });
+    return { ok: true, streaming: true };
+  }
+
+  async stopScreencast() {
+    if (this.#screencastOff) {
+      this.#screencastOff();
+      this.#screencastOff = null;
+    }
+    if (this.sessionId && !this.cdp.closed) {
+      await this.#send("Page.stopScreencast").catch(() => {});
+    }
+    return { ok: true, streaming: false };
+  }
+
+  async setInterceptFileChooser(enabled = true) {
+    await this.#send("Page.setInterceptFileChooserDialog", { enabled: Boolean(enabled) });
+    return { ok: true, enabled: Boolean(enabled) };
+  }
+
+  /** Event-driven download waiter (counterpart to Aside.waitForDownload). */
+  async waitForDownload({ timeoutMs = 15000, expectedFilename } = {}) {
+    const started = new Map();
+    const offWill = this.cdp.on("Browser.downloadWillBegin", (params) => {
+      if (params?.guid) started.set(params.guid, params.suggestedFilename ?? "");
+    });
+    try {
+      const { params } = await this.cdp.once(
+        "Browser.downloadProgress",
+        (event) => {
+          if (event?.state !== "completed" && event?.state !== "canceled") return false;
+          if (!expectedFilename) return true;
+          const name = started.get(event.guid) ?? "";
+          return name.includes(expectedFilename);
+        },
+        timeoutMs,
+      );
+      if (params.state === "canceled") {
+        throw new ToolError("Download was canceled", "browser.waitForDownload");
+      }
+      return {
+        ok: true,
+        guid: params.guid,
+        filename: started.get(params.guid) ?? null,
+        receivedBytes: params.receivedBytes ?? 0,
+      };
+    } finally {
+      offWill();
+    }
+  }
+
+  async observe({
+    includeAx = false,
+    includeDomSnapshot = false,
+    includeScreenshot = false,
+    screenshotOptions,
+  } = {}) {
+    const [dom, axSummary, domSnapshot, shot] = await Promise.all([
+      this.collectDomDescriptors(),
+      includeAx ? this.captureAxTree().catch(() => null) : Promise.resolve(null),
+      includeDomSnapshot ? this.captureDomSnapshot().catch(() => null) : Promise.resolve(null),
+      includeScreenshot ? this.screenshot(screenshotOptions).catch(() => null) : Promise.resolve(null),
+    ]);
+
+    return {
+      ...dom,
+      ...(axSummary ? { axSummary } : {}),
+      ...(domSnapshot ? { domSnapshot: domSnapshot.summary } : {}),
+      ...(shot ? { screenshot: shot } : {}),
+    };
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* Element resolution + CDP Input.* (Comet / TryCua path)           */
+  /* ---------------------------------------------------------------- */
+
+  async resolveElement(elementId, { focus = false } = {}) {
+    const normalized = normalizeRef(elementId);
+    const info = await this.#eval(`(() => {
+      const el = window.__agentEls && window.__agentEls.get(${JSON.stringify(normalized)});
+      if (!el || !el.isConnected) return { ok: false };
+      el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+      if (${focus ? "true" : "false"} && typeof el.focus === 'function') {
+        el.focus({ preventScroll: true });
+      }
+      const r = el.getBoundingClientRect();
+      const cx = r.left + r.width / 2;
+      const cy = r.top + r.height / 2;
+      if (typeof window.__agentMoveCursor === 'function') window.__agentMoveCursor(cx, cy, true);
+      const hit = typeof document.elementFromPoint === 'function' ? document.elementFromPoint(cx, cy) : null;
+      const intercepted = Boolean(hit && hit !== el && !el.contains(hit) && !hit.contains(el) && !hit.closest?.('#__agent_overlay_host'));
+      const anchor = el.closest ? el.closest('a[href]') : null;
+      const opensNewTab = Boolean(anchor && (anchor.target === '_blank' || anchor.getAttribute('target') === '_blank'));
+      return {
+        ok: true,
+        x: cx,
+        y: cy,
+        width: r.width,
+        height: r.height,
+        tag: el.tagName.toLowerCase(),
+        opensNewTab,
+        intercepted,
+        interceptedBy: intercepted ? (hit.tagName.toLowerCase() + (hit.id ? '#' + hit.id : '')) : null,
+        hasValue: 'value' in el ? String(el.value ?? '').length > 0 : Boolean(el.isContentEditable && (el.textContent || '').length > 0),
+      };
+    })()`);
+    if (!info?.ok) {
+      const err = new ToolError(
+        `STALE_REF: Element ${elementId} is no longer on the page — take a fresh snapshot`,
+        "page.element",
+      );
+      err.code = "STALE_REF";
+      throw err;
+    }
+    return info;
+  }
+
+  async setAllowInput(value) {
+    if (!this.#overlayOptions.blockInput) return;
+    try {
+      await this.#eval(`window.__agentAllowInput = ${value ? "true" : "false"};`);
+    } catch {
+      /* page may have navigated */
+    }
+  }
+
+  async clickPoint(x, y, { button = "left", clickCount = 1 } = {}) {
+    await this.setAllowInput(true);
+    try {
+      // CDP messages on one WebSocket are processed strictly in FIFO order;
+      // pipelining avoids 2 unnecessary round-trip stalls per click.
+      await Promise.all([
+        this.#send("Input.dispatchMouseEvent", {
+          type: "mouseMoved",
+          x,
+          y,
+          button: "none",
+          clickCount: 0,
+        }),
+        this.#send("Input.dispatchMouseEvent", {
+          type: "mousePressed",
+          x,
+          y,
+          button,
+          buttons: button === "right" ? 2 : 1,
+          clickCount,
+        }),
+        this.#send("Input.dispatchMouseEvent", {
+          type: "mouseReleased",
+          x,
+          y,
+          button,
+          buttons: 0,
+          clickCount,
+        }),
+      ]);
+    } finally {
+      await this.setAllowInput(false);
+    }
+    return { ok: true, x: Math.round(x), y: Math.round(y), button };
+  }
+
+  async hover(target) {
+    let x, y;
+    if (typeof target === "string") {
+      const info = await this.resolveElement(target);
+      x = info.x;
+      y = info.y;
+    } else {
+      x = Number(target.x);
+      y = Number(target.y);
+    }
+    await this.setAllowInput(true);
+    try {
+      await this.#send("Input.dispatchMouseEvent", {
+        type: "mouseMoved",
+        x,
+        y,
+        button: "none",
+        clickCount: 0,
+      });
+    } finally {
+      await this.setAllowInput(false);
+    }
+    return { ok: true, x: Math.round(x), y: Math.round(y), mode: "cdp" };
+  }
+
+  async dragPath(points) {
+    if (!Array.isArray(points) || points.length < 2) {
+      throw new ToolError("dragPath requires at least 2 {x, y} points", "page.drag");
+    }
+    const start = points[0];
+    const end = points[points.length - 1];
+    await this.setAllowInput(true);
+    try {
+      await this.#send("Input.dispatchMouseEvent", {
+        type: "mouseMoved",
+        x: Number(start.x),
+        y: Number(start.y),
+        button: "none",
+        clickCount: 0,
+      });
+      await this.#send("Input.dispatchMouseEvent", {
+        type: "mousePressed",
+        x: Number(start.x),
+        y: Number(start.y),
+        button: "left",
+        buttons: 1,
+        clickCount: 1,
+      });
+      for (let i = 1; i < points.length; i++) {
+        await this.#send("Input.dispatchMouseEvent", {
+          type: "mouseMoved",
+          x: Number(points[i].x),
+          y: Number(points[i].y),
+          button: "left",
+          buttons: 1,
+          clickCount: 0,
+        });
+      }
+      await this.#send("Input.dispatchMouseEvent", {
+        type: "mouseReleased",
+        x: Number(end.x),
+        y: Number(end.y),
+        button: "left",
+        buttons: 0,
+        clickCount: 1,
+      });
+    } finally {
+      await this.setAllowInput(false);
+    }
+    return { ok: true, points: points.length, from: start, to: end, mode: "cdp" };
+  }
+
+  async click(elementId) {
+    const normalized = normalizeRef(elementId);
+    const info = await this.resolveElement(normalized);
+    if (info.width <= 0 || info.height <= 0) {
+      await this.#eval(`window.__agentEls.get(${JSON.stringify(normalized)})?.click()`);
+      return { ok: true, clicked: elementId, mode: "dom" };
+    }
+
+    let beforeTargets = null;
+    if (info.opensNewTab) {
+      try {
+        const { targetInfos } = await this.cdp.send("Target.getTargets");
+        beforeTargets = new Set(targetInfos.filter((t) => t.type === "page").map((t) => t.targetId));
+      } catch {
+        beforeTargets = null;
+      }
+    }
+
+    const pointResult = await this.clickPoint(info.x, info.y);
+
+    let openedTabId = null;
+    if (beforeTargets) {
+      const findFreshTab = async (waitMs) => {
+        const deadline = Date.now() + waitMs;
+        while (Date.now() < deadline) {
+          const { targetInfos } = await this.cdp.send("Target.getTargets").catch(() => ({ targetInfos: [] }));
+          const fresh = targetInfos.find((t) => t.type === "page" && !beforeTargets.has(t.targetId));
+          if (fresh) return fresh.targetId;
+          await new Promise((r) => setTimeout(r, 50));
+        }
+        return null;
+      };
+
+      openedTabId = await findFreshTab(550);
+      // If first CDP click hit a sticky/hydrating target="_blank" link without spawning a tab,
+      // automatically perform a DOM click fallback right inside this call (zero wasted retries!)
+      if (!openedTabId) {
+        await this.#eval(`(() => {
+          const el = window.__agentEls && window.__agentEls.get(${JSON.stringify(normalized)});
+          if (el && el.isConnected) el.click();
+        })()`).catch(() => {});
+        openedTabId = await findFreshTab(950);
+      }
+
+      if (openedTabId) {
+        this.agentTargets.add(openedTabId);
+        this.aiTabsGroup.add(openedTabId);
+        await this.attach(openedTabId);
+        await Promise.race([
+          this.cdp.once(`${this.sessionId}:Page.domContentEventFired`, 6000).catch(() => null),
+          this.cdp.once(`${this.sessionId}:Page.loadEventFired`, 6000).catch(() => null),
+          new Promise((r) => setTimeout(r, 1200)),
+        ]);
+        // Carry active overlay (border + pill + ghost cursor) seamlessly into the new tab!
+        if (this.#overlayActive) {
+          await this.installOverlay(this.#controlHandler, this.#overlayOptions).catch(() => {});
+        }
+      }
+    }
+
+    const suspectedNoop = Boolean(info.intercepted || (info.opensNewTab && !openedTabId));
+    return {
+      ...pointResult,
+      clicked: elementId,
+      mode: "cdp",
+      verdict: suspectedNoop ? "suspected_noop" : "confirmed",
+      ...(openedTabId ? { openedTabId, navigated: true } : {}),
+      ...(info.intercepted ? { interceptedBy: info.interceptedBy } : {}),
+    };
+  }
+
+  async type(elementId, text, { clear = true, submit = false } = {}) {
+    const normalized = normalizeRef(elementId);
+    const info = await this.resolveElement(normalized, { focus: true });
+    const modifier = process.platform === "darwin" ? 4 : 2;
+    await this.setAllowInput(true);
+    try {
+      const cmds = [
+        this.#send("Input.dispatchMouseEvent", {
+          type: "mousePressed",
+          x: info.x,
+          y: info.y,
+          button: "left",
+          buttons: 1,
+          clickCount: 1,
+        }),
+        this.#send("Input.dispatchMouseEvent", {
+          type: "mouseReleased",
+          x: info.x,
+          y: info.y,
+          button: "left",
+          buttons: 0,
+          clickCount: 1,
+        }),
+      ];
+      if (clear && info.hasValue) {
+        cmds.push(
+          this.#send("Input.dispatchKeyEvent", {
+            type: "rawKeyDown",
+            modifiers: modifier,
+            key: "a",
+            code: "KeyA",
+            windowsVirtualKeyCode: 65,
+          }),
+          this.#send("Input.dispatchKeyEvent", {
+            type: "keyUp",
+            modifiers: modifier,
+            key: "a",
+            code: "KeyA",
+            windowsVirtualKeyCode: 65,
+          }),
+        );
+      }
+      cmds.push(this.#send("Input.insertText", { text }));
+      await Promise.all(cmds);
+
+      if (submit) {
+        // Wait 2 animation frames (~32ms) so React/ProseMirror/Lexical commits text & enables Send
+        await this.#eval("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))").catch(() => {});
+        await Promise.all([
+          this.#send("Input.dispatchKeyEvent", {
+            type: "keyDown",
+            key: "Enter",
+            code: "Enter",
+            windowsVirtualKeyCode: 13,
+            nativeVirtualKeyCode: 13,
+            text: "\r",
+          }),
+          this.#send("Input.dispatchKeyEvent", {
+            type: "keyUp",
+            key: "Enter",
+            code: "Enter",
+            windowsVirtualKeyCode: 13,
+            nativeVirtualKeyCode: 13,
+          }),
+        ]);
+
+        // Verify submit landed; if React/ProseMirror ignored Enter, click the enabled Send/Submit button
+        await new Promise((r) => setTimeout(r, 110));
+        await this.#eval(`(() => {
+          const el = window.__agentEls && window.__agentEls.get(${JSON.stringify(normalized)});
+          if (!el || !el.isConnected) return true;
+          const got = ('value' in el ? String(el.value ?? '') : String(el.textContent ?? '')).trim();
+          const want = ${JSON.stringify(String(text).trim())};
+          if (!want || !got.includes(want)) return true;
+          const scope = el.closest('form') || el.parentElement?.parentElement?.parentElement || document;
+          const sendBtn = scope.querySelector(
+            'button[data-testid*="send" i]:not([disabled]), button[aria-label*="send" i]:not([disabled]), button[type="submit"]:not([disabled])'
+          );
+          if (sendBtn && sendBtn.getAttribute('aria-disabled') !== 'true') {
+            sendBtn.click();
+            return true;
+          }
+          return false;
+        })()`).catch(() => {});
+      }
+    } finally {
+      await this.setAllowInput(false);
+    }
+
+    // Zero-hallucination post-type readback check (<0.5ms): confirm the typed text landed;
+    // if an exotic input swallowed insertText, repair via native value setter and re-verify.
+    let verdict = "confirmed";
+    if (!submit && text.length > 0) {
+      try {
+        const check = await this.#eval(`(() => {
+          const el = window.__agentEls && window.__agentEls.get(${JSON.stringify(normalized)});
+          if (!el || !el.isConnected) return { ok: true };
+          const want = ${JSON.stringify(String(text))};
+          const got = 'value' in el ? String(el.value ?? '') : String(el.textContent ?? '');
+          if (got.includes(want)) return { ok: true };
+          if (!el.isContentEditable && 'value' in el) {
+            const proto = el.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+            const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+            if (desc && desc.set) desc.set.call(el, want);
+            else el.value = want;
+            el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: want }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+            return { ok: String(el.value ?? '').includes(want), repaired: true };
+          }
+          return { ok: false, actualLength: got.length };
+        })()`);
+        if (check && check.ok === false) verdict = "suspected_noop";
+      } catch {
+        /* page may have navigated */
+      }
+    }
+
+    return { ok: true, typed: text.length, elementId, mode: "cdp", verdict };
+  }
+
+  async press(key) {
+    const spec = parseCdpKeySpec(key);
+    if (!spec) throw new ToolError(`Unsupported key "${key}"`, "page.press");
+
+    await this.setAllowInput(true);
+    try {
+      await Promise.all([
+        this.#send("Input.dispatchKeyEvent", {
+          type: spec.text && !spec.modifiers ? "keyDown" : "rawKeyDown",
+          modifiers: spec.modifiers ?? 0,
+          key: spec.key,
+          code: spec.code,
+          windowsVirtualKeyCode: spec.vk,
+          nativeVirtualKeyCode: spec.vk,
+          ...(spec.text && !spec.modifiers ? { text: spec.text } : {}),
+        }),
+        this.#send("Input.dispatchKeyEvent", {
+          type: "keyUp",
+          modifiers: spec.modifiers ?? 0,
+          key: spec.key,
+          code: spec.code,
+          windowsVirtualKeyCode: spec.vk,
+          nativeVirtualKeyCode: spec.vk,
+        }),
+      ]);
+    } finally {
+      await this.setAllowInput(false);
+    }
+    return { ok: true, key, mode: "cdp" };
+  }
+
+  async scroll(dx = 0, dy = 600, { x = 640, y = 450 } = {}) {
+    await this.setAllowInput(true);
+    try {
+      await this.#send("Input.dispatchMouseEvent", {
+        type: "mouseWheel",
+        x: Number(x),
+        y: Number(y),
+        deltaX: Number(dx),
+        deltaY: Number(dy),
+      });
+    } finally {
+      await this.setAllowInput(false);
+    }
+    const scroll = await this.#eval("({ x: Math.round(window.scrollX), y: Math.round(window.scrollY) })");
+    return { ok: true, ...scroll, mode: "cdp" };
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* Content-script DOM automation primitives (Aside path)            */
+  /* ---------------------------------------------------------------- */
+
+  async domClick(elementId, { button = "left", clickCount = 1, modifiers = [] } = {}) {
+    const normalized = normalizeRef(elementId);
+    const btnName = String(button || "left").toLowerCase();
+    const buttonCode = btnName === "right" ? 2 : btnName === "middle" ? 1 : 0;
+    const count = Math.max(1, Math.min(3, Number(clickCount) || 1));
+    const mods = Array.isArray(modifiers) ? modifiers.map((m) => String(m).toLowerCase()) : [];
+    const res = await this.#eval(`(() => {
+      const el = window.__agentEls && window.__agentEls.get(${JSON.stringify(normalized)});
+      if (!el || !el.isConnected) return { ok: false, reason: 'missing' };
+      el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+      const r = el.getBoundingClientRect();
+      const cx = r.left + r.width / 2;
+      const cy = r.top + r.height / 2;
+      if (typeof window.__agentMoveCursor === 'function') window.__agentMoveCursor(cx, cy, true);
+      if (typeof el.focus === 'function') el.focus({ preventScroll: true });
+      const buttonCode = ${buttonCode};
+      const clickCount = ${count};
+      const mods = ${JSON.stringify(mods)};
+      const opts = {
+        bubbles: true,
+        cancelable: true,
+        view: window,
+        clientX: cx,
+        clientY: cy,
+        button: buttonCode,
+        buttons: buttonCode === 2 ? 2 : buttonCode === 1 ? 4 : 1,
+        detail: clickCount,
+        ctrlKey: mods.includes('control') || mods.includes('ctrl'),
+        shiftKey: mods.includes('shift'),
+        altKey: mods.includes('alt'),
+        metaKey: mods.includes('meta') || mods.includes('cmd') || mods.includes('command'),
+      };
+      for (let c = 1; c <= clickCount; c++) {
+        const s = { ...opts, detail: c };
+        el.dispatchEvent(new PointerEvent('pointerdown', s));
+        el.dispatchEvent(new MouseEvent('mousedown', s));
+        el.dispatchEvent(new PointerEvent('pointerup', { ...s, buttons: 0 }));
+        el.dispatchEvent(new MouseEvent('mouseup', { ...s, buttons: 0 }));
+        if (buttonCode === 0 && !opts.ctrlKey && !opts.shiftKey && !opts.altKey && !opts.metaKey && c === 1) {
+          el.click();
+        } else if (buttonCode === 2) {
+          el.dispatchEvent(new MouseEvent('contextmenu', s));
+        } else {
+          el.dispatchEvent(new MouseEvent('click', s));
+        }
+      }
+      if (clickCount >= 2 && buttonCode === 0) el.dispatchEvent(new MouseEvent('dblclick', opts));
+      return { ok: true, x: Math.round(cx), y: Math.round(cy), button: ${JSON.stringify(btnName)}, clickCount };
+    })()`);
+    if (!res?.ok) {
+      const err = new ToolError(`STALE_REF: Element ${elementId} is no longer on the page`, "page.click");
+      err.code = "STALE_REF";
+      throw err;
+    }
+    return { ...res, clicked: elementId, mode: "dom-automation" };
+  }
+
+  async keepTabLive() {
+    // Chrome CDP Page.setWebLifecycleState prevents background tab freezing (vercel-labs/agent-browser pattern)
+    await this.#send("Page.setWebLifecycleState", { state: "active" }).catch(() => {});
+    return { ok: true, state: "active" };
+  }
+
+  async domType(elementId, text, { clear = true, submit = false } = {}) {
+    const normalized = normalizeRef(elementId);
+    const res = await this.#eval(`(() => {
+      const el = window.__agentEls && window.__agentEls.get(${JSON.stringify(normalized)});
+      if (!el || !el.isConnected) return { ok: false, reason: 'missing' };
+      el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+      if (typeof el.focus === 'function') el.focus({ preventScroll: true });
+
+      const nextText = ${JSON.stringify(String(text))};
+      const clearFirst = ${clear ? "true" : "false"};
+
+      if (el.isContentEditable) {
+        if (clearFirst) el.textContent = '';
+        if (typeof document.execCommand === 'function') {
+          document.execCommand('insertText', false, nextText);
+        } else {
+          el.textContent = (el.textContent || '') + nextText;
+          el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: nextText }));
+        }
+      } else {
+        const proto = el.tagName === 'TEXTAREA'
+          ? window.HTMLTextAreaElement.prototype
+          : window.HTMLInputElement.prototype;
+        const descriptor = Object.getOwnPropertyDescriptor(proto, 'value');
+        const valueNow = clearFirst ? nextText : (String(el.value ?? '') + nextText);
+        el.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, inputType: 'insertText', data: nextText }));
+        if (descriptor && descriptor.set) descriptor.set.call(el, valueNow);
+        else el.value = valueNow;
+        el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: nextText }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+
+      if (${submit ? "true" : "false"}) {
+        el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+        el.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+        if (el.form && typeof el.form.requestSubmit === 'function') el.form.requestSubmit();
+      }
+      return { ok: true, typed: nextText.length };
+    })()`);
+    if (!res?.ok) throw new ToolError(`Element ${elementId} is no longer on the page`, "page.type");
+    return { ...res, elementId, mode: "dom-automation" };
+  }
+
+  async domPress(key) {
+    const spec = parseCdpKeySpec(key);
+    if (!spec) throw new ToolError(`Unsupported key "${key}"`, "page.press");
+    await this.#eval(`(() => {
+      const target = document.activeElement || document.body || document.documentElement;
+      const init = {
+        key: ${JSON.stringify(spec.key)},
+        code: ${JSON.stringify(spec.code)},
+        keyCode: ${spec.vk},
+        which: ${spec.vk},
+        bubbles: true,
+        cancelable: true
+      };
+      target.dispatchEvent(new KeyboardEvent('keydown', init));
+      target.dispatchEvent(new KeyboardEvent('keyup', init));
+      return true;
+    })()`);
+    return { ok: true, key, mode: "dom-automation" };
+  }
+
+  async domScroll(dx = 0, dy = 600) {
+    const scroll = await this.#eval(`(() => {
+      window.scrollBy(${Number(dx)}, ${Number(dy)});
+      return { x: Math.round(window.scrollX), y: Math.round(window.scrollY) };
+    })()`);
+    return { ok: true, ...scroll, mode: "dom-automation" };
+  }
+
+  async selectOption(elementId, value) {
+    const normalized = normalizeRef(elementId);
+    const result = await this.#eval(`(() => {
+      const el = window.__agentEls && window.__agentEls.get(${JSON.stringify(normalized)});
+      if (!el) return { ok: false, reason: 'missing' };
+      const wanted = ${JSON.stringify(String(value))};
+      const options = Array.from(el.options || []);
+      const match = options.find((o) => o.value === wanted)
+        || options.find((o) => o.text.trim() === wanted)
+        || options.find((o) => o.text.toLowerCase().includes(wanted.toLowerCase()));
+      if (!match) return { ok: false, reason: 'no-option', options: options.map((o) => o.text.trim()) };
+      el.value = match.value;
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      return { ok: true, value: match.value, text: match.text.trim() };
+    })()`);
+    if (!result?.ok) {
+      throw new ToolError(
+        `Could not select "${value}": ${result?.reason ?? "unknown"}${
+          result?.options ? ` (options: ${result.options.join(", ")})` : ""
+        }`,
+        "page.select",
+      );
+    }
+    return result;
+  }
+
+  async uploadFile(elementId, filePaths) {
+    const files = (Array.isArray(filePaths) ? filePaths : [filePaths])
+      .map((p) => String(p || "").trim())
+      .filter(Boolean);
+    if (!files.length) throw new ToolError("uploadFile requires at least one file path", "page.upload");
+
+    await this.#send("DOM.enable").catch(() => {});
+    const normalized = elementId ? normalizeRef(elementId) : "";
+    const expr = `(() => {
+      const id = ${JSON.stringify(normalized)};
+      let el = id && window.__agentEls ? window.__agentEls.get(id) : null;
+      if (el && el.tagName === 'INPUT' && el.type === 'file') return el;
+      if (el && el.control && el.control.tagName === 'INPUT' && el.control.type === 'file') return el.control;
+      if (el && el.querySelector) {
+        const inner = el.querySelector('input[type="file"]:not([disabled])') || el.closest?.('form')?.querySelector('input[type="file"]:not([disabled])');
+        if (inner) return inner;
+      }
+      return document.querySelector('input[type="file"]:not([disabled])');
+    })()`;
+    const evalRes = await this.#send("Runtime.evaluate", {
+      expression: expr,
+      returnByValue: false,
+    });
+    const objectId = evalRes?.result?.objectId;
+    if (!objectId) {
+      throw new ToolError(`No <input type="file"> found on page${elementId ? ` for ${elementId}` : ""}`, "page.upload");
+    }
+    try {
+      await this.#send("DOM.setFileInputFiles", { objectId, files });
+    } catch {
+      await this.#send("DOM.getDocument", { depth: 0 }).catch(() => {});
+      const { nodeId } = await this.#send("DOM.requestNode", { objectId });
+      if (!nodeId) {
+        await this.#send("Runtime.releaseObject", { objectId }).catch(() => {});
+        throw new ToolError("Could not resolve DOM nodeId for file input", "page.upload");
+      }
+      await this.#send("DOM.setFileInputFiles", { nodeId, files });
+    }
+    await this.#send("Runtime.releaseObject", { objectId }).catch(() => {});
+    return { ok: true, verdict: "confirmed", files, count: files.length, mode: "cdp" };
+  }
+
+  async getText() {
+    return this.#eval("document.body ? document.body.innerText : ''");
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* Takeover overlay lifecycle                                       */
+  /* ---------------------------------------------------------------- */
+
+  async installOverlay(onControl, { variant = "universal", blockInput, label = null } = {}) {
+    this.#controlHandler = onControl ?? this.#controlHandler;
+    this.#overlayActive = true;
+
+    if (!this.#boundSessions.has(this.sessionId)) {
+      try {
+        await this.cdp.send("Runtime.addBinding", { name: "__agentControl" }, this.sessionId);
+      } catch (error) {
+        if (!String(error.message).includes("already")) throw error;
+      }
+      this.#boundSessions.add(this.sessionId);
+    }
+
+    if (!this.#bindingListenerAdded) {
+      this.cdp.on("Runtime.bindingCalled", (params, envelope) => {
+        if (envelope?.sessionId !== this.sessionId) return;
+        if (params?.name !== "__agentControl") return;
+        try {
+          const message = JSON.parse(params.payload);
+          this.#controlHandler?.(message);
+        } catch {
+          /* ignore malformed binding payloads */
+        }
+      });
+      this.#bindingListenerAdded = true;
+    }
+
+    this.#overlayOptions = { variant, blockInput, label };
+    await this.#eval(buildOverlayScript(this.#overlayOptions));
+    this.#hookNavigation();
+    return { ok: true, variant, blockInput: Boolean(blockInput), label };
+  }
+
+  #hookNavigation() {
+    if (this.#navigationHooked) return;
+    this.#navigationHooked = true;
+    this.cdp.on("Page.frameNavigated", (params, envelope) => {
+      if (envelope?.sessionId !== this.sessionId) return;
+      if (params?.frame?.parentId) return;
+      void this.#reinjectOverlay();
+    });
+  }
+
+  async #reinjectOverlay() {
+    try {
+      await this.#eval(buildOverlayScript(this.#overlayOptions));
+    } catch {
+      /* target closed or navigating again */
+    }
+  }
+
+  async setOverlayState(state, message) {
+    try {
+      await this.#eval(
+        `window.__agentSetState && window.__agentSetState(${JSON.stringify(state)}, ${JSON.stringify(message ?? "")});`,
+      );
+    } catch {
+      /* page may have navigated */
+    }
+    return { ok: true, state };
+  }
+
+  async removeOverlay() {
+    this.#overlayActive = false;
+    try {
+      await this.#eval(OVERLAY_REMOVE_SCRIPT);
+    } catch {
+      /* ignore */
+    }
+    return { ok: true };
+  }
+
+  async close() {
+    await this.stopScreencast().catch(() => {});
+    this.cdp.close();
+  }
+}
