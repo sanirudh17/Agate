@@ -983,9 +983,29 @@ export async function callSessionDaemon({
       await rm(sessionFilePath(session), { force: true }).catch(() => {});
       state = null;
     } else {
-      try {
-        await sendDaemonRequest(state, "health", {}, 350);
-      } catch {
+      // A busy machine can delay the reply: only a refused connection (or two slow checks in a row)
+      // means the daemon is gone. Replacing a live daemon throws away its refs and costs a cold start.
+      let alive = false;
+      let hung = false;
+      for (const waitMs of [600, 2500]) {
+        try {
+          await sendDaemonRequest(state, "health", {}, waitMs);
+          alive = true;
+          break;
+        } catch (err) {
+          const timedOut = /abort|timeout/i.test(`${err?.name || ""} ${err?.message || ""}`);
+          if (!timedOut) break; // refused/reset: the daemon is gone
+          hung = true;
+        }
+      }
+      if (!alive) {
+        // Still listening but not answering: stop it so it can't linger beside its replacement.
+        // (After a refused connection the pid may already belong to another program: leave it.)
+        if (hung && state.pid) {
+          try {
+            process.kill(state.pid);
+          } catch {}
+        }
         state = null;
         await rm(sessionFilePath(session), { force: true }).catch(() => {});
       }

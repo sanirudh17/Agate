@@ -5,7 +5,7 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 
-$nativeDll = Join-Path $env:TEMP "universal-cua-native-v36.dll"
+$nativeDll = Join-Path $env:TEMP "universal-cua-native-v37.dll"
 $nativeCs = @"
 using System;
 using System.Collections.Generic;
@@ -963,8 +963,8 @@ public class UniversalDesktopOverlayForm : Form {
       {
         Rectangle area = this.lastFrame.IsEmpty ? UniversalNativeInput.GetFullScreenBounds() : this.lastFrame;
         var r = new RectangleF(area.Left - this.Bounds.Left, area.Top - this.Bounds.Top, area.Width, area.Height);
-        float depth = 24f * scale;
-        int edgeA = (int)(62 * this.glowT);
+        float depth = 30f * scale;
+        int edgeA = (int)(86 * this.glowT);
         if (edgeA > 0) {
           Color c0 = Color.FromArgb(edgeA, accent.R, accent.G, accent.B);
           Color c1 = Color.FromArgb(0, accent.R, accent.G, accent.B);
@@ -1660,7 +1660,15 @@ function Resolve-TargetRef([string]$target, [string]$appFilter, [string]$purpose
   $scope = $cr.Activate()
   $best = $null; $bestScore = -1; $ties = 0
   try {
-    foreach ($e in $win.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)) {
+    # Fast path: let UI Automation match the exact name inside the app (no full-tree walk); only when
+    # nothing is named exactly that, fall back to scoring every control for prefix/substring matches.
+    $AE = [System.Windows.Automation.AutomationElement]
+    $exact = New-Object System.Windows.Automation.PropertyCondition($AE::NameProperty, $name, [System.Windows.Automation.PropertyConditionFlags]::IgnoreCase)
+    $candidates = $win.FindAll([System.Windows.Automation.TreeScope]::Descendants, $exact)
+    if ($null -eq $candidates -or $candidates.Count -eq 0) {
+      $candidates = $win.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+    }
+    foreach ($e in $candidates) {
       $n = [string]$e.Cached.Name
       if (-not $n) { continue }
       $r = $e.Cached.ControlType.ProgrammaticName -replace '^ControlType\.', ''
@@ -1680,14 +1688,8 @@ function Resolve-TargetRef([string]$target, [string]$appFilter, [string]$purpose
     $where = try { [string]$win.Current.Name } catch { $filter }
     return @{ ok = $false; code = "NOT_FOUND"; error = "NOT_FOUND: no control named '$name'$(if ($role) { " ($role)" }) in '$where'" }
   }
-  # Re-acquire a live (non-cached) element for the action.
-  $live = $null
-  try {
-    $rid = $best.GetRuntimeId()
-    $cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::RuntimeIdProperty, $rid)
-    $live = $win.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
-  } catch {}
-  if ($null -eq $live) { $live = $best }
+  # The cache request runs in Full mode, so $best is already a live element: no second tree walk.
+  $live = $best
   $script:nameRefSeq += 1
   $k = "@t$($script:nameRefSeq)"
   $script:uiaMap[$k] = $live

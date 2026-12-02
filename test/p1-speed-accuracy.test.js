@@ -229,3 +229,14 @@ test("Overlay: visuals only in front, one amethyst cursor per agent, real input 
   assert.match(worker, /\[AgateInputLease\]::ReleaseAll\(\)/);
   assert.match(worker, /soft glow rising from the inside edges/);
 });
+
+test("Desktop sessions survive a busy machine; name lookups avoid extra tree walks", () => {
+  const daemon = readFileSync(new URL("../src/daemon/session-daemon.js", import.meta.url), "utf8");
+  const worker = readFileSync(new URL("../src/os/win32-uia-worker.ps1", import.meta.url), "utf8");
+  // A slow health reply must not replace a live daemon (that drops its refs and costs a cold start).
+  assert.doesNotMatch(daemon, /sendDaemonRequest\(state, "health", \{\}, 350\)/);
+  assert.match(daemon, /for \(const waitMs of \[600, 2500\]\)/);
+  // Exact-name matches are found by UI Automation itself; the cached element is used directly.
+  assert.match(worker, /PropertyConditionFlags\]::IgnoreCase/);
+  assert.doesNotMatch(worker, /RuntimeIdProperty, \$rid/);
+});
