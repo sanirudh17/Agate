@@ -240,3 +240,13 @@ test("Desktop sessions survive a busy machine; name lookups avoid extra tree wal
   assert.match(worker, /PropertyConditionFlags\]::IgnoreCase/);
   assert.doesNotMatch(worker, /RuntimeIdProperty, \$rid/);
 });
+
+test("Desktop: apps open in the background, UWP focus is handed back, expect checks the whole text", () => {
+  const daemon = readFileSync(new URL("../src/daemon/session-daemon.js", import.meta.url), "utf8");
+  const worker = readFileSync(new URL("../src/os/win32-uia-worker.ps1", import.meta.url), "utf8");
+  assert.match(worker, /function Start-AppInBackground/);
+  assert.match(worker, /Windows\.UI\.Core\.CoreWindow/);
+  assert.match(worker, /keybd_event\(0x12, 0, 2, UIntPtr\.Zero\)/);
+  assert.match(daemon, /const rest = item\.slice\(1\)\.map\(String\)\.join\(" "\)\.trim\(\);/);
+  assert.match(daemon, /if \(op === "expect"\) \{/);
+});

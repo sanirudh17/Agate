@@ -376,12 +376,14 @@ export async function startDaemonServer({
         const normalizedSteps = (Array.isArray(payload.steps) ? payload.steps : []).map((item) => {
           if (!Array.isArray(item)) return item;
           const [op, a, b, c] = item;
+          // Text steps take the rest of the line ("expect Display is 48", "app Untitled - Paint").
+          const rest = item.slice(1).map(String).join(" ").trim();
           if (op === "launch") return { op: "launch", app: a, ...(b ? { title: b } : {}) };
-          if (op === "focus") return { op: "focus", title: a };
-          if (op === "app") return { op: "app", title: a };
+          if (op === "focus") return { op: "focus", title: rest };
+          if (op === "app") return { op: "app", title: rest };
           if (op === "key") return { op: "key", key: a };
-          if (op === "type") return { op: "type", text: a };
-          if (op === "paste") return { op: "paste", text: a };
+          if (op === "type") return { op: "type", text: rest };
+          if (op === "paste") return { op: "paste", text: rest };
           if (op === "scroll") return { op: "scroll", dy: Number(a ?? 300), x: Number(b ?? 640), y: Number(c ?? 450) };
           if (op === "click") {
             const coords = String(a ?? "").match(/^(-?\d+),(-?\d+)$/);
@@ -404,8 +406,12 @@ export async function startDaemonServer({
           if (op === "wait" && a === "window") return { op: "wait", windowTitle: b ?? "" };
           if (op === "wait" && a === "enabled") return { op: "wait", enabled: b ?? "" };
           // expect <text>: like wait, but a short check that the previous step had its effect.
-          if (op === "expect") return { op: "wait", text: a, timeoutMs: Number(b) || 3000 };
-          if (op === "wait") return { op: "wait", text: a };
+          if (op === "expect") {
+            const ms = item.length > 2 && /^\d+$/.test(String(item[item.length - 1])) ? Number(item[item.length - 1]) : 0;
+            const text = ms ? item.slice(1, -1).map(String).join(" ") : rest;
+            return { op: "wait", text, timeoutMs: ms || 3000 };
+          }
+          if (op === "wait") return { op: "wait", text: rest };
           if (op === "overlay") return { op: "overlay", action: a ?? "show", label: b ?? "" };
           return { op };
         });

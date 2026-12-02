@@ -5,7 +5,7 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 
-$nativeDll = Join-Path $env:TEMP "universal-cua-native-v37.dll"
+$nativeDll = Join-Path $env:TEMP "universal-cua-native-v40.dll"
 $nativeCs = @"
 using System;
 using System.Collections.Generic;
@@ -561,8 +561,16 @@ public class UniversalNativeInput {
     if (RootOf(GetForegroundWindow()) == RootOf(prev)) return true;
     SwitchToThisWindow(RootOf(prev), true);
     Thread.Sleep(15);
+    if (RootOf(GetForegroundWindow()) == RootOf(prev)) return true;
+    // Sandboxed (UWP) apps refuse thread attachment. A bare Alt tap counts as user input and lifts
+    // the foreground lock; it lands in the app that just grabbed focus (ours), never the user's.
+    keybd_event(0x12, 0, 0, UIntPtr.Zero);
+    keybd_event(0x12, 0, 2, UIntPtr.Zero);
+    SetForegroundWindow(RootOf(prev));
+    Thread.Sleep(15);
     return RootOf(GetForegroundWindow()) == RootOf(prev);
   }
+  [DllImport("user32.dll")] private static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
 
   public static bool IsForeground(IntPtr h) { return h != IntPtr.Zero && RootOf(GetForegroundWindow()) == RootOf(h); }
 }
@@ -1646,6 +1654,13 @@ function Resolve-TargetRef([string]$target, [string]$appFilter, [string]$purpose
     }
   }
   $win = Get-UiaTargetWindow $filter
+  if (($null -eq $win -or $win -eq [System.Windows.Automation.AutomationElement]::RootElement) -and $filter -ne "@last") {
+    $known = Resolve-KnownExecutable $filter
+    if ($known.Count -ge 3 -and [string]$known[2]) {
+      $bg = Start-AppInBackground $filter ""
+      if ([long]$bg.hwnd -ne 0) { $win = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr][long]$bg.hwnd) }
+    }
+  }
   if ($null -eq $win -or $win -eq [System.Windows.Automation.AutomationElement]::RootElement) {
     return @{ ok = $false; code = "NO_TARGET_WINDOW"; error = "NO_TARGET_WINDOW: no window matches '$filter'" }
   }
@@ -1882,13 +1897,66 @@ function Restore-UserForeground([IntPtr]$prevFg, $res) {
   $tp = [uint32][UniversalNativeInput]::PidOf([IntPtr][long]$script:lastTargetHwnd)
   if ($tp -eq 0) { return }
   if ([UniversalNativeInput]::PidOf($prevFg) -eq $tp) { return }
+  # UWP apps (Calculator, Settings...) take focus with a CoreWindow owned by the app's own process,
+  # not the ApplicationFrameHost that owns the frame we targeted: treat that window as the target too.
+  $nowFg = [UniversalNativeInput]::GetForegroundWindow()
+  $stealPid = $tp
+  if ($nowFg -ne [IntPtr]::Zero -and [UniversalNativeInput]::PidOf($nowFg) -ne $tp) {
+    $cls = [UniversalNativeInput]::GetClassNameSafe($nowFg)
+    if ($cls -eq "Windows.UI.Core.CoreWindow" -or $cls -eq "ApplicationFrameWindow") { $stealPid = [uint32]0 }
+  }
   for ($i = 0; $i -lt 4; $i++) {
-    if ([UniversalNativeInput]::RestoreForegroundIfStolen($prevFg, $tp)) { $res.foregroundRestored = $true; break }
+    if ([UniversalNativeInput]::RestoreForegroundIfStolen($prevFg, $stealPid)) { $res.foregroundRestored = $true; break }
     Start-Sleep -Milliseconds 30
   }
   # UWP/WinUI apps can activate themselves a few hundred ms later; keep guarding for 1.5 s and
   # hand the foreground back on the next request (usually the --query/--snap readback).
   $script:pendingForeground = @{ prev = [long]$prevFg; pid = $tp; until = [DateTime]::UtcNow.AddMilliseconds(1500) }
+}
+
+# Open (or find) an app WITHOUT taking the user's foreground: start it, wait for its window, and hand
+# the foreground straight back if the new window grabbed it. Returns the window handle (0 if none).
+function Start-AppInBackground([string]$app, [string]$title, [bool]$allowLaunch = $true) {
+  $pair = Resolve-KnownExecutable $app
+  $needle = if ($title) { $title } else { [string]$pair[1] }
+  $expectedProc = if ($title) { "" } elseif ($pair.Count -ge 3) { [string]$pair[2] } else { "" }
+  $h = [UniversalNativeInput]::FindWindowByTitle($needle, $expectedProc)
+  if ($h -ne [IntPtr]::Zero) { return @{ hwnd = [long]$h; launched = $false; title = $needle } }
+  if (-not $allowLaunch) { return @{ hwnd = 0; launched = $false; title = $needle } }
+  $prevFg = [UniversalNativeInput]::GetForegroundWindow()
+  Start-Process -FilePath ([string]$pair[0])
+  $deadline = [DateTime]::UtcNow.AddMilliseconds(8000)
+  while ([DateTime]::UtcNow -lt $deadline) {
+    $h = [UniversalNativeInput]::FindWindowByTitle($needle, $expectedProc)
+    if ($h -ne [IntPtr]::Zero) { break }
+    Start-Sleep -Milliseconds 50
+  }
+  if ($h -eq [IntPtr]::Zero) { return @{ hwnd = 0; launched = $true; title = $needle } }
+  $script:lastTargetHwnd = [long]$h
+  [UniversalDesktopOverlay]::SetTarget([long]$h)
+  $r = @{ hwnd = [long]$h; launched = $true; title = $needle }
+  # New apps activate themselves a moment after their window appears (UWP apps from a different
+  # process than their frame). Watch briefly and hand the foreground back only when the new app took it.
+  if ($prevFg -ne [IntPtr]::Zero) {
+    $exeName = [IO.Path]::GetFileNameWithoutExtension([string]$pair[0])
+    $procRx = if ($expectedProc) { "^($expectedProc)$" } else { "^" + [regex]::Escape($exeName) + "$" }
+    $framePid = [uint32][UniversalNativeInput]::PidOf($h)
+    $guardEnd = [DateTime]::UtcNow.AddMilliseconds(1500)
+    $settleEnd = $null
+    while ([DateTime]::UtcNow -lt $guardEnd) {
+      $now = [UniversalNativeInput]::GetForegroundWindow()
+      if ($now -ne [IntPtr]::Zero -and -not [UniversalNativeInput]::IsForeground($prevFg)) {
+        $np = [uint32][UniversalNativeInput]::PidOf($now)
+        $pn = ""; try { $pn = [System.Diagnostics.Process]::GetProcessById([int]$np).ProcessName } catch {}
+        if ($np -eq $framePid -or $pn -match $procRx) {
+          if ([UniversalNativeInput]::RestoreForegroundIfStolen($prevFg, 0)) { $r.foregroundRestored = $true; $settleEnd = [DateTime]::UtcNow.AddMilliseconds(350) }
+        }
+      }
+      if ($null -ne $settleEnd -and [DateTime]::UtcNow -gt $settleEnd) { break }
+      Start-Sleep -Milliseconds 40
+    }
+  }
+  return $r
 }
 
 try { [UniversalDesktopOverlay]::SetAgent([string]$env:AGATE_SESSION) } catch {}
@@ -2038,6 +2106,14 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
         $needle = if ($req.title) { [string]$req.title } else { $pair[1] }
         $expectedProc = if ($req.title) { "" } elseif ($pair.Count -ge 3) { [string]$pair[2] } else { "" }
         [UniversalDesktopOverlay]::Show("Opening $needle")
+        if ([string]$req.delivery -ne "foreground") {
+          $bg = Start-AppInBackground $target ([string]$req.title)
+          if ([long]$bg.hwnd -eq 0) { throw "Launched '$exe' but no matching window '$needle' appeared within 8s" }
+          $script:lastTargetHwnd = [long]$bg.hwnd
+          $res = @{ ok = $true; hwnd = [long]$bg.hwnd; app = $target; launched = [bool]$bg.launched; focused = $false }
+          if ($bg.foregroundRestored) { $res.foregroundRestored = $true }
+          break
+        }
         $existing = [UniversalNativeInput]::FocusWindow($needle, $expectedProc)
         if ($existing -ne 0) {
           [UniversalDesktopOverlay]::ShowAtWindow($existing, "Focused $needle")
@@ -2416,6 +2492,14 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
             $aw = Get-UiaTargetWindow ([string]$step.title)
             $ah = 0
             if ($null -ne $aw -and $aw -ne [System.Windows.Automation.AutomationElement]::RootElement) { try { $ah = [long]$aw.Current.NativeWindowHandle } catch {} }
+            if ($ah -eq 0) {
+              # A known app that isn't open yet (calc, notepad, ...): open it in the background.
+              $known = Resolve-KnownExecutable ([string]$step.title)
+              if ($known.Count -ge 3 -and [string]$known[2]) {
+                $bg = Start-AppInBackground ([string]$step.title) ""
+                if ([long]$bg.hwnd -ne 0) { $ah = [long]$bg.hwnd; $aw = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$ah) }
+              }
+            }
             if ($ah -eq 0) { $sres = @{ ok = $false; code = "NO_TARGET_WINDOW"; error = "NO_TARGET_WINDOW: no window matches '$($step.title)'" } }
             else { $script:lastTargetHwnd = $ah; [UniversalDesktopOverlay]::SetTarget([long]$ah); $sres = @{ ok = $true; app = [string]$aw.Current.Name } }
           } elseif ($sop -eq "launch") {
