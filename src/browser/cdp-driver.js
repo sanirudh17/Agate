@@ -466,7 +466,7 @@ function summarizeDomSnapshot(snapshot) {
 
 /**
  * Shared Chrome DevTools Protocol driver used by all product adapters.
- * Exposes both real CDP Input.* primitives (Comet / TryCua) and realistic
+ * Exposes both real CDP Input.* primitives (Comet / Agate) and realistic
  * DOM-automation primitives (Aside content-script path), plus parallel
  * perception (DOM descriptors, DOMSnapshot, AXTree, Page.captureScreenshot,
  * and Page.startScreencast).
@@ -816,7 +816,7 @@ export class CdpDriver {
   }
 
   /* ---------------------------------------------------------------- */
-  /* Element resolution + CDP Input.* (Comet / TryCua path)           */
+  /* Element resolution + CDP Input.* (Comet / Agate path)           */
   /* ---------------------------------------------------------------- */
 
   async resolveElement(elementId, { focus = false } = {}) {

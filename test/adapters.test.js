@@ -10,7 +10,7 @@ test("listAdapters returns all 5 adapters with honest status flags", () => {
   assert.equal(byId.aside.status, "CONFIRMED");
   assert.equal(byId.comet.status, "CONFIRMED");
   assert.equal(byId.universal.status, "CONFIRMED");
-  assert.equal(byId.trycua.status, "INFERRED");
+  assert.equal(byId.agate.status, "INFERRED");
   assert.equal(byId.dia.status, "UNKNOWN");
   assert.equal(byId.dia.analyzed, false);
 });
@@ -62,14 +62,16 @@ test("CometAdapter perceives DOMSnapshot + AXTree + JPEG screenshot and acts via
   assert.equal(driver.interceptFileChooser, true);
 });
 
-test("TryCuaAdapter resolves trikuwa alias, flags INFERRED, and supports clickAt", async () => {
+test("AgateAdapter (default) still resolves the old trycua/trikuwa names, flags INFERRED, and supports clickAt", async () => {
   const driver = new FakeDriver();
+  assert.equal(resolveAdapter("trycua", { driver }).identity().id, "agate");
+  assert.equal(resolveAdapter(undefined, { driver }).identity().id, "agate");
   const tri = resolveAdapter("trikuwa", { driver });
-  assert.equal(tri.identity().id, "trycua");
+  assert.equal(tri.identity().id, "agate");
   assert.equal(tri.identity().status, "INFERRED");
 
   const obs = await tri.observe();
-  assert.equal(obs.meta.adapter, "trycua");
+  assert.equal(obs.meta.adapter, "agate");
   assert.ok(obs.axSummary);
   assert.ok(obs.screenshot);
 

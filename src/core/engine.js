@@ -68,7 +68,7 @@ function diffFingerprints(prev, curr) {
 /**
  * Universal perceive -> decide -> act engine.
  *
- * Shared across every product adapter (TryCua, Aside, Comet, Dia, Universal)
+ * Shared across every product adapter (Agate, Aside, Comet, Dia, Universal)
  * and every brain (ACP, Anthropic, Gemini, Mock). Supports single-action and
  * batched-action decisions with per-action checkpoint gating and exact timing.
  */

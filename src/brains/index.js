@@ -16,7 +16,7 @@ const PRODUCT_BRAIN_META = {
     nativeBrainStatus: "INFERRED",
     note: "Running local brain adapter for full-CDP profile.",
   },
-  trycua: {
+  agate: {
     nativeBrainStatus: "INFERRED",
     note: "Hybrid AXTree/DOM + optional vision planner.",
   },
@@ -33,7 +33,7 @@ const PRODUCT_BRAIN_META = {
 export function createBrain({
   brain = "acp",
   model,
-  product = "trycua",
+  product = "agate",
   batch = true,
   vision = false,
   allowTools = false,
@@ -46,9 +46,8 @@ export function createBrain({
   logger = console,
 } = {}) {
   const kind = brain === "auto" || !brain ? "acp" : String(brain).toLowerCase();
-  const normalizedProduct = String(product ?? "trycua").toLowerCase();
-  const canonicalProduct =
-    normalizedProduct === "trikuwa" || normalizedProduct === "tri-kuwa" ? "trycua" : normalizedProduct;
+  const normalizedProduct = String(product ?? "agate").toLowerCase();
+  const canonicalProduct = ["trycua", "trikuwa", "tri-kuwa"].includes(normalizedProduct) ? "agate" : normalizedProduct;
 
   let instance;
   switch (kind) {

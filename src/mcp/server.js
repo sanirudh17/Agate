@@ -151,7 +151,17 @@ function tryAutoLaunchBrowser(browser = "chrome", initialUrl = "") {
   browserLaunchTimes.set(key, now);
   try {
     const args = initialUrl ? [initialUrl] : [];
-    const child = spawn(exe, args, { detached: true, stdio: "ignore", windowsHide: false });
+    // On Windows, start it minimized-without-activation (start /min) so the user's foreground app
+    // keeps focus; Agate then works in its own unfocused window.
+    const child =
+      process.platform === "win32"
+        ? spawn("cmd.exe", ["/d", "/s", "/c", `start "" /min "${exe}"${args.map((a) => ` "${a}"`).join("")}`], {
+            detached: true,
+            stdio: "ignore",
+            windowsHide: true,
+            windowsVerbatimArguments: true,
+          })
+        : spawn(exe, args, { detached: true, stdio: "ignore", windowsHide: false });
     child.unref();
     return true;
   } catch {
@@ -275,7 +285,7 @@ export const AGATE_MCP_TOOLS = [
     description: "Open a URL in a new tab. Add read or snapshot to inspect it in the same call.",
     inputSchema: {
       type: "object",
-      properties: { url: { type: "string" }, read: READ, snapshot: SNAP, active: { type: "boolean", description: "Show the tab (default true)." }, isolated: ISOLATED, browser: BROWSER_PROP },
+      properties: { url: { type: "string" }, read: READ, snapshot: SNAP, show: { type: "boolean", description: "Open in the user's own window and switch to it. Default: Agate's background window." }, isolated: ISOLATED, browser: BROWSER_PROP },
       required: ["url"],
     },
   },
@@ -725,7 +735,8 @@ export function createAgateMcpHandler({
         if (textOk && urlOk) { matched = true; break; }
         await new Promise((r) => setTimeout(r, 150));
       }
-      return { content: [{ type: "text", text: JSON.stringify({ ok: true, matched, url: obs?.url || "" }) + (obs ? `\n\n${formatDiffOrFullSnapshot(1, obs, false)}` : "") }] };
+      const out = matched ? { ok: true, matched, url: obs?.url || "" } : { ok: false, matched, code: "WAIT_TIMEOUT", url: obs?.url || "" };
+      return { ...(matched ? {} : { isError: true }), content: [{ type: "text", text: JSON.stringify(out) + (obs ? `\n\n${formatDiffOrFullSnapshot(1, obs, false)}` : "") }] };
     }
     if (name === "browser_screenshot") {
       clearTimeout(cdpOverlayHideTimer);
@@ -835,14 +846,14 @@ export function createAgateMcpHandler({
     if (name === "browser_tabs") {
       const res = await relayCaller("tabs.list", {}, relayOpts);
       const lines = (res.tabs || []).map(
-        (t) => `- tabId=${t.tabId}${t.active ? " [ACTIVE]" : ""}${t.agateGroup ? " [AGATE GROUP]" : ""}: "${t.title}" (${t.url})`,
+        (t) => `- tabId=${t.tabId}${t.active ? " [ACTIVE]" : ""}${t.agentWindow ? " [AGATE WINDOW]" : t.agateGroup ? " [AGATE GROUP]" : ""}: "${t.title}" (${t.url})`,
       );
       return { content: [{ type: "text", text: lines.length ? lines.join("\n") : "No open browser tabs." }] };
     }
     if (name === "browser_open") {
       const res = await relayCaller(
         "tabs.open",
-        { url: args.url, active: args.active !== false, snapshot: Boolean(args.snapshot), read: Boolean(args.read) },
+        { url: args.url, show: args.show === true || args.active === true, snapshot: Boolean(args.snapshot), read: Boolean(args.read) },
         relayOpts,
       );
       if (res.page) {
@@ -1087,7 +1098,10 @@ export function createAgateMcpHandler({
         { ...relayOpts, timeoutMs: Math.max(12000, (Number(args.timeoutMs) || 8000) + 4000) },
       );
       const snap = res.observation ? `\n\n${formatDiffOrFullSnapshot(res.tabId, res.observation, false)}` : "";
-      return { content: [{ type: "text", text: JSON.stringify({ ok: res.ok, matched: res.matched, waitedMs: res.waitedMs, url: res.url }) + snap }] };
+      // A wait that never matched is a failure, not "ok": the agent must not carry on as if it had.
+      const timedOut = res.matched === false;
+      const out = { ok: res.ok !== false && !timedOut, matched: res.matched, waitedMs: res.waitedMs, url: res.url, ...(timedOut ? { code: "WAIT_TIMEOUT" } : {}) };
+      return { ...(out.ok ? {} : { isError: true }), content: [{ type: "text", text: JSON.stringify(out) + snap }] };
     }
     if (name === "browser_press") {
       const res = await relayCaller("page.press", { key: String(args.key || "Enter"), tabId: args.tabId }, relayOpts);

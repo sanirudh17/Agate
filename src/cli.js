@@ -34,7 +34,7 @@ MCP Server & Live Extension Relay (strictly browser-only; Chrome default + any C
   agate mcp [--bridge-url <url>]         Start strictly browser-only stdio MCP server (18 browser_* tools)
   agate read-doc <filePath>              Extract structured text & page count from local .pdf/.docx/.doc files
   agate ext tabs [--browser <name>]      List open tabs in Chrome (or specified Chromium browser)
-  agate ext open <url> [--bg]            Open a new tab in your real Chrome/Edge
+  agate ext open <url> [--show]          Open a tab in Agate's background window (--show: in yours)
   agate ext switch <tabId>               Focus a tab by tabId
   agate ext close <tabId>                Close a tab by tabId
   agate ext nav <url> [--tab <id>]       Navigate active (or specified) tab
@@ -84,7 +84,7 @@ Skill:
   node src/cli.js skill                  Print the bundled SKILL.md guide for AI coding agents
 
 Common Options:
-  --product <id>         trycua (default, alias trikuwa) | aside | comet | dia | universal
+  --product <id>         agate (default) | aside | comet | dia | universal
   --session <name>       Persistent session name (default: default)
   --brain <kind>         acp (default) | anthropic | gemini | decision (add-on) | mock
   --addon <name>         Optional add-on: decision (System-1 gemini-decision-1 front-end + core System-2 fallback)
@@ -262,7 +262,7 @@ async function saveShot(adapter, outDir, prefix) {
 }
 
 async function executeRun(args, { url, task, server = null }) {
-  const product = args.product ?? "trycua";
+  const product = args.product ?? "agate";
   const brainKind = args.brain ?? "acp";
   const batch = !args["no-batch"];
   const maxSteps = Number(args["max-steps"] ?? 20);
@@ -332,7 +332,7 @@ async function commandAsk(args) {
   const question = args.question ?? "What is on this page?";
   const { driver, chrome } = await connectBrowser(args);
   const agent = (await loadFactory()).createAgent({
-    product: args.product ?? "trycua",
+    product: args.product ?? "agate",
     brain: args.brain ?? "acp",
     model: args.model,
     driver,
@@ -356,7 +356,7 @@ async function commandAsk(args) {
 
 async function commandDaemon(command, args) {
   const session = args.session ?? "default";
-  const product = args.product ?? "trycua";
+  const product = args.product ?? "agate";
   const common = {
     session,
     product,
@@ -599,10 +599,11 @@ async function commandDaemon(command, args) {
       const targets = args._.slice(2);
       if (targets.length > 1) {
         payload.sub = "batch";
-        payload.steps = targets.map((r) => ["click", r]);
+        payload.steps = [...(args.app ? [["app", args.app]] : []), ...targets.map((r) => ["click", r])];
       } else {
         payload.target = args._[2];
         payload.button = args.button ?? "left";
+        if (args.app) payload.app = args.app;
       }
     } else if (sub === "hover") {
       payload.target = args._[2];
@@ -629,6 +630,7 @@ async function commandDaemon(command, args) {
     } else if (sub === "fill") {
       payload.ref = args._[2];
       payload.text = args._[3];
+      if (args.app) payload.app = args.app;
     } else if (sub === "type") {
       payload.text = args._[2];
     } else if (sub === "paste") {
@@ -777,7 +779,7 @@ async function commandExt(args) {
       return 0;
     }
   } else if (sub === "open") {
-    res = await callExtensionRelay("tabs.open", { url: args._[2], active: !args.bg }, opts);
+    res = await callExtensionRelay("tabs.open", { url: args._[2], show: Boolean(args.show) }, opts);
   } else if (sub === "switch" || sub === "activate") {
     res = await callExtensionRelay("tabs.switch", { tabId: Number(args._[2]) }, opts);
   } else if (sub === "close") {

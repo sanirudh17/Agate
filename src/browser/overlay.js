@@ -19,7 +19,7 @@ export const OVERLAY_VARIANTS = {
     resumeLabel: "Resume",
     badge: null,
   },
-  trycua: {
+  agate: {
     showGlow: false,
     showBorder: true,
     showCursor: true,

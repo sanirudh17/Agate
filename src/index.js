@@ -16,7 +16,9 @@ export {
   UniversalAdapter,
   AsideAdapter,
   CometAdapter,
-  TryCuaAdapter,
+  AgateAdapter,
+  // Old name kept for existing imports.
+  AgateAdapter as TryCuaAdapter,
   DiaAdapter,
 } from "./adapters/index.js";
 export { createBrain, DEFAULT_REAL_MODEL, AcpBrain, AnthropicBrain, GeminiBrain, MockBrain } from "./brains/index.js";

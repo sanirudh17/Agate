@@ -324,7 +324,7 @@ export class AcpBrain {
     cwd = process.cwd(),
     model = "opencode/deepseek-v4.1-flash-free",
     effort = "",
-    product = "trycua",
+    product = "agate",
     batch = true,
     vision = false,
     allowTools = false,

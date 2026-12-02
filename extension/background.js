@@ -2223,6 +2223,97 @@ async function downscaleDataUrl(dataUrl, maxWidth, format, quality) {
 }
 
 /** Open a tab even when the browser runs with no window (Edge startup boost, all windows closed). */
+function withTimeout(promise, ms, message) {
+  let timer;
+  return Promise.race([
+    promise.finally(() => clearTimeout(timer)),
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(message)), ms);
+    }),
+  ]);
+}
+
+async function captureViaDebugger(tabId, format, quality) {
+  const target = { tabId };
+  let attachedHere = false;
+  try {
+    await withTimeout(chrome.debugger.attach(target, "1.3"), 2000, "debugger attach timed out");
+    attachedHere = true;
+  } catch (err) {
+    // Already attached by an agent run in this tab: reuse that session.
+    if (!/already attached/i.test(err?.message || "")) throw err;
+  }
+  try {
+    const shot = await withTimeout(
+      chrome.debugger.sendCommand(target, "Page.captureScreenshot", {
+        format,
+        ...(format === "jpeg" ? { quality } : {}),
+        fromSurface: true,
+      }),
+      3500,
+      "devtools capture timed out",
+    );
+    if (!shot?.data) throw new Error("empty capture");
+    return `data:image/${format};base64,${shot.data}`;
+  } finally {
+    // Always let go, even after a timeout, so a stuck session can never wedge later captures.
+    if (attachedHere) await chrome.debugger.detach(target).catch(() => {});
+  }
+}
+
+// The browser window that last gained OS focus. Gains are reported reliably; losing focus to another
+// app often is not (no WINDOW_ID_NONE on Windows), and windows.get's "focused" flag stays true for the
+// last-active browser window, so this only answers "did the user click into this window?".
+let osFocusedWindowId;
+chrome.windows.onFocusChanged.addListener((id) => {
+  osFocusedWindowId = id;
+  chrome.storage.session.set({ osFocusedWindowId: id }).catch(() => {});
+});
+async function windowHasOsFocus(windowId) {
+  if (osFocusedWindowId === undefined) {
+    const s = await chrome.storage.session.get("osFocusedWindowId").catch(() => ({}));
+    if (s && "osFocusedWindowId" in s) osFocusedWindowId = s.osFocusedWindowId;
+  }
+  return osFocusedWindowId === undefined ? null : osFocusedWindowId === windowId;
+}
+
+// The agent's own browser window: opened without focus so the user's window and tab are never touched.
+// Its id is kept in local storage so an extension reload or update finds the same window again; window
+// ids restart with the browser, so the stored id is dropped at browser startup.
+let agentWindowId = null;
+chrome.runtime.onStartup.addListener(() => {
+  agentWindowId = null;
+  chrome.storage.local.remove("agentWindowId").catch(() => {});
+});
+async function agentWindow() {
+  if (agentWindowId === null) {
+    const s = await chrome.storage.local.get("agentWindowId").catch(() => ({}));
+    agentWindowId = s?.agentWindowId ?? null;
+  }
+  if (agentWindowId !== null) {
+    const w = await chrome.windows.get(agentWindowId).catch(() => null);
+    if (w) return w;
+    agentWindowId = null;
+  }
+  return null;
+}
+async function createTabInAgentWindow(url, active = true) {
+  const existing = await agentWindow();
+  if (existing) return chrome.tabs.create({ url, windowId: existing.id, active });
+  // focused:false: the window opens behind the user's app and never takes the keyboard.
+  const win = await chrome.windows.create({ url, focused: false, type: "normal", width: 1280, height: 900 });
+  agentWindowId = win.id;
+  chrome.storage.local.set({ agentWindowId: win.id }).catch(() => {});
+  return win?.tabs?.[0] || null;
+}
+
+// The service worker can restart at any time, so read the id from storage rather than memory alone.
+async function isAgentWindowTab(tab) {
+  if (!tab) return false;
+  const w = await agentWindow().catch(() => null);
+  return Boolean(w && tab.windowId === w.id);
+}
+
 async function createTabAnyWindow(url, active) {
   try {
     return await chrome.tabs.create({ url, active });
@@ -2290,6 +2381,13 @@ function sendTabMessageWatched(tabId, message, timeoutMs) {
 async function handleRelayCommandSafe(command, args = {}) {
   let res;
   let blockedError = null;
+  // A native dialog can pull Agate's own window to the front. Unless the user had clicked into that
+  // window themselves (focus *gains* are reported reliably), the bridge hands focus back afterwards.
+  // The user's own windows are never touched.
+  const preTabId = Number(args.tabId) > 0 ? Number(args.tabId) : lastRelayTabId;
+  const preTab = preTabId ? await chrome.tabs.get(preTabId).catch(() => null) : null;
+  const restoreFocusAfterDialog =
+    Boolean(preTab) && (await isAgentWindowTab(preTab)) && (await windowHasOsFocus(preTab.windowId)) !== true;
   try {
     res = await handleRelayCommand(command, args);
     if (res?.code === "PAGE_BLOCKED" || res?.code === "EXPIRED") blockedError = res.error || res.code;
@@ -2306,6 +2404,8 @@ async function handleRelayCommandSafe(command, args = {}) {
     tabId,
     tabTitle: tab?.title || "",
     tabActive: Boolean(tab?.active),
+    agentWindow: await isAgentWindowTab(tab),
+    restoreFocus: restoreFocusAfterDialog,
     accept: args.dialog === "accept",
     error: `${blockedError} (the page is not responding; it may be busy or showing a dialog)`,
   };
@@ -2319,6 +2419,7 @@ async function handleRelayCommand(command, args = {}) {
   }
   if (command === "tabs.list") {
     const tabs = await chrome.tabs.query({});
+    const agentWinId = (await agentWindow().catch(() => null))?.id ?? null;
     const ownPrefix = chrome.runtime?.getURL?.("") || "";
     return {
       ok: true,
@@ -2331,6 +2432,7 @@ async function handleRelayCommand(command, args = {}) {
           url: t.url || "",
           active: Boolean(t.active),
           ...(agateGroupId !== null && t.groupId === agateGroupId ? { agateGroup: true } : {}),
+          ...(agentWinId !== null && t.windowId === agentWinId ? { agentWindow: true } : {}),
         })),
     };
   }
@@ -2338,9 +2440,13 @@ async function handleRelayCommand(command, args = {}) {
   if (command === "tabs.open") {
     const targetUrl = normalizeUrl(args.url);
     if (!targetUrl) return { ok: false, error: `Invalid URL: ${args.url}` };
-    const created = await createTabAnyWindow(targetUrl, args.active !== false);
+    // Default: Agate's own background window. show:true opens it in the user's window instead.
+    const inAgentWindow = !(args.show === true || args.window === "user");
+    const created = inAgentWindow
+      ? await createTabInAgentWindow(targetUrl, true)
+      : await createTabAnyWindow(targetUrl, args.active !== false);
     if (!created?.id) return { ok: false, error: "Failed to open new tab" };
-    await ensureAgateTabGroup(created.id).catch(() => {});
+    if (!inAgentWindow) await ensureAgateTabGroup(created.id).catch(() => {});
     rememberRelayTab(created.id);
     await waitForTabReady(created.id, 12000, targetUrl).catch(() => {});
     const tab = await chrome.tabs.get(created.id).catch(() => created);
@@ -2388,9 +2494,8 @@ async function handleRelayCommand(command, args = {}) {
         args.urls.slice(0, 8).map(async (rawUrl) => {
           const u = normalizeUrl(rawUrl);
           if (!u) return null;
-          const created = await createTabAnyWindow(u, false).catch(() => null);
+          const created = await createTabInAgentWindow(u, false).catch(() => null);
           if (!created?.id) return null;
-          await ensureAgateTabGroup(created.id).catch(() => {});
           openedTempIds.push(created.id);
           await waitForTabReady(created.id, 12000, u).catch(() => {});
           return { tabId: created.id, expectedUrl: u };
@@ -2486,15 +2591,29 @@ async function handleRelayCommand(command, args = {}) {
     const quality = format === "jpeg" ? Math.max(30, Math.min(95, Number(args.quality) || 70)) : undefined;
     try {
       let dataUrl;
+      let via = "tab";
       try {
-        dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, quality ? { format, quality } : { format });
+        dataUrl = await withTimeout(
+          chrome.tabs.captureVisibleTab(tab.windowId, quality ? { format, quality } : { format }),
+          1500,
+          "captureVisibleTab timed out",
+        );
+      } catch (captureErr) {
+        via = "devtools";
+        // A window that has never been on screen (Agate's window behind a maximized app) has no frame
+        // to copy. DevTools can render one on demand; attach only for this single capture.
+        const win = await chrome.windows.get(tab.windowId).catch(() => null);
+        if (win?.state === "minimized") throw captureErr;
+        dataUrl = await captureViaDebugger(tabId, format, quality).catch(() => {
+          throw captureErr;
+        });
       } finally {
         if (restoreTabId) await chrome.tabs.update(restoreTabId, { active: true }).catch(() => {});
       }
       const shrunk = await downscaleDataUrl(dataUrl, 1280, format, quality).catch(() => null);
       const m = String(shrunk || dataUrl || "").match(/^data:(image\/(?:png|jpeg));base64,(.+)$/);
       if (!m) return { ok: false, error: "Could not capture tab screenshot" };
-      return { ok: true, tabId, mimeType: m[1], data: m[2], url: tab.url || "", title: tab.title || "" };
+      return { ok: true, tabId, mimeType: m[1], data: m[2], url: tab.url || "", title: tab.title || "", via };
     } catch (err) {
       return {
         ok: false,

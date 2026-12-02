@@ -281,12 +281,12 @@ export function createComputerUseTools({
         permission: "os",
         input: {
           type: "object",
-          properties: { ref: { type: "string", minLength: 1 }, delivery: { type: "string", enum: ["auto", "background", "foreground"] }, waitForWindow: { type: "boolean" } },
+          properties: { ref: { type: "string", minLength: 1 }, app: { type: "string" }, delivery: { type: "string", enum: ["auto", "background", "foreground"] }, waitForWindow: { type: "boolean" } },
           required: ["ref"],
         },
-        handler: async ({ ref, delivery = "auto", waitForWindow = false }) => {
+        handler: async ({ ref, app = "", delivery = "auto", waitForWindow = false }) => {
           ensureWindows();
-          return worker.call("clickRef", { ref, delivery, waitForWindow });
+          return worker.call("clickRef", { ref, app, delivery, waitForWindow });
         },
       },
       {
@@ -298,14 +298,15 @@ export function createComputerUseTools({
           type: "object",
           properties: {
             ref: { type: "string", minLength: 1 },
+            app: { type: "string" },
             text: { type: "string" },
             delivery: { type: "string", enum: ["auto", "background", "foreground"] },
           },
           required: ["ref", "text"],
         },
-        handler: async ({ ref, text, delivery = "auto" }) => {
+        handler: async ({ ref, app = "", text, delivery = "auto" }) => {
           ensureWindows();
-          return worker.call("fillRef", { ref, text, delivery });
+          return worker.call("fillRef", { ref, app, text, delivery });
         },
       },
       {

@@ -11,9 +11,37 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const SCRIPT = String.raw`
-param([string]$Hint, [string]$Accept)
+param([string]$Hint, [string]$Accept, [string]$Restore)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+Add-Type -Name Z -Namespace AgateDlg -MemberDefinition @'
+[DllImport("user32.dll")] public static extern System.IntPtr GetForegroundWindow();
+[DllImport("user32.dll")] public static extern System.IntPtr GetWindow(System.IntPtr h, uint cmd);
+[DllImport("user32.dll")] public static extern bool IsWindowVisible(System.IntPtr h);
+[DllImport("user32.dll")] public static extern bool IsIconic(System.IntPtr h);
+[DllImport("user32.dll")] public static extern int GetWindowTextLength(System.IntPtr h);
+[DllImport("user32.dll")] public static extern int GetWindowLong(System.IntPtr h, int i);
+[DllImport("user32.dll")] public static extern bool SetWindowPos(System.IntPtr h, System.IntPtr after, int x, int y, int cx, int cy, uint f);
+[DllImport("user32.dll")] public static extern void SwitchToThisWindow(System.IntPtr h, bool alt);
+[DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(System.IntPtr h, int a, out int v, int s);
+'@
+# The dialog pulled Agate's own window to the front: send it to the back and give the user's app
+# (the window right below it) the focus again.
+function Restore-UserForeground([IntPtr]$browserHwnd) {
+  if ([AgateDlg.Z]::GetForegroundWindow() -ne $browserHwnd) { return $false }
+  $next = [AgateDlg.Z]::GetWindow($browserHwnd, 2)
+  while ($next -ne [IntPtr]::Zero) {
+    $cloaked = 0; [void][AgateDlg.Z]::DwmGetWindowAttribute($next, 14, [ref]$cloaked, 4)
+    $ex = [AgateDlg.Z]::GetWindowLong($next, -20)
+    if ([AgateDlg.Z]::IsWindowVisible($next) -and -not [AgateDlg.Z]::IsIconic($next) -and $cloaked -eq 0 -and
+        [AgateDlg.Z]::GetWindowTextLength($next) -gt 0 -and -not ($ex -band 0x80)) { break }
+    $next = [AgateDlg.Z]::GetWindow($next, 2)
+  }
+  # HWND_BOTTOM, SWP_NOSIZE|SWP_NOMOVE|SWP_NOACTIVATE
+  [void][AgateDlg.Z]::SetWindowPos($browserHwnd, [IntPtr]1, 0, 0, 0, 0, 0x13)
+  if ($next -ne [IntPtr]::Zero) { [AgateDlg.Z]::SwitchToThisWindow($next, $true) }
+  return $true
+}
 $A = [System.Windows.Automation.AutomationElement]
 $T = [System.Windows.Automation.TreeScope]
 $CT = [System.Windows.Automation.ControlType]
@@ -43,7 +71,16 @@ foreach ($w in $wins) {
   $press = if ($Accept -eq '1' -or $null -eq $cancel) { $ok } else { $cancel }
   $press.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
   $result = if ($press -eq $ok) { if ($type -eq 'alert') { 'acknowledged' } else { 'accepted' } } else { 'dismissed' }
-  [Console]::Out.Write((@{ handled = $true; type = $type; message = $msg; result = $result } | ConvertTo-Json -Compress))
+  $restored = $false
+  if ($Restore -eq '1') {
+    # The browser re-activates its window as the dialog closes: keep handing focus back until it settles.
+    $bh = [IntPtr][long]$w.Current.NativeWindowHandle
+    for ($k = 0; $k -lt 8; $k++) {
+      Start-Sleep -Milliseconds 90
+      try { if (Restore-UserForeground $bh) { $restored = $true } elseif ($restored) { break } } catch {}
+    }
+  }
+  [Console]::Out.Write((@{ handled = $true; type = $type; message = $msg; result = $result; focusRestored = $restored } | ConvertTo-Json -Compress))
   exit 0
 }
 [Console]::Out.Write('{"handled":false}')
@@ -52,7 +89,7 @@ foreach ($w in $wins) {
 let scriptPath = "";
 function ensureScript() {
   if (!scriptPath) {
-    scriptPath = join(tmpdir(), "agate-browser-dialog-v1.ps1");
+    scriptPath = join(tmpdir(), "agate-browser-dialog-v2.ps1");
     writeFileSync(scriptPath, "﻿" + SCRIPT, "utf8");
   }
   return scriptPath;
@@ -62,7 +99,7 @@ function ensureScript() {
  * @param {{ tabTitle: string, accept?: boolean, timeoutMs?: number }} opts
  * @returns {Promise<{handled: boolean, type?: string, message?: string, result?: string, error?: string}>}
  */
-export function dismissNativeBrowserDialog({ tabTitle, accept = false, timeoutMs = 6000 } = {}) {
+export function dismissNativeBrowserDialog({ tabTitle, accept = false, restoreFocus = false, timeoutMs = 6000 } = {}) {
   if (process.platform !== "win32") return Promise.resolve({ handled: false, error: "native dialog recovery is Windows-only" });
   // Browser window titles are "<active tab title> and N more pages - Profile - Browser" / "<title> - Browser".
   const hint = String(tabTitle || "").trim().slice(0, 60);
@@ -70,7 +107,7 @@ export function dismissNativeBrowserDialog({ tabTitle, accept = false, timeoutMs
   return new Promise((resolve) => {
     execFile(
       "powershell.exe",
-      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", ensureScript(), "-Hint", hint, "-Accept", accept ? "1" : "0"],
+      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", ensureScript(), "-Hint", hint, "-Accept", accept ? "1" : "0", "-Restore", restoreFocus ? "1" : "0"],
       { timeout: timeoutMs, windowsHide: true },
       (err, stdout) => {
         try {

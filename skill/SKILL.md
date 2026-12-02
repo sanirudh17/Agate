@@ -16,7 +16,7 @@ CLI: `agate` (or `node <agate-repo>/src/cli.js`).
 
 | Need | Call |
 |---|---|
-| Read a page / answer from it | `browser_open({ url, read: true })` |
+| Read a page / answer from it | `browser_open({ url, read: true })` (opens in Agate's own background window; `show: true` only if the user wants to watch) |
 | Read several pages | `browser_read_batch({ urls })` |
 | Click / type | `browser_click({ target: "Sign in" })`, `browser_type({ target: "Email", text })` |
 | Form or 2+ steps | ONE `browser_batch({ steps, read: true })` (it continues across page loads) |
@@ -31,9 +31,9 @@ No MCP? Same through the CLI: `agate ext open <url>`, `agate ext read`, `agate e
 |---|---|
 | Open app + see controls | `agate os launch calc --snap` (or `os focus "Title" --snap`) |
 | Find one control | `agate os snapshot --app "Title" --query "Save"` |
-| Click several + read result | `agate os click d20 d34 d29 --query Display` |
-| Fill a field | `agate os fill d4 "text"` |
-| Multi-step | `agate os batch --file steps.txt` (lines: `click d1`, `fill d2 text`, `key Enter`, `wait text`) |
+| Click several + read result | `agate os click d20 d34 d29 --query Display` or by name: `agate os click Seven Plus Two Equals --app Calculator --query Display` |
+| Fill a field | `agate os fill d4 "text"` or `agate os fill "First name" Ada --app "Title"` |
+| Multi-step | `agate os batch --file steps.txt` (lines: `app Title`, `click Save` or `click d1`, `fill "Email" text`, `key Enter`, `wait text`, `expect Saved`) |
 | Wait for UI | `agate os wait --app "Title" --text "Saved"` |
 | Every item in a long list | `agate os scroll-collect --app "File Explorer"` |
 
@@ -45,6 +45,7 @@ minimized windows silently and hands focus back to the user. Don't focus windows
 | Code | Do |
 |---|---|
 | `STALE_REF` | Take one fresh snapshot, then retry once. |
+| `NOT_FOUND` / `NO_TARGET_WINDOW` | Snapshot the app (or add `--app`) to see the real control names. |
 | `OCCLUDED` / `NOT_ENABLED` | Report it; don't click blindly. |
 | `BACKGROUND_UNAVAILABLE` | Only retry with `--foreground` if the user is OK with focus changing. |
 | `DIALOG_ANSWERED` / `dialogs` | A confirm was dismissed for safety; re-run with `dialog: "accept"` only if the user wants it. |

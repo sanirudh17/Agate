@@ -1474,6 +1474,86 @@ function Wait-UiaCondition([string]$appFilter, [string]$wantText, [string]$wantE
   return @{ ok = $false; code = "WAIT_TIMEOUT"; error = "Timed out after $($timeoutMs)ms waiting for $what"; waitedMs = [int]$sw.ElapsedMilliseconds }
 }
 
+# Name targeting: "Save", "Button:Save" or "button:Save" resolve to a control in the target window
+# (the window set by the last snapshot/action/"app" step; never whatever app the user has in front).
+$script:nameRefSeq = 0
+function Resolve-TargetRef([string]$target, [string]$appFilter, [string]$purpose) {
+  $t = $target.Trim()
+  if ($t -match '^@?[dt]\d+$') { return @{ ok = $true; ref = $t } }
+  $role = ""
+  $name = $t
+  if ($t -match '^([A-Za-z]+):(.+)$') { $role = $Matches[1]; $name = $Matches[2] }
+  $name = $name.Trim().Trim('"').Trim("'")
+  if (-not $name) { return @{ ok = $false; code = "NOT_FOUND"; error = "Empty control name" } }
+  $filter = if ($appFilter) { $appFilter } else { "@last" }
+  if ($filter -eq "@last") {
+    $lh = [IntPtr][long]$script:lastTargetHwnd
+    if ($lh -eq [IntPtr]::Zero -or -not [UniversalNativeInput]::IsWindow($lh)) {
+      return @{ ok = $false; code = "NO_TARGET_WINDOW"; error = "NO_TARGET_WINDOW: no app chosen for '$name'. Pass --app, add an 'app <title>' step, or take a snapshot first." }
+    }
+  }
+  $win = Get-UiaTargetWindow $filter
+  if ($null -eq $win -or $win -eq [System.Windows.Automation.AutomationElement]::RootElement) {
+    return @{ ok = $false; code = "NO_TARGET_WINDOW"; error = "NO_TARGET_WINDOW: no window matches '$filter'" }
+  }
+  $clickRoles = @("Button", "SplitButton", "MenuItem", "Hyperlink", "TabItem", "ListItem", "TreeItem", "DataItem", "CheckBox", "RadioButton", "ComboBox")
+  $fillRoles = @("Edit", "ComboBox", "Document", "Spinner")
+  $preferred = if ($purpose -eq "fill") { $fillRoles } else { $clickRoles }
+  $cr = New-Object System.Windows.Automation.CacheRequest
+  $cr.Add([System.Windows.Automation.AutomationElement]::NameProperty)
+  $cr.Add([System.Windows.Automation.AutomationElement]::ControlTypeProperty)
+  $cr.Add([System.Windows.Automation.AutomationElement]::IsEnabledProperty)
+  $cr.Add([System.Windows.Automation.AutomationElement]::IsOffscreenProperty)
+  $scope = $cr.Activate()
+  $best = $null; $bestScore = -1; $ties = 0
+  try {
+    foreach ($e in $win.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)) {
+      $n = [string]$e.Cached.Name
+      if (-not $n) { continue }
+      $r = $e.Cached.ControlType.ProgrammaticName -replace '^ControlType\.', ''
+      if ($role -and $r -ne $role -and -not ($role -ieq $r)) { continue }
+      $score = 0
+      if ($n -ieq $name) { $score = 300 }
+      elseif ($n.StartsWith($name, [System.StringComparison]::OrdinalIgnoreCase)) { $score = 200 }
+      elseif ($n.IndexOf($name, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { $score = 100 }
+      else { continue }
+      if ($preferred -contains $r) { $score += 40 } elseif ($r -eq "Text" -or $r -eq "Pane" -or $r -eq "Group") { $score -= 50 }
+      if ($e.Cached.IsEnabled) { $score += 10 }
+      if (-not $e.Cached.IsOffscreen) { $score += 5 }
+      if ($score -gt $bestScore) { $best = $e; $bestScore = $score; $ties = 0 } elseif ($score -eq $bestScore) { $ties += 1 }
+    }
+  } catch {} finally { $scope.Dispose() }
+  if ($null -eq $best) {
+    $where = try { [string]$win.Current.Name } catch { $filter }
+    return @{ ok = $false; code = "NOT_FOUND"; error = "NOT_FOUND: no control named '$name'$(if ($role) { " ($role)" }) in '$where'" }
+  }
+  # Re-acquire a live (non-cached) element for the action.
+  $live = $null
+  try {
+    $rid = $best.GetRuntimeId()
+    $cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::RuntimeIdProperty, $rid)
+    $live = $win.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
+  } catch {}
+  if ($null -eq $live) { $live = $best }
+  $script:nameRefSeq += 1
+  $k = "@t$($script:nameRefSeq)"
+  $script:uiaMap[$k] = $live
+  $wh = 0
+  try { $wh = [long]$win.Current.NativeWindowHandle } catch {}
+  if ($wh -ne 0) { $script:uiaRefHwnd[$k] = $wh }
+  $out = @{ ok = $true; ref = $k; name = [string]$best.Cached.Name; role = ($best.Cached.ControlType.ProgrammaticName -replace '^ControlType\.', '') }
+  if ($ties -gt 0) { $out.ambiguous = $ties + 1 }
+  return $out
+}
+
+function Invoke-TargetAction([string]$target, [string]$appFilter, [string]$purpose, [string]$text, [string]$delivery, [bool]$fast) {
+  $r = Resolve-TargetRef $target $appFilter $purpose
+  if (-not $r.ok) { return $r }
+  $res = if ($purpose -eq "fill") { Invoke-RefFill $r.ref $text $delivery } else { Invoke-RefClick $r.ref $delivery $fast }
+  if ($r.name) { $res.target = $r.name; $res.role = $r.role; if ($r.ambiguous) { $res.ambiguous = $r.ambiguous } }
+  return $res
+}
+
 function Get-RefTarget([string]$ref) {
   $r = if ($ref.StartsWith("@")) { $ref } else { "@$ref" }
   $el = $script:uiaMap[$r]
@@ -2141,7 +2221,7 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
           $beforeHwnds = @{}
           foreach ($w in [UniversalNativeInput]::ListWindows()) { $beforeHwnds[$w.hwnd] = $true }
         }
-        $res = Invoke-RefClick ([string]$req.ref) $delivery $false
+        $res = Invoke-TargetAction ([string]$req.ref) ([string]$req.app) "click" "" $delivery $false
         if ($res.ok -and $null -ne $beforeHwnds) {
           $winDeadline = [DateTime]::UtcNow.AddMilliseconds(350)
           do {
@@ -2170,10 +2250,17 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
           $sop = [string]$step.op
           $sres = $null
           if ($sop -eq "clickRef") {
-            $sres = Invoke-RefClick ([string]$step.ref) $delivery $true
+            $sres = Invoke-TargetAction ([string]$step.ref) ([string]$step.app) "click" "" $delivery $true
           } elseif ($sop -eq "fillRef") {
             [UniversalDesktopOverlay]::Show("Typing")
-            $sres = Invoke-RefFill ([string]$step.ref) ([string]$step.text) $delivery
+            $sres = Invoke-TargetAction ([string]$step.ref) ([string]$step.app) "fill" ([string]$step.text) $delivery $false
+          } elseif ($sop -eq "app") {
+            # Choose the window later name-targeted steps act on, without focusing it.
+            $aw = Get-UiaTargetWindow ([string]$step.title)
+            $ah = 0
+            if ($null -ne $aw -and $aw -ne [System.Windows.Automation.AutomationElement]::RootElement) { try { $ah = [long]$aw.Current.NativeWindowHandle } catch {} }
+            if ($ah -eq 0) { $sres = @{ ok = $false; code = "NO_TARGET_WINDOW"; error = "NO_TARGET_WINDOW: no window matches '$($step.title)'" } }
+            else { $script:lastTargetHwnd = $ah; $sres = @{ ok = $true; app = [string]$aw.Current.Name } }
           } elseif ($sop -eq "launch") {
             $movesFocus = $true
             $lTarget = [string]$step.app
@@ -2287,7 +2374,7 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
         [UniversalDesktopOverlay]::Show("Typing")
         $delivery = if ($req.delivery) { [string]$req.delivery } else { "auto" }
         $prevFg = [UniversalNativeInput]::GetForegroundWindow()
-        $res = Invoke-RefFill ([string]$req.ref) ([string]$req.text) $delivery
+        $res = Invoke-TargetAction ([string]$req.ref) ([string]$req.app) "fill" ([string]$req.text) $delivery $false
         if ($res.ok -and $delivery -ne "foreground") { Restore-UserForeground $prevFg $res }
       }
       "googleLens" {

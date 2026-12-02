@@ -123,7 +123,7 @@ export class CliAgentBrain {
     model = "",
     effort = "low",
     cwd = FAST_CLI_CWD,
-    product = "trycua",
+    product = "agate",
     batch = true,
     timeoutMs = 120000,
     logger = console,

@@ -503,7 +503,7 @@ export async function startAcpBridge({
         model: selectedModel,
         effort: selectedEffort,
         cwd,
-        product: "trycua",
+        product: "agate",
         batch: true,
         vision: false,
         allowTools: false,
@@ -516,7 +516,7 @@ export async function startAcpBridge({
       model: selectedModel,
       effort: selectedEffort,
       cwd,
-      product: "trycua",
+      product: "agate",
       batch: true,
       logger,
     });
@@ -1081,7 +1081,7 @@ export async function startAcpBridge({
               lastBrowser: lastRelayBrowser || null,
               connectedBrowsers: connectedBrowsers(),
               error:
-                "Agate browser extension is not connected to the local relay. Open Google Chrome with the Agate extension loaded (or reload it in chrome://extensions).",
+                `Agate browser extension is not connected to the local relay. Open ${lastRelayBrowser ? lastRelayBrowser[0].toUpperCase() + lastRelayBrowser.slice(1) : "your browser"} with the Agate extension enabled.`,
             });
             return;
           }
@@ -1112,13 +1112,18 @@ export async function startAcpBridge({
           let result = await resultPromise;
           // A native JS dialog froze the agent's tab: press its button through UIA (background, no focus).
           if (result?.code === "PAGE_BLOCKED" && result.tabActive && result.tabTitle) {
-            const d = await dismissNativeBrowserDialog({ tabTitle: result.tabTitle, accept: Boolean(result.accept) });
+            const d = await dismissNativeBrowserDialog({
+              tabTitle: result.tabTitle,
+              accept: Boolean(result.accept),
+              restoreFocus: Boolean(result.restoreFocus),
+            });
             if (d.handled) {
               result = {
                 ok: false,
                 code: "DIALOG_ANSWERED",
                 tabId: result.tabId,
                 dialog: { type: d.type, message: d.message, result: d.result },
+                ...(result.restoreFocus ? { focusRestored: Boolean(d.focusRestored) } : {}),
                 error:
                   `A native ${d.type}${d.message ? ` ("${String(d.message).slice(0, 160)}")` : ""} froze the page and Agate ${d.result} it. ` +
                   `${command} may have partly run - check the page, then continue${d.result === "dismissed" ? ' (pass dialog:"accept" to accept it)' : ""}.`,

@@ -4,7 +4,7 @@ import { BaseAdapter } from "./base.js";
  * Computer-use adapter combining dual AXTree + vision perception and
  * non-disruptive browser + desktop control over CDP Input.*.
  */
-export class TryCuaAdapter extends BaseAdapter {
+export class AgateAdapter extends BaseAdapter {
   constructor({ driver, osWorker = null, allowOsInput = false, blockInput, label, logger } = {}) {
     super({ driver, blockInput, label, logger });
     this.osWorker = osWorker;
@@ -13,9 +13,9 @@ export class TryCuaAdapter extends BaseAdapter {
 
   identity() {
     return {
-      id: "trycua",
-      aliases: ["trikuwa", "tri-kuwa"],
-      name: "TryCua (CUA) Adapter",
+      id: "agate",
+      aliases: ["trycua", "trikuwa", "tri-kuwa"],
+      name: "Agate Adapter",
       status: "INFERRED",
       analyzed: false,
       blockInput: false,
@@ -54,7 +54,7 @@ export class TryCuaAdapter extends BaseAdapter {
       ...browserObs,
       ...(osWindows?.windows ? { osDesktop: { windows: osWindows.windows } } : {}),
       meta: {
-        adapter: "trycua",
+        adapter: "agate",
         status: "INFERRED",
         osInputEnabled: this.allowOsInput,
       },

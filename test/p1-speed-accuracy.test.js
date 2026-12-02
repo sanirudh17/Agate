@@ -147,3 +147,62 @@ test("live-test fixes stay in place (browser wake, nav race, Enter submit, scrol
   assert.match(worker, /\$key = \[string\]\$it\.Path/, "Explorer items keyed by path");
   assert.match(worker, /-or \$reachedEnd/, "complete only when the bottom was reached");
 });
+
+test("P2: agent window, dialog frames, name targeting, wait errors, agate adapter", async () => {
+  const bg = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
+  assert.match(bg, /chrome\.windows\.create\(\{ url, focused: false/, "agent window opens without focus");
+  assert.match(bg, /inAgentWindow = !\(args\.show === true/, "agent window is the default for tabs.open");
+  assert.match(bg, /captureViaDebugger/, "covered never-painted windows still screenshot");
+  assert.match(bg, /chrome\.storage\.local\.get\("agentWindowId"\)/, "agent window survives extension reloads");
+  const guard = readFileSync(new URL("../extension/dialog-guard.js", import.meta.url), "utf8");
+  assert.match(guard, /contentWindow/, "same-origin child frames are guarded");
+  assert.match(guard, /__agate: "stamp"/, "agent stamp forwarded to cross-origin frames");
+  const worker = readFileSync(new URL("../src/os/win32-uia-worker.ps1", import.meta.url), "utf8");
+  assert.match(worker, /function Resolve-TargetRef/);
+  assert.match(worker, /NO_TARGET_WINDOW/, "name targets never fall back to the user's foreground app");
+  const { ADAPTERS, resolveAdapter } = await import("../src/adapters/index.js");
+  assert.equal(resolveAdapter(undefined, { driver: {} }).identity().id, "agate");
+  assert.equal(ADAPTERS.trycua, ADAPTERS.agate);
+});
+
+test("P2: browser_wait that never matches is an error", async () => {
+  const mcp = createAgateMcpHandler({
+    relayCaller: async () => ({ ok: true, matched: false, waitedMs: 800, url: "https://x" }),
+  });
+  const res = await call(mcp, "browser_wait", { text: "never" });
+  const result = res?.result ?? res;
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /WAIT_TIMEOUT/);
+});
+
+test("P2: agent window, dialog frames, name targeting, agate adapter", async () => {
+  const bg = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
+  assert.match(bg, /chrome\.windows\.create\(\{ url, focused: false/, "agent window opens without focus");
+  assert.match(bg, /inAgentWindow = !\(args\.show === true/, "agent window is the default for tabs.open");
+  assert.match(bg, /captureViaDebugger/, "covered never-painted windows still screenshot");
+  assert.match(bg, /chrome\.storage\.local\.get\("agentWindowId"\)/, "agent window survives extension reloads");
+  const guard = readFileSync(new URL("../extension/dialog-guard.js", import.meta.url), "utf8");
+  assert.match(guard, /contentWindow/, "same-origin child frames are guarded");
+  assert.match(guard, /__agate: "stamp"/, "agent stamp forwarded to cross-origin frames");
+  const worker = readFileSync(new URL("../src/os/win32-uia-worker.ps1", import.meta.url), "utf8");
+  assert.match(worker, /function Resolve-TargetRef/);
+  assert.match(worker, /NO_TARGET_WINDOW/, "name targets never fall back to the user's foreground app");
+  const { ADAPTERS, resolveAdapter } = await import("../src/adapters/index.js");
+  assert.equal(resolveAdapter(undefined, { driver: {} }).identity().id, "agate");
+  assert.equal(ADAPTERS.trycua, ADAPTERS.agate);
+});
+
+test("P2: a browser_wait that never matches is an error, not ok", async () => {
+  const relayCaller = async (command) => {
+    if (command === "page.wait") return { ok: true, tabId: 7, matched: false, waitedMs: 800, url: "https://x" };
+    throw new Error(`unexpected ${command}`);
+  };
+  const mcp = createAgateMcpHandler({ relayCaller });
+  try {
+    const res = await call(mcp, "browser_wait", { text: "never" });
+    assert.equal(res.result.isError, true);
+    assert.match(res.result.content[0].text, /WAIT_TIMEOUT/);
+  } finally {
+    mcp.close();
+  }
+});

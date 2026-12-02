@@ -13,7 +13,7 @@ import { createComputerUseTools } from "./os/computer-use.js";
  * `addon: "decision"` for Gemini Decision 1), and ONE product adapter.
  */
 export function createAgent({
-  product = "trycua",
+  product = "agate",
   model,
   brain = "acp",
   addon = null,

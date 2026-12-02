@@ -3,7 +3,7 @@ import { CdpDriver, launchChrome } from "../browser/cdp-driver.js";
 import { createAgent } from "../factory.js";
 import { startDemoServer } from "./server.js";
 
-const PRODUCTS = ["aside", "comet", "trycua", "dia"];
+const PRODUCTS = ["aside", "comet", "agate", "dia"];
 
 export async function runSmokeSuite({ headed = process.argv.includes("--headed") } = {}) {
   const server = await startDemoServer();

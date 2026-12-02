@@ -34,6 +34,12 @@
     root.setAttribute("data-agate-dialog", args.dialog === "accept" ? "accept" : "dismiss");
     if (typeof args.promptText === "string") root.setAttribute("data-agate-prompt", args.promptText);
     else root.removeAttribute("data-agate-prompt");
+    // Synchronous, so the page guard tells child frames before the action can post anything to them.
+    try {
+      window.dispatchEvent(new Event("agate:stamp"));
+    } catch {
+      /* ignore */
+    }
   }
   function dialogsSince(t0) {
     return recentDialogs.filter((d) => d.at >= t0);

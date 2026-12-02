@@ -17,7 +17,7 @@ export class GeminiBrain {
     baseUrl = "https://generativelanguage.googleapis.com/v1beta",
     model = "gemini-3.5-flash-lite",
     maxOutputTokens = 1024,
-    product = "trycua",
+    product = "agate",
     batch = true,
     vision = false,
     fetchImpl = globalThis.fetch,

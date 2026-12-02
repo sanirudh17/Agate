@@ -2,25 +2,27 @@ import { AdapterError } from "../core/errors.js";
 import { UniversalAdapter } from "./universal.js";
 import { AsideAdapter } from "./aside.js";
 import { CometAdapter } from "./comet.js";
-import { TryCuaAdapter } from "./trycua.js";
+import { AgateAdapter } from "./agate.js";
 import { DiaAdapter } from "./dia.js";
 
 export const ADAPTERS = {
   universal: UniversalAdapter,
   aside: AsideAdapter,
   comet: CometAdapter,
-  trycua: TryCuaAdapter,
-  trikuwa: TryCuaAdapter,
-  "tri-kuwa": TryCuaAdapter,
+  agate: AgateAdapter,
+  // Older names for the same adapter.
+  trycua: AgateAdapter,
+  trikuwa: AgateAdapter,
+  "tri-kuwa": AgateAdapter,
   dia: DiaAdapter,
 };
 
-export function resolveAdapter(product = "trycua", options = {}) {
-  const key = String(product ?? "trycua").trim().toLowerCase();
+export function resolveAdapter(product = "agate", options = {}) {
+  const key = String(product ?? "agate").trim().toLowerCase();
   const AdapterClass = ADAPTERS[key];
   if (!AdapterClass) {
     throw new AdapterError(
-      `Unknown product adapter "${product}". Expected one of: universal, aside, comet, trycua (alias trikuwa), dia`,
+      `Unknown product adapter "${product}". Expected one of: agate (default), universal, aside, comet, dia`,
       product,
     );
   }
@@ -28,9 +30,9 @@ export function resolveAdapter(product = "trycua", options = {}) {
 }
 
 export function listAdapters() {
-  const unique = [UniversalAdapter, AsideAdapter, CometAdapter, TryCuaAdapter, DiaAdapter];
+  const unique = [AgateAdapter, UniversalAdapter, AsideAdapter, CometAdapter, DiaAdapter];
   const noopDriver = {};
   return unique.map((Ctor) => new Ctor({ driver: noopDriver }).identity());
 }
 
-export { UniversalAdapter, AsideAdapter, CometAdapter, TryCuaAdapter, DiaAdapter };
+export { AgateAdapter, UniversalAdapter, AsideAdapter, CometAdapter, DiaAdapter };

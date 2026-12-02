@@ -52,7 +52,7 @@ async function readJsonBody(req) {
  */
 export async function startDaemonServer({
   session = "default",
-  product = "trycua",
+  product = "agate",
   headed = false,
   incognito = false,
   chromePath,
@@ -305,11 +305,11 @@ export async function startDaemonServer({
               y: Number(coords[2]),
               button: payload.button ?? "left",
             })
-          : await osRegistry.execute("os.clickRef", { ref: target, delivery });
+          : await osRegistry.execute("os.clickRef", { ref: target, delivery, ...(payload.app ? { app: payload.app } : {}) });
         return withOptionalSnapshot(res);
       }
       if (sub === "fill") {
-        const res = await osRegistry.execute("os.fillRef", { ref: payload.ref, text: payload.text, delivery });
+        const res = await osRegistry.execute("os.fillRef", { ref: payload.ref, text: payload.text, delivery, ...(payload.app ? { app: payload.app } : {}) });
         return withOptionalSnapshot(res);
       }
       if (sub === "type") return withOptionalSnapshot(await osRegistry.execute("os.type", { text: payload.text, delivery }));
@@ -378,6 +378,7 @@ export async function startDaemonServer({
           const [op, a, b, c] = item;
           if (op === "launch") return { op: "launch", app: a, ...(b ? { title: b } : {}) };
           if (op === "focus") return { op: "focus", title: a };
+          if (op === "app") return { op: "app", title: a };
           if (op === "key") return { op: "key", key: a };
           if (op === "type") return { op: "type", text: a };
           if (op === "paste") return { op: "paste", text: a };
@@ -402,6 +403,8 @@ export async function startDaemonServer({
           // wait <text> | wait window <title> | wait enabled <label>: a real UIA condition wait.
           if (op === "wait" && a === "window") return { op: "wait", windowTitle: b ?? "" };
           if (op === "wait" && a === "enabled") return { op: "wait", enabled: b ?? "" };
+          // expect <text>: like wait, but a short check that the previous step had its effect.
+          if (op === "expect") return { op: "wait", text: a, timeoutMs: Number(b) || 3000 };
           if (op === "wait") return { op: "wait", text: a };
           if (op === "overlay") return { op: "overlay", action: a ?? "show", label: b ?? "" };
           return { op };
@@ -963,7 +966,7 @@ export async function callSessionDaemon({
   command,
   payload = {},
   autoStart = true,
-  product = "trycua",
+  product = "agate",
   headed = false,
   incognito = false,
   chromePath,
@@ -1011,7 +1014,7 @@ if (process.argv.includes("--daemon")) {
   };
   startDaemonServer({
     session: argValue("--session", "default"),
-    product: argValue("--product", "trycua"),
+    product: argValue("--product", "agate"),
     headed: process.argv.includes("--headed"),
     incognito: process.argv.includes("--incognito"),
     chromePath: argValue("--chrome", undefined),

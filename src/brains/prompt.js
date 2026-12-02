@@ -12,7 +12,7 @@ export const REPAIR_DECISION_PROMPT = [
   '{"thought":"...","done":true,"summary":"..."}',
 ].join("\n");
 
-export function buildDecisionSystemPrompt({ batch = true, product = "trycua" } = {}) {
+export function buildDecisionSystemPrompt({ batch = true, product = "agate" } = {}) {
   const actionShape = batch
     ? [
         '{"thought":"short reason","actions":[{"tool":"<tool name>","args":{...}}, ...]}',
