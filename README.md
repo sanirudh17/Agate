@@ -167,7 +167,8 @@ You can also print the skill instructions anytime with `agate skill`.
 - **YouTube video insights (no API key).** Ask about an open YouTube tab or paste any YouTube URL from any tab to extract timestamped transcripts and chapter breakdowns automatically.
 - **Open-PDF Q&A with Markdown tables.** Reads local `file:///` PDFs, public `https://` PDFs, and authenticated browser-session PDFs page-by-page (`[Page N]`), rendering structured tables cleanly in the side panel.
 - **File & image attachments.** Attach `.md`, `.txt`, `.pdf`, `.docx`, `.csv`, or images into chat context and upload them directly to `<input type="file">` fields without triggering OS file pickers.
-- **Obsidian & Paper themes.** Self-hosted Geist typography, smoked-amethyst takeover border, single GPU-composited cursor, and one-click prompt copy.
+- **Obsidian & Paper themes.** Self-hosted Geist typography, soft amethyst edge glow, single GPU-composited cursor, and one-click prompt copy.
+- **Visuals only where you're looking.** The glow, cursor and status pill appear only on the page or window Agate is acting on while it is in front of you (the page, Agate's side panel beside it, or the target app on the desktop). Work in Agate's background window shows nothing, and its screenshots stay clean. Parallel agents each get their own amethyst cursor and take turns on the real mouse and keyboard.
 
 **Browser-Automation MCP Server (Cross-Platform)**
 

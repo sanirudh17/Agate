@@ -142,6 +142,30 @@ async function ensureRelayBridgeAvailable(base) {
   }
 }
 
+/**
+ * PowerShell that launches a browser minimized and keeps the user's window in front: it notes the
+ * foreground window, starts the browser, then for up to 4 s hands focus back whenever the browser
+ * (and only the browser) has taken it.
+ */
+export function launchKeepFocusScript(exe, args = []) {
+  const q = (v) => `'${String(v).replace(/'/g, "''")}'`;
+  const procName = String(exe).split(/[\\/]/).pop().replace(/\.exe$/i, "");
+  const ps = [
+    "Add-Type -Name F -Namespace AgateLaunch -MemberDefinition '[DllImport(\"user32.dll\")] public static extern System.IntPtr GetForegroundWindow(); [DllImport(\"user32.dll\")] public static extern uint GetWindowThreadProcessId(System.IntPtr h, out uint p); [DllImport(\"user32.dll\")] public static extern void SwitchToThisWindow(System.IntPtr h, bool a);'",
+    "$prev = [AgateLaunch.F]::GetForegroundWindow()",
+    `$argList = @(${args.map(q).join(",")})`,
+    `if ($argList.Count) { Start-Process -FilePath ${q(exe)} -ArgumentList $argList -WindowStyle Minimized } else { Start-Process -FilePath ${q(exe)} -WindowStyle Minimized }`,
+    "for ($i = 0; $i -lt 40; $i++) {",
+    "  Start-Sleep -Milliseconds 100",
+    "  $fg = [AgateLaunch.F]::GetForegroundWindow()",
+    "  if ($fg -eq $prev -or $prev -eq [IntPtr]::Zero) { continue }",
+    "  $fpid = 0; [void][AgateLaunch.F]::GetWindowThreadProcessId($fg, [ref]$fpid)",
+    `  $p = Get-Process -Id $fpid -ErrorAction SilentlyContinue; if ($p -and $p.ProcessName -ieq ${q(procName)}) { [AgateLaunch.F]::SwitchToThisWindow($prev, $true) }`,
+    "}",
+  ].join("\n");
+  return Buffer.from(ps, "utf16le").toString("base64");
+}
+
 function tryAutoLaunchBrowser(browser = "chrome", initialUrl = "") {
   const key = normalizeBrowserName(browser);
   const now = Date.now();
@@ -151,15 +175,14 @@ function tryAutoLaunchBrowser(browser = "chrome", initialUrl = "") {
   browserLaunchTimes.set(key, now);
   try {
     const args = initialUrl ? [initialUrl] : [];
-    // On Windows, start it minimized-without-activation (start /min) so the user's foreground app
-    // keeps focus; Agate then works in its own unfocused window.
+    // On Windows, start it minimized and hand the foreground straight back: even a minimized new
+    // browser window briefly becomes the foreground window, which would take the user's keyboard.
     const child =
       process.platform === "win32"
-        ? spawn("cmd.exe", ["/d", "/s", "/c", `start "" /min "${exe}"${args.map((a) => ` "${a}"`).join("")}`], {
+        ? spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", launchKeepFocusScript(exe, args)], {
             detached: true,
             stdio: "ignore",
             windowsHide: true,
-            windowsVerbatimArguments: true,
           })
         : spawn(exe, args, { detached: true, stdio: "ignore", windowsHide: false });
     child.unref();
@@ -169,9 +192,8 @@ function tryAutoLaunchBrowser(browser = "chrome", initialUrl = "") {
   }
 }
 
-// Who is acting: AGATE_AGENT names this agent (its cursor gets a colour and a name tag);
-// otherwise each MCP server process is told apart by pid ("#1234", shown as "Agent N" only
-// when several agents act on the same page).
+// Who is acting: AGATE_AGENT names this agent; otherwise each MCP server process is told apart
+// by pid ("#1234"). Each agent's cursor gets its own amethyst shade on the page.
 const RELAY_AGENT = String(process.env.AGATE_AGENT || "").trim().slice(0, 24) || `#${process.pid}`;
 
 /**

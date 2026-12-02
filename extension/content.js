@@ -868,7 +868,10 @@
       *, *::before, *::after { box-sizing: border-box; }
       .hairline-border {
         position: fixed; inset: 0; pointer-events: none;
-        box-shadow: inset 0 0 26px 2px color-mix(in srgb, var(--ua-accent, #a98bdc) 26%, transparent);
+        /* Soft amethyst light rising from the edges (no drawn line); strong enough to read on white pages. */
+        box-shadow:
+          inset 0 0 14px 1px color-mix(in srgb, var(--ua-accent, #a98bdc) 42%, transparent),
+          inset 0 0 44px 8px color-mix(in srgb, var(--ua-accent, #a98bdc) 30%, transparent);
         animation: ua-fade-in 600ms ease-out both;
       }
       @keyframes ua-fade-in { from { opacity: 0; } to { opacity: 1; } }
@@ -927,6 +930,7 @@
         display: inline-flex; align-items: center; justify-content: center;
         flex: 1 1 auto; min-width: 60px; max-width: 280px; height: 22px;
         padding: 0 9px 0 5px; color: #ededef; text-align: center;
+        position: relative; top: -1px; /* optical centring: the font sits slightly low */
         white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
         line-height: 22px;
       }
