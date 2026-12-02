@@ -51,7 +51,7 @@ It ships as three focused pillars that work together or independently:
 | Component | Platforms | What It Covers | Entry Point |
 | --- | --- | --- | --- |
 | **Agate Browser Extension** | **Windows, macOS, Linux** (Chrome, Edge, Brave, Arc, Vivaldi) | Side-panel chat & page automation, YouTube insights, open-PDF Q&A, file uploads, live steering | Load unpacked `extension/` + `agate bridge` |
-| **Agate Browser MCP** | **Windows, macOS, Linux** | Browser-automation MCP server (18 `browser_*` tools, zero desktop tools). Uses the extension relay first (Chrome default, optional `browser` arg) with automatic CDP fallback | `agate mcp` |
+| **Agate Browser MCP** | **Windows, macOS, Linux** | Browser-automation MCP server (18 `browser_*` tools, zero desktop tools). Drives the browser where the Agate extension is connected; a clean test browser only with `isolated: true` | `agate mcp` |
 | **Agate Computer-Use Skill** | **Windows 10 / 11 only** | Specifically tuned for Windows via native Win32 UI Automation (`CacheRequest` batched snapshots, semantic `@dN` refs, batched clicks, `--snap`, `--query`, `--close`) | `agate os ... --allow-os-input` + `skill/SKILL.md` |
 
 ---
@@ -171,8 +171,9 @@ You can also print the skill instructions anytime with `agate skill`.
 
 **Browser-Automation MCP Server (Cross-Platform)**
 
-- **18 dedicated `browser_*` tools, zero desktop side effects.** Includes `browser_tabs`, `browser_open`, `browser_navigate`, `browser_snapshot`, `browser_read`, `browser_read_batch`, `browser_click`, `browser_type`, `browser_select`, `browser_upload`, `browser_press`, `browser_scroll`, `browser_wait`, `browser_batch`, `browser_screenshot`, `browser_dismiss_cookies`, `browser_switch_tab`, and `browser_close_tab`.
-- **Real browser first, automatic CDP fallback.** Routes through your live browser via the Agate extension relay (Chrome default, optional `browser` parameter for Edge/Brave/Opera/Vivaldi) and falls back cleanly to direct Chrome DevTools Protocol when needed.
+- **18 dedicated `browser_*` tools, zero desktop side effects.** Includes `browser_tabs`, `browser_open`, `browser_navigate`, `browser_snapshot`, `browser_read`, `browser_read_batch`, `browser_click`, `browser_type`, `browser_select`, `browser_upload`, `browser_press`, `browser_scroll`, `browser_wait`, `browser_batch`, `browser_screenshot`, `browser_click_at`, `browser_switch_tab`, and `browser_close_tab`.
+- **Your real browser, never a silent substitute.** Routes through the browser where the Agate extension is connected (pass `browser` only to insist on Edge/Brave/Opera/Vivaldi/Chrome). If the extension is not connected you get a clear `RELAY_DOWN` error; a clean, logged-out Chrome is used only when you pass `isolated: true`.
+- **Safe with dialogs and page loads.** JS `alert`/`confirm`/`prompt` opened by the agent are answered (confirm is dismissed unless `dialog: "accept"`) and reported; a page frozen by a native dialog is recovered; `browser_batch` keeps going after a step navigates to a new page.
 - **Parallel multi-tab reading & compact diffs.** `browser_read_batch` reads up to 8 tabs or URLs in parallel in one call; repeat snapshots emit compact incremental diffs wrapped in cryptographic prompt-injection fences.
 - **Built-in YouTube & file-upload support.** `browser_read` automatically enriches YouTube pages with transcripts and chapters, and `browser_upload` attaches local files directly to hidden or visible file inputs.
 
@@ -207,7 +208,7 @@ Agate automatically detects local CLIs on your `PATH` and exposes them in the ex
 
 ```bash
 # Local bridge & Browser MCP server (Windows, macOS, Linux)
-agate bridge [--port 49200] [--model opencode/beam-free]
+agate bridge [--port 49200] [--model opencode/deepseek-v4.1-flash-free]
 agate mcp [--bridge-url http://127.0.0.1:49200]
 agate read-doc ./document.pdf
 agate skill

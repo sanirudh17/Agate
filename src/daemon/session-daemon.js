@@ -242,10 +242,12 @@ export async function startDaemonServer({
       const allowNow = Boolean(allowOsInput || payload.allowOsInput);
       osRegistry.allowOsInput = allowNow;
 
+      const delivery = ["background", "foreground"].includes(payload.delivery) ? payload.delivery : "auto";
       const withOptionalSnapshot = async (actionRes, defaultApp = "") => {
         if (!payload.afterSnapshot || actionRes?.ok === false) return actionRes;
         const snapArgs = {
-          app: payload.afterSnapshot.app || defaultApp || "",
+          // Pin readback to the window the action targeted ("@last"), never whatever app is in front.
+          app: payload.afterSnapshot.app || defaultApp || "@last",
           query: payload.afterSnapshot.query || "",
           disableDiffing: Boolean(payload.afterSnapshot.disableDiffing),
           maxDepth: Number(payload.afterSnapshot.maxDepth ?? 5),
@@ -262,6 +264,7 @@ export async function startDaemonServer({
         }
         return {
           ...actionRes,
+          ...(snap?.foregroundRestored ? { foregroundRestored: true } : {}),
           snapshot: snap,
           text: snap.ok ? formatDesktopSnapshot(snap) : snap.error,
         };
@@ -302,16 +305,16 @@ export async function startDaemonServer({
               y: Number(coords[2]),
               button: payload.button ?? "left",
             })
-          : await osRegistry.execute("os.clickRef", { ref: target });
+          : await osRegistry.execute("os.clickRef", { ref: target, delivery });
         return withOptionalSnapshot(res);
       }
       if (sub === "fill") {
-        const res = await osRegistry.execute("os.fillRef", { ref: payload.ref, text: payload.text });
+        const res = await osRegistry.execute("os.fillRef", { ref: payload.ref, text: payload.text, delivery });
         return withOptionalSnapshot(res);
       }
-      if (sub === "type") return withOptionalSnapshot(await osRegistry.execute("os.type", { text: payload.text }));
-      if (sub === "paste") return withOptionalSnapshot(await osRegistry.execute("os.paste", { text: payload.text }));
-      if (sub === "key") return withOptionalSnapshot(await osRegistry.execute("os.key", { key: payload.key }));
+      if (sub === "type") return withOptionalSnapshot(await osRegistry.execute("os.type", { text: payload.text, delivery }));
+      if (sub === "paste") return withOptionalSnapshot(await osRegistry.execute("os.paste", { text: payload.text, delivery }));
+      if (sub === "key") return withOptionalSnapshot(await osRegistry.execute("os.key", { key: payload.key, delivery }));
       if (sub === "hover") {
         const target = String(payload.target ?? "");
         const coords = target.match(/^(-?\d+),(-?\d+)$/);
@@ -395,11 +398,15 @@ export async function startDaemonServer({
               ...(c ? { maxNodes: Number(c) } : {}),
             };
           }
-          if (op === "wait" || op === "sleep") return { op: "wait", ms: Number(a ?? 150) };
+          if (op === "sleep" || (op === "wait" && (a === undefined || /^\d+$/.test(String(a))))) return { op: "wait", ms: Number(a ?? 150) };
+          // wait <text> | wait window <title> | wait enabled <label>: a real UIA condition wait.
+          if (op === "wait" && a === "window") return { op: "wait", windowTitle: b ?? "" };
+          if (op === "wait" && a === "enabled") return { op: "wait", enabled: b ?? "" };
+          if (op === "wait") return { op: "wait", text: a };
           if (op === "overlay") return { op: "overlay", action: a ?? "show", label: b ?? "" };
           return { op };
         });
-        const res = await osRegistry.execute("os.batch", { steps: normalizedSteps });
+        const res = await osRegistry.execute("os.batch", { steps: normalizedSteps, delivery });
         return withOptionalSnapshot(res);
       }
       if (sub === "minimize") return osRegistry.execute("os.minimize", { title: payload.title });

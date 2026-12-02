@@ -176,7 +176,7 @@ export class MockBrain {
       `Page: ${title || "(untitled)"} — ${url || ""}`,
       `The page says: ${excerpt || "(no readable text)"}`,
       "",
-      "Offline mock brain; pass --brain acp (opencode/tidepool-alpha-free) or --brain gemini for a real model.",
+      "Offline mock brain; pass --brain acp (opencode/deepseek-v4.1-flash-free) or --brain gemini for a real model.",
     ].join("\n");
   }
 }

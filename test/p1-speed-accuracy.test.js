@@ -1,0 +1,149 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { DEFAULT_ACP_BRIDGE_MODEL, DEFAULT_REAL_MODEL } from "../src/core/defaults.js";
+import { startAcpBridge } from "../src/daemon/acp-bridge.js";
+import { AGATE_MCP_TOOLS, createAgateMcpHandler } from "../src/mcp/server.js";
+
+const call = (mcp, name, args = {}, id = 1) =>
+  mcp.handleRpc({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } });
+
+const OBS = {
+  url: "https://example.com/form",
+  title: "Form",
+  text: "Profile form",
+  elements: [
+    { id: "e1", tag: "input", role: "textbox", label: "Email", value: "" },
+    { id: "e2", tag: "button", role: "button", label: "Save" },
+  ],
+};
+
+test("tool schemas stay small so agents spend tokens on the task, not on reading tools", () => {
+  const chars = JSON.stringify(AGATE_MCP_TOOLS).length;
+  assert.equal(AGATE_MCP_TOOLS.length, 18);
+  assert.ok(chars < 8000, `tool schemas grew to ${chars} chars`);
+  assert.ok(!AGATE_MCP_TOOLS.some((t) => t.name === "browser_dismiss_cookies"));
+});
+
+test("an unchanged page returns one line instead of a full snapshot", async () => {
+  const relayCaller = async (command) => {
+    if (command === "page.observe") return { ok: true, tabId: 7, observation: OBS };
+    throw new Error(`unexpected ${command}`);
+  };
+  const mcp = createAgateMcpHandler({ relayCaller });
+  try {
+    const first = await call(mcp, "browser_snapshot", {});
+    assert.match(first.result.content[0].text, /@e1/);
+    const second = await call(mcp, "browser_snapshot", {}, 2);
+    assert.match(second.result.content[0].text, /no visible change/);
+  } finally {
+    mcp.close();
+  }
+});
+
+test("browser_batch: compact summary, read:true returns the page text, failures keep details", async () => {
+  let failNext = false;
+  const relayCaller = async (command, args) => {
+    if (command === "page.batch") {
+      if (failNext) {
+        return {
+          ok: false,
+          tabId: 7,
+          failedStep: 2,
+          error: "Step 2 (wait) failed: Timed out after 800ms waiting for text \"Saved\"",
+          code: "WAIT_TIMEOUT",
+          results: [{ step: 1, tool: "page.click", ok: true, verdict: "confirmed" }, { step: 2, tool: "page.wait", ok: false, code: "WAIT_TIMEOUT", error: "timeout" }],
+          observation: OBS,
+        };
+      }
+      return {
+        ok: true,
+        tabId: 7,
+        completedSteps: args.steps.length,
+        results: args.steps.map((s, i) => ({ step: i + 1, tool: s.tool, ok: true, verdict: "confirmed" })),
+        navigations: [{ afterStep: 2, url: "https://example.com/done" }],
+        observation: OBS,
+      };
+    }
+    if (command === "page.read") return { ok: true, tabId: 7, page: { title: "Done", url: "https://example.com/done", text: "Thanks, your profile was saved." } };
+    throw new Error(`unexpected ${command}`);
+  };
+  const mcp = createAgateMcpHandler({ relayCaller });
+  try {
+    const ok = await call(mcp, "browser_batch", { steps: [{ op: "fill", target: "Email", text: "a@b.c" }, { op: "click", target: "Save" }], read: true });
+    const text = ok.result.content[0].text;
+    assert.match(text, /"steps":"2\/2 ok"/);
+    assert.match(text, /"navigations":\[\{"afterStep":2/);
+    assert.match(text, /Thanks, your profile was saved\./);
+    assert.doesNotMatch(text, /"results"/, "successful steps need no per-step dump");
+
+    failNext = true;
+    const bad = await call(mcp, "browser_batch", { steps: [{ op: "click", target: "Save" }, { op: "wait", text: "Saved", timeoutMs: 800 }] }, 2);
+    assert.equal(bad.result.isError, true);
+    assert.match(bad.result.content[0].text, /Step 2 \(wait\) failed/);
+    assert.match(bad.result.content[0].text, /"results"/);
+  } finally {
+    mcp.close();
+  }
+});
+
+test("bridge never reports a default model the provider does not offer", async () => {
+  const bridge = await startAcpBridge({
+    port: 0,
+    warmOnStart: false,
+    logger: { log() {}, warn() {}, error() {} },
+    providersFactory: async () => [
+      {
+        id: "opencode",
+        name: "OpenCode",
+        installed: true,
+        modelsProbed: true,
+        defaultModel: "opencode/other-free",
+        models: [{ id: "opencode/big-paid" }, { id: "opencode/other-free" }],
+      },
+    ],
+  });
+  try {
+    await fetch(`${bridge.url}/providers?refresh=1`).catch(() => null);
+    const health = await fetch(`${bridge.url}/health`).then((r) => r.json());
+    assert.equal(health.model, "opencode/other-free");
+  } finally {
+    await bridge.close();
+  }
+});
+
+test("defaults point at a working free model and retired models are gone", () => {
+  assert.equal(DEFAULT_REAL_MODEL, "opencode/deepseek-v4.1-flash-free");
+  assert.equal(DEFAULT_ACP_BRIDGE_MODEL, DEFAULT_REAL_MODEL);
+  for (const f of ["../extension/background.js", "../src/daemon/provider-registry.js"]) {
+    const src = readFileSync(new URL(f, import.meta.url), "utf8");
+    assert.doesNotMatch(src, /"opencode\/beam-free"|"opencode\/tidepool-alpha-free"/, f);
+  }
+});
+
+test("desktop worker: real waits in batches, static text in snapshots, honest scroll-collect", () => {
+  const ps1 = readFileSync(new URL("../src/os/win32-uia-worker.ps1", import.meta.url), "utf8");
+  assert.match(ps1, /function Wait-UiaCondition/);
+  assert.match(ps1, /function Find-UiaText/);
+  assert.match(ps1, /texts = \$\(/);
+  assert.match(ps1, /\$mode = "shell"/);
+  assert.match(ps1, /\$mode = "scrollpattern"/);
+  assert.match(ps1, /the list is incomplete/);
+});
+
+test("live-test fixes stay in place (browser wake, nav race, Enter submit, scroll-collect)", async () => {
+  const { preferredAgateBrowser, detectAgateBrowsers } = await import("../src/core/agate-browser.js");
+  assert.equal(typeof preferredAgateBrowser("chrome"), "string");
+  assert.ok(Array.isArray(detectAgateBrowsers()));
+  const server = readFileSync(new URL("../src/mcp/server.js", import.meta.url), "utf8");
+  assert.match(server, /preferredAgateBrowser\(targetBrowser\)/, "MCP wakes the browser that has Agate, not a guessed Chrome");
+  const content = readFileSync(new URL("../extension/content.js", import.meta.url), "utf8");
+  assert.match(content, /leavingPage/, "batch pauses when the page starts unloading");
+  assert.match(content, /requestSubmit\(\);\s*submitted = true/, "synthetic Enter submits the form like a real one");
+  const bg = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
+  assert.match(bg, /pendingUrl \|\| t\?\.url/, "only a new document counts as navigation");
+  const worker = readFileSync(new URL("../src/os/win32-uia-worker.ps1", import.meta.url), "utf8");
+  assert.match(worker, /ControlType\]::DataItem/, "scroll-collect reads DataItem rows");
+  assert.match(worker, /\$key = \[string\]\$it\.Path/, "Explorer items keyed by path");
+  assert.match(worker, /-or \$reachedEnd/, "complete only when the bottom was reached");
+});

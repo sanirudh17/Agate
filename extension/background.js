@@ -9,10 +9,13 @@
  */
 const DEFAULT_BRIDGE_URL = "http://127.0.0.1:49200";
 const DEFAULT_PROVIDER = "opencode";
-const DEFAULT_MODEL = "opencode/beam-free";
+const DEFAULT_MODEL = "opencode/deepseek-v4.1-flash-free";
 const DEFAULT_EFFORT = "low";
 
 function sendTabMessage(tabId, message, timeoutMs = 8000) {
+  // The deadline travels with the message: if the page is frozen (native dialog, hung script) the
+  // message must expire instead of running late after we already reported failure.
+  if (message && typeof message === "object" && !message.deadline) message = { ...message, deadline: Date.now() + timeoutMs };
   return new Promise((resolve, reject) => {
     let settled = false;
     const timer = setTimeout(() => {
@@ -513,11 +516,18 @@ async function ensureContentScript(tabId, expectedUrl = "") {
   const ready = await waitForTabReady(tabId, 8000, expectedUrl);
   if (ready.restricted) return { restricted: true, tab: ready.tab };
   try {
-    await sendTabMessage(tabId, { type: "UA_OBSERVE" }, 3500);
+    const pong = await sendTabMessage(tabId, { type: "UA_PING" }, 1200);
+    if (!pong?.ok) throw new Error("content script missing");
     return { restricted: false, tab: ready.tab };
   } catch {
     try {
-      await chrome.scripting.executeScript({ target: { tabId }, files: ["content.js"] });
+      // executeScript never settles while a native JS dialog is open, so it must be time-boxed.
+      const inject = Promise.all([
+        chrome.scripting.executeScript({ target: { tabId, allFrames: true }, files: ["dialog-guard.js"], world: "MAIN" }).catch(() => null),
+        chrome.scripting.executeScript({ target: { tabId }, files: ["content.js"] }),
+      ]);
+      const outcome = await Promise.race([inject.then(() => "ok"), new Promise((r) => setTimeout(() => r("timeout"), 2500))]);
+      if (outcome === "timeout") return { restricted: false, blocked: true, tab: ready.tab };
       await new Promise((r) => setTimeout(r, 60));
       return { restricted: false, tab: ready.tab };
     } catch (err) {
@@ -1106,7 +1116,7 @@ async function executeBrowserAction(run, action, { transport, showVisuals }) {
       run.cdpAttached = false;
     }
     run.tabStack.push(prevId);
-    const created = await chrome.tabs.create({ url: targetUrl, active: args.active !== false });
+    const created = await createTabAnyWindow(targetUrl, args.active !== false);
     if (!created?.id) return { ok: false, verdict: "error", error: "Failed to open new tab" };
     await ensureAgateTabGroup(created.id).catch(() => {});
     run.tabId = created.id;
@@ -1401,17 +1411,22 @@ async function runExtensionTask({
       const isPdfUrl = /\.pdf(?:[?#]|$)/i.test(tabUrl);
       const ready = await ensureContentScript(tab.id).catch(() => ({ restricted: true, tab }));
 
-      // Capture live visual viewport screenshot (best-effort) so Q&A sees messages, images & PDFs on screen!
+      // A screenshot costs image tokens and latency: take one only when the question is about what
+      // the page looks like, or when the page has too little readable text to answer from.
       let screenshotBase64 = "";
-      if (tab.active && typeof tab.windowId === "number") {
+      const visualQuestion = /(screenshot|screen|image|picture|photo|look(s)? like|see|colou?r|chart|graph|diagram|layout|design|icon|logo|visual|video frame)/i.test(String(task || ""));
+      const captureScreen = async () => {
+        if (!tab.active || typeof tab.windowId !== "number") return;
         try {
-          const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "jpeg", quality: 70 });
-          const m = String(dataUrl || "").match(/^data:image\/jpeg;base64,(.+)$/);
+          const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "jpeg", quality: 65 });
+          const small = await downscaleDataUrl(dataUrl, 1280, "jpeg", 65).catch(() => dataUrl);
+          const m = String(small || "").match(/^data:image\/jpeg;base64,(.+)$/);
           if (m) screenshotBase64 = m[1];
         } catch {
           /* continue with DOM/PDF text */
         }
-      }
+      };
+      if (visualQuestion) await captureScreen();
 
       let page = {
         url: tabUrl,
@@ -1454,6 +1469,8 @@ async function runExtensionTask({
           if (!page.title && ytInfo.title) page.title = ytInfo.title;
         }
       }
+
+      if (!screenshotBase64 && !page.pdfInfo && !page.youtubeInfo && String(page.text || "").length < 400) await captureScreen();
 
       if (ready.restricted && !page.pdfInfo && !page.youtubeInfo && !screenshotBase64 && !attachments.length) {
         const isFile = /^file:/i.test(ready.tab?.url || "");
@@ -2028,6 +2045,10 @@ chrome.runtime.onConnect.addListener((port) => {
 });
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (msg?.type === "UA_BATCH_PROGRESS" && sender?.tab?.id) {
+    batchProgress.set(sender.tab.id, { started: Number(msg.started), results: Array.isArray(msg.results) ? msg.results : [] });
+    return false;
+  }
   if (msg?.type === "OVERLAY_TOGGLE_PAUSE") {
     sendResponse(togglePause());
     return false;
@@ -2091,6 +2112,10 @@ chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
    ═══════════════════════════════════════════════════════════════════════════ */
 let relayLoopRunning = false;
 let lastRelayTabId = null;
+function rememberRelayTab(id) {
+  lastRelayTabId = id || null;
+  chrome.storage.session?.set?.({ lastRelayTabId: lastRelayTabId || 0 }).catch?.(() => {});
+}
 let agateGroupId = null;
 const relayOverlayTimers = new Map();
 
@@ -2145,33 +2170,153 @@ async function resolveRelayTabId(requestedTabId) {
   if (requestedTabId !== undefined && requestedTabId !== null && Number(requestedTabId) > 0) {
     const t = await chrome.tabs.get(Number(requestedTabId)).catch(() => null);
     if (t?.id) {
-      lastRelayTabId = t.id;
+      rememberRelayTab(t.id);
       return t.id;
     }
     throw new Error(`Tab ${requestedTabId} not found`);
   }
-  const active = await getActiveTab();
-  if (active?.id) {
-    lastRelayTabId = active.id;
-    return active.id;
+  // "Current tab" means the tab the agent last worked in (e.g. one it opened in the background),
+  // never whatever the human happens to be looking at.
+  if (!lastRelayTabId) {
+    const saved = await chrome.storage.session?.get?.("lastRelayTabId").catch(() => null);
+    if (saved?.lastRelayTabId) lastRelayTabId = Number(saved.lastRelayTabId);
   }
-  // If browser window is unfocused/minimized while the user works in another app, reuse last pinned tab!
   if (lastRelayTabId) {
     const pinned = await chrome.tabs.get(lastRelayTabId).catch(() => null);
     if (pinned?.id) return pinned.id;
     lastRelayTabId = null;
   }
+  const active = await getActiveTab();
+  if (active?.id) {
+    rememberRelayTab(active.id);
+    return active.id;
+  }
   const all = await chrome.tabs.query({});
   const ownPrefix = chrome.runtime?.getURL?.("") || "";
   const usable = all.find((t) => t.id && (!ownPrefix || !t.url?.startsWith(ownPrefix)));
   if (usable?.id) {
-    lastRelayTabId = usable.id;
+    rememberRelayTab(usable.id);
     return usable.id;
   }
   throw new Error("No browser tab is open.");
 }
 
+/** Shrinks a captured screenshot to at most maxWidth CSS pixels wide (HiDPI captures are 2-3x larger). */
+async function downscaleDataUrl(dataUrl, maxWidth, format, quality) {
+  if (typeof OffscreenCanvas === "undefined" || typeof createImageBitmap !== "function") return dataUrl;
+  const blob = await (await fetch(dataUrl)).blob();
+  const bmp = await createImageBitmap(blob);
+  if (bmp.width <= maxWidth) {
+    bmp.close?.();
+    return dataUrl;
+  }
+  const w = maxWidth;
+  const h = Math.round((bmp.height * maxWidth) / bmp.width);
+  const canvas = new OffscreenCanvas(w, h);
+  canvas.getContext("2d").drawImage(bmp, 0, 0, w, h);
+  bmp.close?.();
+  const out = await canvas.convertToBlob({ type: format === "png" ? "image/png" : "image/jpeg", quality: (quality || 70) / 100 });
+  const buf = new Uint8Array(await out.arrayBuffer());
+  let bin = "";
+  for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
+  return `data:${out.type};base64,${btoa(bin)}`;
+}
+
+/** Open a tab even when the browser runs with no window (Edge startup boost, all windows closed). */
+async function createTabAnyWindow(url, active) {
+  try {
+    return await chrome.tabs.create({ url, active });
+  } catch (err) {
+    if (!/no current window|no window/i.test(err?.message || "")) throw err;
+    const win = await chrome.windows.create({ url, focused: Boolean(active) });
+    return win?.tabs?.[0] || null;
+  }
+}
+
+const PAGE_BLOCKED_RE = /did not respond|PAGE_BLOCKED|expired before the page|is frozen/i;
+
+/**
+ * Like sendTabMessage, but notices within ~2s when the page's main thread is frozen (a native
+ * dialog or a hung script): a cheap ping that the content script answers instantly stops answering.
+ */
+const batchProgress = new Map();
+
+function navigatedError(tabId, url) {
+  const err = new Error(`Tab ${tabId} navigated${url ? ` to ${url}` : ""}`);
+  err.code = "NAVIGATED";
+  err.url = url || "";
+  return err;
+}
+
+function sendTabMessageWatched(tabId, message, timeoutMs) {
+  return new Promise(async (resolve, reject) => {
+    const startUrl = (await chrome.tabs.get(tabId).catch(() => null))?.url || "";
+    let done = false;
+    const finish = (fn, v) => {
+      if (done) return;
+      done = true;
+      clearInterval(watch);
+      fn(v);
+    };
+    // A page that unloads (form submit, link) is a navigation, not a freeze.
+    const navigated = async () => {
+      const t = await chrome.tabs.get(tabId).catch(() => null);
+      // Only a different document counts: iframes and same-page loads also flip status to "loading".
+      const next = t?.pendingUrl || t?.url || "";
+      return t && next && next !== startUrl ? t : null;
+    };
+    sendTabMessage(tabId, message, timeoutMs).then(
+      (v) => finish(resolve, v),
+      async (e) => {
+        const t = await navigated();
+        finish(reject, t ? navigatedError(tabId, t.pendingUrl || t.url) : e);
+      },
+    );
+    let misses = 0;
+    const watch = setInterval(async () => {
+      const pong = await sendTabMessage(tabId, { type: "UA_PING" }, 600).catch(() => null);
+      misses = pong?.ok ? 0 : misses + 1;
+      if (misses < 2) return;
+      const t = await navigated();
+      finish(reject, t ? navigatedError(tabId, t.pendingUrl || t.url) : new Error(`Tab ${tabId} is frozen (no response to ping) during ${message?.type || "message"}`));
+    }, 900);
+  });
+}
+
+/**
+ * Runs one relay command. If a native JS dialog froze the page, report PAGE_BLOCKED with the tab's
+ * title: the bridge then presses the dialog's button through Windows UI Automation (no focus steal).
+ */
+async function handleRelayCommandSafe(command, args = {}) {
+  let res;
+  let blockedError = null;
+  try {
+    res = await handleRelayCommand(command, args);
+    if (res?.code === "PAGE_BLOCKED" || res?.code === "EXPIRED") blockedError = res.error || res.code;
+  } catch (err) {
+    if (!PAGE_BLOCKED_RE.test(err?.message || "")) throw err;
+    blockedError = err.message;
+  }
+  if (!blockedError) return res;
+  const tabId = Number(args.tabId) > 0 ? Number(args.tabId) : lastRelayTabId;
+  const tab = tabId ? await chrome.tabs.get(tabId).catch(() => null) : null;
+  return {
+    ok: false,
+    code: "PAGE_BLOCKED",
+    tabId,
+    tabTitle: tab?.title || "",
+    tabActive: Boolean(tab?.active),
+    accept: args.dialog === "accept",
+    error: `${blockedError} (the page is not responding; it may be busy or showing a dialog)`,
+  };
+}
+
 async function handleRelayCommand(command, args = {}) {
+  if (command === "ext.reload") {
+    // Dev convenience: pick up an edited unpacked build without touching edge://extensions.
+    setTimeout(() => chrome.runtime.reload(), 150);
+    return { ok: true, reloading: true, version: chrome.runtime.getManifest().version };
+  }
   if (command === "tabs.list") {
     const tabs = await chrome.tabs.query({});
     const ownPrefix = chrome.runtime?.getURL?.("") || "";
@@ -2193,10 +2338,10 @@ async function handleRelayCommand(command, args = {}) {
   if (command === "tabs.open") {
     const targetUrl = normalizeUrl(args.url);
     if (!targetUrl) return { ok: false, error: `Invalid URL: ${args.url}` };
-    const created = await chrome.tabs.create({ url: targetUrl, active: args.active !== false });
+    const created = await createTabAnyWindow(targetUrl, args.active !== false);
     if (!created?.id) return { ok: false, error: "Failed to open new tab" };
     await ensureAgateTabGroup(created.id).catch(() => {});
-    lastRelayTabId = created.id;
+    rememberRelayTab(created.id);
     await waitForTabReady(created.id, 12000, targetUrl).catch(() => {});
     const tab = await chrome.tabs.get(created.id).catch(() => created);
     const out = { ok: true, tabId: created.id, title: tab?.title || "", url: tab?.url || targetUrl };
@@ -2223,7 +2368,7 @@ async function handleRelayCommand(command, args = {}) {
     const id = Number(args.tabId);
     if (!id) return { ok: false, error: "Missing tabId" };
     const switched = await chrome.tabs.update(id, { active: true });
-    lastRelayTabId = id;
+    rememberRelayTab(id);
     // Never steal OS foreground focus from the user's current app unless explicitly requested!
     if (args.focus === true && typeof switched?.windowId === "number") {
       await chrome.windows.update(switched.windowId, { focused: true }).catch(() => {});
@@ -2243,7 +2388,7 @@ async function handleRelayCommand(command, args = {}) {
         args.urls.slice(0, 8).map(async (rawUrl) => {
           const u = normalizeUrl(rawUrl);
           if (!u) return null;
-          const created = await chrome.tabs.create({ url: u, active: false }).catch(() => null);
+          const created = await createTabAnyWindow(u, false).catch(() => null);
           if (!created?.id) return null;
           await ensureAgateTabGroup(created.id).catch(() => {});
           openedTempIds.push(created.id);
@@ -2328,15 +2473,26 @@ async function handleRelayCommand(command, args = {}) {
   if (command === "page.screenshot") {
     const tab = await chrome.tabs.get(tabId).catch(() => null);
     if (!tab) return { ok: false, error: `Tab ${tabId} not found` };
+    // captureVisibleTab only sees the active tab: show the agent's tab for one frame, then give the
+    // user's tab back immediately.
+    let restoreTabId = null;
     if (!tab.active) {
+      const [userTab] = await chrome.tabs.query({ active: true, windowId: tab.windowId }).catch(() => []);
+      restoreTabId = userTab?.id ?? null;
       await chrome.tabs.update(tabId, { active: true }).catch(() => {});
       await new Promise((r) => setTimeout(r, 120));
     }
     const format = args.format === "png" ? "png" : "jpeg";
-    const quality = format === "jpeg" ? Math.max(30, Math.min(95, Number(args.quality) || 75)) : undefined;
+    const quality = format === "jpeg" ? Math.max(30, Math.min(95, Number(args.quality) || 70)) : undefined;
     try {
-      const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, quality ? { format, quality } : { format });
-      const m = String(dataUrl || "").match(/^data:(image\/(?:png|jpeg));base64,(.+)$/);
+      let dataUrl;
+      try {
+        dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, quality ? { format, quality } : { format });
+      } finally {
+        if (restoreTabId) await chrome.tabs.update(restoreTabId, { active: true }).catch(() => {});
+      }
+      const shrunk = await downscaleDataUrl(dataUrl, 1280, format, quality).catch(() => null);
+      const m = String(shrunk || dataUrl || "").match(/^data:(image\/(?:png|jpeg));base64,(.+)$/);
       if (!m) return { ok: false, error: "Could not capture tab screenshot" };
       return { ok: true, tabId, mimeType: m[1], data: m[2], url: tab.url || "", title: tab.title || "" };
     } catch (err) {
@@ -2366,6 +2522,7 @@ async function handleRelayCommand(command, args = {}) {
   }
 
   const ready = await ensureContentScript(tabId);
+  if (ready.blocked) return { ok: false, code: "PAGE_BLOCKED", tabId, error: `Tab ${tabId} is not responding` };
   if (ready.restricted) {
     if (command === "page.observe") {
       const obs = await restrictedObservation(tabId);
@@ -2375,12 +2532,12 @@ async function handleRelayCommand(command, args = {}) {
   }
 
   if (command === "page.observe") {
-    const res = await sendTabMessage(tabId, { type: "UA_OBSERVE" }, 8000);
+    const res = await sendTabMessageWatched(tabId, { type: "UA_OBSERVE" }, 8000);
     return { ok: true, tabId, observation: res?.observation || null };
   }
 
   if (command === "page.read") {
-    const res = await sendTabMessage(tabId, { type: "UA_READ_PAGE" }, 8000);
+    const res = await sendTabMessageWatched(tabId, { type: "UA_READ_PAGE" }, 8000);
     return { ok: true, tabId, page: res?.page || null };
   }
 
@@ -2445,8 +2602,57 @@ async function handleRelayCommand(command, args = {}) {
   if (command === "page.batch") {
     if (args.showVisuals !== false) bumpRelayOverlay(tabId);
     const steps = Array.isArray(args.steps) ? args.steps : [];
-    const res = await sendTabMessage(tabId, { type: "UA_BATCH", steps }, 35000);
-    return { ...(res || { ok: false }), tabId };
+    const done = [];
+    const navigations = [];
+    let offset = 0;
+    let remaining = steps;
+    for (let hop = 0; hop < 5; hop++) {
+      batchProgress.delete(tabId);
+      try {
+        const res = await sendTabMessageWatched(tabId, { type: "UA_BATCH", steps: remaining, ...(args.dialog ? { dialog: args.dialog } : {}) }, 35000);
+        const shifted = (res?.results || []).map((r) => ({ ...r, step: (r.step || 0) + offset }));
+        return {
+          ...(res || { ok: false }),
+          ...(res?.failedStep ? { failedStep: res.failedStep + offset } : {}),
+          ...(res?.error && offset ? { error: String(res.error).replace(/^Step (\d+)/, (_, n) => `Step ${Number(n) + offset}`) } : {}),
+          completedSteps: done.length + (res?.completedSteps ?? shifted.filter((r) => r.ok).length),
+          results: [...done, ...shifted],
+          ...(navigations.length ? { navigations } : {}),
+          tabId,
+        };
+      } catch (err) {
+        if (err?.code !== "NAVIGATED") throw err;
+        // The step that was running caused the page to load: it succeeded. Continue with the rest on the new page.
+        const prog = batchProgress.get(tabId) || { started: 0, results: [] };
+        let idx = Math.max(0, prog.started);
+        for (const r of prog.results) done.push({ ...r, step: (r.step || 0) + offset });
+        const startedTool = String(remaining[idx]?.tool || "");
+        if (startedTool === "page.wait") {
+          idx -= 1; // a wait interrupted by the page load is re-run on the new page
+        } else {
+          done.push({ step: offset + idx + 1, tool: startedTool, ok: true, navigated: true });
+        }
+        await waitForTabReady(tabId, 15000).catch(() => {});
+        const tab = await chrome.tabs.get(tabId).catch(() => null);
+        navigations.push({ afterStep: offset + Math.max(idx, 0) + (idx >= 0 ? 1 : 0), url: tab?.url || err.url });
+        remaining = remaining.slice(idx + 1);
+        offset += idx + 1;
+        const ready = await ensureContentScript(tabId).catch(() => ({ restricted: true }));
+        if (!remaining.length || ready.restricted) {
+          const obs = ready.restricted ? null : (await sendTabMessage(tabId, { type: "UA_OBSERVE" }, 5000).catch(() => null))?.observation;
+          return {
+            ok: remaining.length === 0,
+            completedSteps: done.length,
+            results: done,
+            navigations,
+            ...(remaining.length ? { failedStep: offset + 1, error: `Step ${offset + 1} could not run: the page navigated to a page Agate cannot script (${tab?.url || ""})` } : {}),
+            observation: obs,
+            tabId,
+          };
+        }
+      }
+    }
+    return { ok: false, error: "Too many navigations in one batch", results: done, navigations, tabId };
   }
 
   const domTools = new Set(["page.click", "page.type", "page.select", "page.upload", "page.dismissCookies", "page.press", "page.scroll", "page.clickAt", "page.typeAt"]);
@@ -2455,7 +2661,7 @@ async function handleRelayCommand(command, args = {}) {
     const cleanArgs = { ...args, fast: true };
     delete cleanArgs.tabId;
     delete cleanArgs.showVisuals;
-    const res = await sendTabMessage(tabId, { type: "UA_ACT", action: { tool: command, args: cleanArgs } }, 10000);
+    const res = await sendTabMessageWatched(tabId, { type: "UA_ACT", action: { tool: command, args: cleanArgs } }, 10000);
     // Auto post-action settle + compact fresh page state (avoids an extra snapshot turn!)
     let postState = null;
     if (res?.ok && args.includeState !== false) {
@@ -2501,6 +2707,33 @@ function scheduleRelayKeepalive() {
   }
 }
 
+async function runRelayItem(base, item) {
+  const budgetMs = Math.max(1000, Math.min(90000, Number(item.timeoutMs) || 20000) - 400);
+  let timer;
+  let result;
+  try {
+    result = await Promise.race([
+      handleRelayCommandSafe(item.command, item.args || {}),
+      new Promise((resolve) => {
+        timer = setTimeout(
+          () => resolve({ ok: false, code: "TIMEOUT", error: `${item.command} did not finish within ${budgetMs}ms and was abandoned (late page messages expire and never run).` }),
+          budgetMs,
+        );
+      }),
+    ]);
+  } catch (err) {
+    result = { ok: false, error: err?.message || String(err) };
+  } finally {
+    clearTimeout(timer);
+  }
+  await fetch(`${base}/relay/result`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ id: item.id, result }),
+    signal: AbortSignal.timeout(8000),
+  }).catch(() => {});
+}
+
 function ensureRelayLoop() {
   scheduleRelayKeepalive();
   if (relayLoopRunning) return;
@@ -2520,18 +2753,8 @@ function ensureRelayLoop() {
         backoffMs = 800;
         const item = data?.command;
         if (item && item.id && item.command) {
-          let result;
-          try {
-            result = await handleRelayCommand(item.command, item.args || {});
-          } catch (err) {
-            result = { ok: false, error: err?.message || String(err) };
-          }
-          await fetch(`${base}/relay/result`, {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({ id: item.id, result }),
-            signal: AbortSignal.timeout(8000),
-          }).catch(() => {});
+          // Never await here: one frozen page must not stop the relay from serving other commands.
+          void runRelayItem(base, item);
         }
       } catch {
         await new Promise((r) => setTimeout(r, backoffMs));

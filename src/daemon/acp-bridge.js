@@ -9,12 +9,12 @@ import { extractDocumentText, extractPdfText, isRichDocumentFile } from "../core
 import { fenceUntrustedContent, PROMPT_INJECTION_FENCE_RULE } from "../core/security.js";
 import { extractYouTubeVideoId, fetchYouTubeTranscript, findYouTubeUrlInText } from "../core/youtube.js";
 import { PersistentPowerShellWorker } from "../os/computer-use.js";
+import { dismissNativeBrowserDialog } from "../os/browser-dialog.js";
+import { recalledRelayBrowser, rememberRelayBrowser } from "../core/agate-browser.js";
 import { discoverProviders, getProviderSpec } from "./provider-registry.js";
 
-export const DEFAULT_ACP_BRIDGE_PORT = 49200;
-export const DEFAULT_ACP_BRIDGE_PROVIDER = "opencode";
-export const DEFAULT_ACP_BRIDGE_MODEL = "opencode/beam-free";
-export const DEFAULT_ACP_BRIDGE_EFFORT = "low";
+import { DEFAULT_ACP_BRIDGE_EFFORT, DEFAULT_ACP_BRIDGE_MODEL, DEFAULT_ACP_BRIDGE_PORT, DEFAULT_ACP_BRIDGE_PROVIDER } from "../core/defaults.js";
+export { DEFAULT_ACP_BRIDGE_EFFORT, DEFAULT_ACP_BRIDGE_MODEL, DEFAULT_ACP_BRIDGE_PORT, DEFAULT_ACP_BRIDGE_PROVIDER };
 
 export const EXTENSION_TOOLS_DOC = [
   '- page.click({ elementId }): Click element (button, link, radio, checkbox, option).',
@@ -392,6 +392,7 @@ export async function startAcpBridge({
   const relayClients = new Map();
   let relaySeq = 0;
   let lastRelaySeenMs = 0;
+  let lastRelayBrowser = recalledRelayBrowser();
   const RELAY_TTL_MS = 45000;
 
   function pruneRelayClients() {
@@ -435,23 +436,26 @@ export async function startAcpBridge({
     });
   }
 
-  function pickPollerIndex(preferredBrowser = "chrome") {
+  function pickPollerIndex(preferredBrowser = "chrome", strict = false) {
     if (!relayPollers.length) return -1;
     const pref = String(preferredBrowser || "chrome").toLowerCase();
     const matchIdx = relayPollers.findIndex((p) => p.browser === pref && !p.res.writableEnded && !p.res.destroyed);
-    if (matchIdx >= 0) return matchIdx;
+    if (matchIdx >= 0 || strict) return matchIdx;
     return relayPollers.findIndex((p) => !p.res.writableEnded && !p.res.destroyed);
   }
 
   function dispatchRelayQueue() {
-    while (relayQueue.length > 0 && relayPollers.length > 0) {
-      const item = relayQueue[0];
-      const idx = pickPollerIndex(item.preferredBrowser || "chrome");
-      if (idx < 0) break;
+    for (let qi = 0; qi < relayQueue.length && relayPollers.length > 0; ) {
+      const item = relayQueue[qi];
+      const idx = pickPollerIndex(item.preferredBrowser || "chrome", Boolean(item.strictBrowser));
+      if (idx < 0) {
+        qi++; // waits for its own browser; don't hold up the rest of the queue
+        continue;
+      }
       const [poller] = relayPollers.splice(idx, 1);
       clearTimeout(poller.timer);
       if (poller.res.writableEnded || poller.res.destroyed) continue;
-      relayQueue.shift();
+      relayQueue.splice(qi, 1);
       sendJson(poller.req, poller.res, 200, { ok: true, command: item });
     }
   }
@@ -461,6 +465,15 @@ export async function startAcpBridge({
       cachedProviders = await providersFactory({ probeModels, dynamicModelsByProvider });
     } else {
       cachedProviders = await discoverProviders({ probeModels, dynamicModelsByProvider });
+    }
+    // Never sit on a default model the provider doesn't actually offer: /health must report a model that works.
+    const info = cachedProviders.find((p) => p.id === activeProvider);
+    if (info?.modelsProbed && activeModel === DEFAULT_ACP_BRIDGE_MODEL && !info.models.some((m) => m.id === activeModel)) {
+      const pick = info.models.find((m) => /-free$/i.test(m.id)) || info.models[0];
+      if (pick?.id) {
+        logger?.warn?.(`[agate] default model ${activeModel} is not offered by ${activeProvider}; using ${pick.id}`);
+        activeModel = pick.id;
+      }
     }
     return cachedProviders;
   }
@@ -617,12 +630,17 @@ export async function startAcpBridge({
         /* default params */
       }
       relayClients.set(clientId, { browser, lastSeenMs: lastRelaySeenMs });
+      if (lastRelayBrowser !== browser) rememberRelayBrowser(browser);
+      lastRelayBrowser = browser;
       notifyRelayConnected();
       if (relayQueue.length > 0) {
-        const nextIdx = relayQueue.findIndex((it) => !it.preferredBrowser || it.preferredBrowser === browser);
-        const item = relayQueue.splice(nextIdx >= 0 ? nextIdx : 0, 1)[0];
-        sendJson(req, res, 200, { ok: true, command: item });
-        return;
+        let nextIdx = relayQueue.findIndex((it) => !it.preferredBrowser || it.preferredBrowser === browser);
+        if (nextIdx < 0) nextIdx = relayQueue.findIndex((it) => !it.strictBrowser);
+        if (nextIdx >= 0) {
+          const item = relayQueue.splice(nextIdx, 1)[0];
+          sendJson(req, res, 200, { ok: true, command: item });
+          return;
+        }
       }
       // Replace any stale poller from the exact same clientId so reconnects never leave duplicate zombie pollers
       for (let i = relayPollers.length - 1; i >= 0; i--) {
@@ -1047,12 +1065,21 @@ export async function startAcpBridge({
           return;
         }
         const waitConnectMs = Math.max(0, Math.min(12000, Number(body.waitConnectMs ?? 0)));
-        if (!isExtensionConnected()) {
-          const connected = await waitForExtensionConnection(waitConnectMs);
+        const strictBrowser = body.strictBrowser ? String(body.browser || "chrome").toLowerCase() : "";
+        const strictOk = () => !strictBrowser || connectedBrowsers().includes(strictBrowser);
+        if (!isExtensionConnected() || !strictOk()) {
+          let connected = await waitForExtensionConnection(waitConnectMs);
+          if (connected && !strictOk()) {
+            const t0 = Date.now();
+            while (!strictOk() && Date.now() - t0 < waitConnectMs) await new Promise((r) => setTimeout(r, 150));
+            connected = strictOk();
+          }
           if (!connected) {
             sendJson(req, res, 503, {
               ok: false,
               code: "EXTENSION_NOT_CONNECTED",
+              lastBrowser: lastRelayBrowser || null,
+              connectedBrowsers: connectedBrowsers(),
               error:
                 "Agate browser extension is not connected to the local relay. Open Google Chrome with the Agate extension loaded (or reload it in chrome://extensions).",
             });
@@ -1064,6 +1091,9 @@ export async function startAcpBridge({
         const resultPromise = new Promise((resolve, reject) => {
           const timer = setTimeout(() => {
             relayPending.delete(id);
+            // Never let a timed-out command be picked up later by a reconnecting extension.
+            const qi = relayQueue.findIndex((it) => it.id === id);
+            if (qi >= 0) relayQueue.splice(qi, 1);
             reject(new Error(`Agate extension timed out after ${timeoutMs}ms executing ${command}`));
           }, timeoutMs);
           relayPending.set(id, { resolve, reject, timer });
@@ -1072,12 +1102,29 @@ export async function startAcpBridge({
           id,
           command,
           preferredBrowser: String(body.browser || "chrome").toLowerCase(),
+          strictBrowser: Boolean(strictBrowser),
           args: body.args && typeof body.args === "object" ? body.args : {},
+          timeoutMs,
           createdAt: Date.now(),
         });
         dispatchRelayQueue();
         try {
-          const result = await resultPromise;
+          let result = await resultPromise;
+          // A native JS dialog froze the agent's tab: press its button through UIA (background, no focus).
+          if (result?.code === "PAGE_BLOCKED" && result.tabActive && result.tabTitle) {
+            const d = await dismissNativeBrowserDialog({ tabTitle: result.tabTitle, accept: Boolean(result.accept) });
+            if (d.handled) {
+              result = {
+                ok: false,
+                code: "DIALOG_ANSWERED",
+                tabId: result.tabId,
+                dialog: { type: d.type, message: d.message, result: d.result },
+                error:
+                  `A native ${d.type}${d.message ? ` ("${String(d.message).slice(0, 160)}")` : ""} froze the page and Agate ${d.result} it. ` +
+                  `${command} may have partly run - check the page, then continue${d.result === "dismissed" ? ' (pass dialog:"accept" to accept it)' : ""}.`,
+              };
+            }
+          }
           sendJson(req, res, 200, { ok: result?.ok !== false, id, command, result });
         } catch (err) {
           sendJson(req, res, 504, { ok: false, id, command, error: err.message });

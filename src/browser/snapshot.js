@@ -141,13 +141,14 @@ export function formatDesktopSnapshot(snapshot) {
       parts.push(`value=${quote(el.value, 60)}`);
     }
     if (el.enabled === false) parts.push("disabled");
-    if (Array.isArray(el.patterns) && el.patterns.length) {
-      parts.push(`patterns=[${el.patterns.join(",")}]`);
-    }
-    if (el.rect) {
-      parts.push(`rect=${el.rect.x},${el.rect.y},${el.rect.width}x${el.rect.height}`);
-    }
+    // Patterns and rects are for --json consumers; in text they only cost the agent tokens.
+    if (Array.isArray(el.patterns) && el.patterns.includes("Scroll")) parts.push("scrollable");
     lines.push(parts.join(" "));
+  }
+  const texts = Array.isArray(snapshot.texts) ? snapshot.texts : [];
+  if (texts.length) {
+    lines.push(`Text (${texts.length}):`);
+    for (const t of texts) lines.push(`- ${quote(t, 160)}`);
   }
   if (snapshot.truncated) {
     lines.push(`... ${snapshot.remainingCount || "more"} not shown (snapshot limit — pass --ref @dParent or higher --max-nodes)`);

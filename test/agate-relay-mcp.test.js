@@ -140,8 +140,8 @@ test("Agate MCP handler exposes browser_* and desktop_* tools and routes calls o
   try {
     const init = await mcp.handleRpc({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
     assert.equal(init.result.serverInfo.name, "agate");
-    assert.match(init.result.instructions, /Strictly BROWSER-ONLY/);
-    assert.match(init.result.instructions, /IF opening a URL/);
+    assert.match(init.result.instructions, /browser only, never the desktop/);
+    assert.match(init.result.instructions, /Read a page: browser_open/);
 
     const listed = await mcp.handleRpc({ jsonrpc: "2.0", id: 2, method: "tools/list" });
     assert.equal(listed.result.tools.length, AGATE_BROWSER_MCP_TOOLS.length);
@@ -198,7 +198,7 @@ test("Agate MCP handler exposes browser_* and desktop_* tools and routes calls o
         },
       },
     });
-    assert.match(batchCall.result.content[0].text, /"completedSteps":2/);
+    assert.match(batchCall.result.content[0].text, /"steps":"2\/2 ok"/);
     assert.match(batchCall.result.content[0].text, /\[NEW\] @e2/);
 
     const waitCall = await mcp.handleRpc({

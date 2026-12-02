@@ -269,42 +269,43 @@ export function createComputerUseTools({
             y: { type: "integer" },
           },
         },
-        handler: async ({ app = "", maxScrolls = 24, dy = 700, x, y } = {}) => {
+        handler: async ({ app = "", maxScrolls = 80, dy = 700, x, y } = {}) => {
           ensureWindows();
-          return worker.call("scrollCollect", { app, maxScrolls, dy, ...(x ? { x } : {}), ...(y ? { y } : {}) }, 45000);
+          return worker.call("scrollCollect", { app, maxScrolls, dy, ...(x ? { x } : {}), ...(y ? { y } : {}) }, 90000);
         },
       },
       {
         name: "os.clickRef",
         description:
-          "Invoke/toggle/select a desktop UI Automation element by @dN ref without hijacking the cursor (SendInput fallback, returns STALE_REF if stale).",
+          "Invoke/toggle/select/expand a desktop UI Automation element by @dN ref in the background. Restores minimized owners, returns STALE_REF for dead refs, and only uses real input (delivery auto = brief focus swap, handed back) when the point provably belongs to the target app.",
         permission: "os",
         input: {
           type: "object",
-          properties: { ref: { type: "string", minLength: 1 } },
+          properties: { ref: { type: "string", minLength: 1 }, delivery: { type: "string", enum: ["auto", "background", "foreground"] }, waitForWindow: { type: "boolean" } },
           required: ["ref"],
         },
-        handler: async ({ ref }) => {
+        handler: async ({ ref, delivery = "auto", waitForWindow = false }) => {
           ensureWindows();
-          return worker.call("clickRef", { ref });
+          return worker.call("clickRef", { ref, delivery, waitForWindow });
         },
       },
       {
         name: "os.fillRef",
         description:
-          "Set text on a desktop UI Automation element by @dN ref via ValuePattern (SendInput fallback, returns STALE_REF if stale).",
+          "Set text on a desktop UI Automation element by @dN ref in the background (ValuePattern with readback verdict, WM_SETTEXT for Win32 edits); returns STALE_REF for dead refs.",
         permission: "os",
         input: {
           type: "object",
           properties: {
             ref: { type: "string", minLength: 1 },
             text: { type: "string" },
+            delivery: { type: "string", enum: ["auto", "background", "foreground"] },
           },
           required: ["ref", "text"],
         },
-        handler: async ({ ref, text }) => {
+        handler: async ({ ref, text, delivery = "auto" }) => {
           ensureWindows();
-          return worker.call("fillRef", { ref, text });
+          return worker.call("fillRef", { ref, text, delivery });
         },
       },
       {
@@ -368,10 +369,11 @@ export function createComputerUseTools({
           type: "object",
           properties: {
             steps: { type: "array" },
+            delivery: { type: "string", enum: ["auto", "background", "foreground"] },
           },
           required: ["steps"],
         },
-        handler: async ({ steps }) => {
+        handler: async ({ steps, delivery = "auto" }) => {
           ensureWindows();
           const prepared = (Array.isArray(steps) ? steps : []).map((step) => {
             if (step?.op === "key" && typeof step.key === "string" && step.vk === undefined) {
@@ -380,7 +382,7 @@ export function createComputerUseTools({
             }
             return step;
           });
-          return worker.call("batch", { steps: prepared }, 30000);
+          return worker.call("batch", { steps: prepared, delivery }, 30000);
         },
       },
       {
@@ -463,12 +465,12 @@ export function createComputerUseTools({
         permission: "os",
         input: {
           type: "object",
-          properties: { text: { type: "string" } },
+          properties: { text: { type: "string" }, delivery: { type: "string", enum: ["auto", "background", "foreground"] } },
           required: ["text"],
         },
-        handler: async ({ text }) => {
+        handler: async ({ text, delivery = "auto" }) => {
           ensureWindows();
-          return worker.call("paste", { text });
+          return worker.call("paste", { text, delivery });
         },
       },
       {
@@ -525,12 +527,12 @@ export function createComputerUseTools({
         permission: "os",
         input: {
           type: "object",
-          properties: { text: { type: "string" } },
+          properties: { text: { type: "string" }, delivery: { type: "string", enum: ["auto", "background", "foreground"] } },
           required: ["text"],
         },
-        handler: async ({ text }) => {
+        handler: async ({ text, delivery = "auto" }) => {
           ensureWindows();
-          return worker.call("type", { text });
+          return worker.call("type", { text, delivery });
         },
       },
       {
@@ -539,13 +541,13 @@ export function createComputerUseTools({
         permission: "os",
         input: {
           type: "object",
-          properties: { key: { type: "string", minLength: 1 } },
+          properties: { key: { type: "string", minLength: 1 }, delivery: { type: "string", enum: ["auto", "background", "foreground"] } },
           required: ["key"],
         },
-        handler: async ({ key }) => {
+        handler: async ({ key, delivery = "auto" }) => {
           ensureWindows();
           const parsed = parseKeyChord(key);
-          return worker.call("key", parsed);
+          return worker.call("key", { ...parsed, delivery });
         },
       },
       {

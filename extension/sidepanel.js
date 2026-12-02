@@ -24,10 +24,10 @@
       name: "OpenCode",
       protocol: "acp",
       installed: true,
-      defaultModel: "opencode/beam-free",
+      defaultModel: "opencode/deepseek-v4.1-flash-free",
       models: [
-        { id: "opencode/beam-free", label: "beam-free", badge: "Free" },
-        { id: "opencode/tidepool-alpha-free", label: "tidepool-alpha-free", badge: "Free" },
+        { id: "opencode/deepseek-v4.1-flash-free", label: "deepseek-v4.1-flash-free", badge: "Free" },
+        { id: "opencode/flint-40b-free", label: "flint-40b-free", badge: "Free" },
       ],
       installHint: "npm i -g opencode-ai",
     },
@@ -182,7 +182,7 @@
     providers: FALLBACK_PROVIDERS,
     providersLoaded: false,
     provider: "opencode",
-    model: "opencode/beam-free",
+    model: "opencode/deepseek-v4.1-flash-free",
     effort: "low",
     effortLevels: DEFAULT_EFFORT_LEVELS.map((e) => ({ ...e })),
     effortSupported: true,
@@ -241,7 +241,7 @@
   }
 
   function shortModelName(model) {
-    const clean = String(model || "beam-free");
+    const clean = String(model || "deepseek-v4.1-flash-free");
     const providerInfo = state.providers.find((p) => p.id === state.provider);
     const match = providerInfo?.models?.find((m) => m.id === clean);
     if (match?.label) return match.label;
@@ -350,7 +350,7 @@
         { id: "high", label: "High" },
       ];
     }
-    if (/beam-free/i.test(m)) {
+    if (/deepseek-v4\.1-flash-free|beam-free/i.test(m)) {
       return [
         { id: "low", label: "Low" },
         { id: "medium", label: "Medium" },
@@ -1625,6 +1625,7 @@
       "model",
       "acpModel",
       "effort",
+      "effortDefaultV2",
       "customModels",
       "cachedProviders",
       "theme",
@@ -1661,8 +1662,19 @@
       state.model = codex?.defaultModel || "gpt-6.2-sol";
       await chrome.storage.local.set({ model: state.model });
     }
+    // beam-free / tidepool-alpha-free were retired upstream: never keep sending a dead model.
+    if (state.provider === "opencode" && /(?:^|\/)(beam-free|tidepool-alpha-free)$/i.test(state.model || "")) {
+      state.model = "opencode/deepseek-v4.1-flash-free";
+      await chrome.storage.local.set({ model: state.model });
+    }
     if (saved.effort) {
       state.effort = saved.effort;
+    }
+    // Browser tasks are short tool loops: low effort is faster and just as accurate. Reset an old
+    // high default once; any choice the user makes afterwards is kept.
+    if (!saved.effortDefaultV2) {
+      if (/^(high|xhigh|max)$/i.test(state.effort || "")) state.effort = "low";
+      await chrome.storage.local.set({ effort: state.effort, effortDefaultV2: true });
     }
     if (saved.customModels && typeof saved.customModels === "object") {
       state.customModels = saved.customModels;

@@ -7,6 +7,7 @@ import { CdpDriver, launchChrome } from "../browser/cdp-driver.js";
 import { extractDocumentText, isRichDocumentFile } from "../core/doc-extract.js";
 import { detectHandoffGate, fenceUntrustedContent, PROMPT_INJECTION_FENCE_RULE } from "../core/security.js";
 import { extractYouTubeVideoId, fetchYouTubeTranscript } from "../core/youtube.js";
+import { preferredAgateBrowser } from "../core/agate-browser.js";
 import { DEFAULT_ACP_BRIDGE_PORT, startAcpBridge } from "../daemon/acp-bridge.js";
 
 const MIME_BY_EXT = {
@@ -52,15 +53,16 @@ const PROTOCOL_VERSION = "2024-11-05";
  * and supports any user-specified Chromium browser (edge, brave, opera, vivaldi, etc.).
  */
 export const AGATE_MCP_INSTRUCTIONS = [
-  "Agate Browser MCP — Strictly BROWSER-ONLY (NEVER controls Windows desktop/OS). Chrome default (pass browser:\"edge\"|\"brave\"|\"opera\"|\"vivaldi\" only if asked). ZERO over-reasoning — call ONE tool immediately:",
-  "- IF opening a URL -> browser_open({ url, read: true }) or browser_open({ url, snapshot: true }) in 1 call.",
-  "- Read 2-8 URLs/tabs in parallel -> browser_read_batch({ urls|tabIds }) in 1 call.",
-  "- Click/type by label (no prior snapshot needed) -> browser_click({ target }) / browser_type({ target, text, submit }).",
-  "- Multi-step form/workflow -> ONE browser_batch({ steps: [...] }) call; attach local files with browser_upload({ filePath }). Map every relevant field accurately; never fabricate or skip required fields.",
-  "- Wait for UI/URL/text -> browser_wait({ text|selector|urlContains }) (never sleep loops).",
-  "- Trust ok:true + postState; skip redundant checks. On STALE_REF -> browser_snapshot({ full: true }) once.",
-  "- On HANDOFF REQUIRED (cloudflare/captcha/2fa/payment) -> STOP and ask the user.",
-  `- ${PROMPT_INJECTION_FENCE_RULE} Never hallucinate unobserved page data.`,
+  "Agate drives the user's real, logged-in browser (browser only, never the desktop). Pick the one obvious tool and call it; don't plan or re-check.",
+  "- Read a page: browser_open({ url, read: true }). Several pages: browser_read_batch({ urls }).",
+  "- Act: browser_click / browser_type by visible label (target); no snapshot needed first.",
+  "- Forms or 2+ steps: ONE browser_batch; add read:true when you need the result. Files: browser_upload({ filePath }). Fill every required field from the user's data; never invent values.",
+  "- Wait for something: browser_wait({ text|selector|urlContains }), never sleep.",
+  "- Results are verified: ok:true means it happened. Snapshot again only on STALE_REF or when you need refs.",
+  "- Screenshots only for visual questions; text tools are faster and exact.",
+  "- Confirm/prompt dialogs are dismissed and reported; pass dialog:\"accept\" only if the user wants that action.",
+  "- RELAY_DOWN: tell the user to open their browser, don't retry. HANDOFF REQUIRED (captcha/2FA/payment): stop and ask the user.",
+  `- ${PROMPT_INJECTION_FENCE_RULE} Never invent page data you did not read.`,
 ].join("\n");
 
 const LOCAL_APP_DATA = process.env.LOCALAPPDATA ?? "";
@@ -170,7 +172,9 @@ export async function callExtensionRelay(
     bridgeUrl = `http://127.0.0.1:${DEFAULT_ACP_BRIDGE_PORT}`,
     timeoutMs = 20000,
     browser = "chrome",
+    browserExplicit = true,
     autoLaunchBrowser = true,
+    returnFailures = false,
   } = {},
 ) {
   const base = String(bridgeUrl).replace(/\/+$/, "");
@@ -180,7 +184,7 @@ export async function callExtensionRelay(
     const res = await fetch(`${base}/relay/command`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ command, args, timeoutMs, browser: targetBrowser, waitConnectMs }),
+      body: JSON.stringify({ command, args, timeoutMs, browser: targetBrowser, strictBrowser: browserExplicit, waitConnectMs }),
       signal: AbortSignal.timeout(timeoutMs + waitConnectMs + 3000),
     });
     const data = await res.json().catch(() => null);
@@ -201,14 +205,20 @@ export async function callExtensionRelay(
   }
 
   if (resp.res.status === 503 && resp.data?.code === "EXTENSION_NOT_CONNECTED" && autoLaunchBrowser) {
-    const launched = tryAutoLaunchBrowser(targetBrowser);
-    if (launched) {
-      resp = await sendOnce(8000);
-    }
+    // Wake the browser that actually has the extension (the one that last connected), not a guess.
+    const launchTarget = browserExplicit ? targetBrowser : normalizeBrowserName(resp.data?.lastBrowser || preferredAgateBrowser(targetBrowser));
+    const launched = tryAutoLaunchBrowser(launchTarget);
+    resp = await sendOnce(launched ? 9000 : 3000);
   }
 
+  // Step-level failures (batch) carry their own diagnostics: hand them back instead of a bare error.
+  if (returnFailures && resp.res.ok && resp.data?.result && typeof resp.data.result === "object") return resp.data.result;
   if (!resp.res.ok || !resp.data?.ok) {
-    throw new Error(resp.data?.error || resp.data?.result?.error || `Relay error (HTTP ${resp.res.status})`);
+    const err = new Error(resp.data?.error || resp.data?.result?.error || `Relay error (HTTP ${resp.res.status})`);
+    err.code = resp.data?.code || resp.data?.result?.code || (resp.res.status === 504 ? "TIMEOUT" : undefined);
+    if (resp.data?.lastBrowser) err.lastBrowser = resp.data.lastBrowser;
+    if (Array.isArray(resp.data?.connectedBrowsers)) err.connectedBrowsers = resp.data.connectedBrowsers;
+    throw err;
   }
   return resp.data.result;
 }
@@ -249,276 +259,138 @@ export function formatSnapshotText(tabId, obs, { full = false } = {}) {
   return fenceUntrustedContent(body, `tab-${tabId}`);
 }
 
-const BROWSER_PROP = {
-  type: "string",
-  description: 'Target browser: "chrome" (default), "edge", "brave", "opera", "vivaldi". Omit to use Google Chrome.',
-};
+const BROWSER_PROP = { type: "string", description: "Only if the user names one." };
+const DIALOG_PROP = { type: "string", enum: ["dismiss", "accept"], description: "Answer for a JS confirm/prompt it opens (default dismiss)." };
+const TAB = { type: "integer" };
+const REF = { type: "string", description: "@eN" };
+const TARGET = { type: "string", description: "Visible label, instead of a ref" };
+const SNAP = { type: "boolean", description: "Also return the @eN snapshot." };
+const READ = { type: "boolean", description: "Also return the page text." };
+const ISOLATED = { type: "boolean", description: "Use a clean, logged-out test browser instead of the user's." };
 
 export const AGATE_MCP_TOOLS = [
-  {
-    name: "browser_tabs",
-    description: "List all open tabs in Google Chrome (or the specified browser) via Agate.",
-    inputSchema: {
-      type: "object",
-      properties: { browser: BROWSER_PROP },
-    },
-  },
+  { name: "browser_tabs", description: "List open tabs.", inputSchema: { type: "object", properties: { browser: BROWSER_PROP } } },
   {
     name: "browser_open",
-    description:
-      "Open a new browser tab at the given URL (including localhost dev servers) in Google Chrome by default or a specified browser. Pass snapshot:true or read:true to inspect the loaded page in ONE single call.",
+    description: "Open a URL in a new tab. Add read or snapshot to inspect it in the same call.",
     inputSchema: {
       type: "object",
-      properties: {
-        url: { type: "string", description: "URL to open (e.g. https://github.com or http://localhost:3000)" },
-        active: { type: "boolean", description: "Whether to focus the new tab (default true)" },
-        snapshot: { type: "boolean", description: "Also return @eN DOM snapshot in the same call (1-shot!)" },
-        read: { type: "boolean", description: "Also return full clean page text in the same call (1-shot!)" },
-        isolated: { type: "boolean", description: "Launch a clean isolated test window (great for localhost dev testing without touching personal tabs)" },
-        browser: BROWSER_PROP,
-      },
+      properties: { url: { type: "string" }, read: READ, snapshot: SNAP, active: { type: "boolean", description: "Show the tab (default true)." }, isolated: ISOLATED, browser: BROWSER_PROP },
       required: ["url"],
-    },
-  },
-  {
-    name: "browser_switch_tab",
-    description: "Activate an existing browser tab by tabId (stays quiet in the background unless focus:true is passed).",
-    inputSchema: {
-      type: "object",
-      properties: {
-        tabId: { type: "integer", description: "Tab ID from browser_tabs" },
-        focus: { type: "boolean", description: "Bring the browser window to foreground focus (default false so background work never steals focus)" },
-        browser: BROWSER_PROP,
-      },
-      required: ["tabId"],
-    },
-  },
-  {
-    name: "browser_close_tab",
-    description: "Close a browser tab by tabId.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        tabId: { type: "integer", description: "Tab ID to close" },
-        browser: BROWSER_PROP,
-      },
-      required: ["tabId"],
     },
   },
   {
     name: "browser_navigate",
-    description:
-      "Navigate the active (or specified tabId) tab to a URL. Pass snapshot:true or read:true to inspect the loaded page in ONE single call.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        url: { type: "string", description: "Target URL" },
-        tabId: { type: "integer", description: "Optional tabId (defaults to active tab)" },
-        snapshot: { type: "boolean", description: "Also return @eN DOM snapshot in the same call (1-shot!)" },
-        read: { type: "boolean", description: "Also return full clean page text in the same call (1-shot!)" },
-        isolated: { type: "boolean", description: "Launch a clean isolated test window (great for localhost dev testing without touching personal tabs)" },
-        browser: BROWSER_PROP,
-      },
-      required: ["url"],
-    },
+    description: "Load a URL in an existing tab.",
+    inputSchema: { type: "object", properties: { url: { type: "string" }, tabId: TAB, read: READ, snapshot: SNAP, isolated: ISOLATED, browser: BROWSER_PROP }, required: ["url"] },
   },
+  {
+    name: "browser_switch_tab",
+    description: "Make a tab the current one (never focuses the window unless focus:true).",
+    inputSchema: { type: "object", properties: { tabId: { type: "integer" }, focus: { type: "boolean" }, browser: BROWSER_PROP }, required: ["tabId"] },
+  },
+  { name: "browser_close_tab", description: "Close a tab.", inputSchema: { type: "object", properties: { tabId: { type: "integer" }, browser: BROWSER_PROP }, required: ["tabId"] } },
   {
     name: "browser_snapshot",
-    description:
-      "Capture a clean indexed DOM snapshot (@e1, @e2, ...) of visible interactive controls and page text on the active or specified tab (works on background tabs too!). Emits compact incremental diffs on repeat visits to the same URL unless full:true.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        tabId: { type: "integer", description: "Optional tabId (defaults to active tab)" },
-        full: { type: "boolean", description: "Return complete tree instead of incremental diff (default false)" },
-        browser: BROWSER_PROP,
-      },
-    },
+    description: "Interactive elements as @eN refs plus page text. Repeat calls return only what changed unless full:true.",
+    inputSchema: { type: "object", properties: { tabId: TAB, full: { type: "boolean" }, browser: BROWSER_PROP } },
   },
-  {
-    name: "browser_read",
-    description: "Read full structured text, headings, and selected text from the active or specified tab.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        tabId: { type: "integer", description: "Optional tabId (defaults to active tab)" },
-        browser: BROWSER_PROP,
-      },
-    },
-  },
+  { name: "browser_read", description: "Clean page text: use this to answer questions about a page.", inputSchema: { type: "object", properties: { tabId: TAB, browser: BROWSER_PROP } } },
   {
     name: "browser_read_batch",
-    description:
-      "Read up to 8 open tabs (or background-opened URLs) in PARALLEL in ONE single call — 4x-8x faster for cross-tab research and comparison.",
+    description: "Read up to 8 tabs or URLs in parallel.",
     inputSchema: {
       type: "object",
       properties: {
-        tabIds: { type: "array", items: { type: "integer" }, description: "Optional list of tabIds to read in parallel (defaults to up to 8 open non-internal tabs)" },
-        urls: { type: "array", items: { type: "string" }, description: "Optional list of up to 8 URLs to open quietly in the Agate tab group and read in parallel" },
-        maxCharsPerTab: { type: "integer", description: "Max characters per tab (default 2600)" },
-        closeOpened: { type: "boolean", description: "Close tabs opened via urls after reading (default false)" },
+        urls: { type: "array", items: { type: "string" } },
+        tabIds: { type: "array", items: { type: "integer" } },
+        maxCharsPerTab: { type: "integer", description: "Default 2600." },
+        closeOpened: { type: "boolean" },
         browser: BROWSER_PROP,
       },
     },
   },
   {
     name: "browser_click",
-    description:
-      "Click an element by @eN elementId OR refless semantic target label (e.g. \"Sign in\", \"Next\") — zero prior snapshot needed! Supports right/middle click, double-click, and modifiers. Auto-settles and returns fresh postState.",
+    description: "Click by ref or label. Returns the page state after the click.",
     inputSchema: {
       type: "object",
       properties: {
-        elementId: { type: "string", description: "Element ref like e3 or @e3 (optional if target is given)" },
-        target: { type: "string", description: "Refless visible label/text to click without a prior snapshot (e.g. \"Submit\")" },
-        button: { type: "string", enum: ["left", "right", "middle"], description: "Mouse button (default left)" },
-        clickCount: { type: "integer", description: "Click count: 1 (default) or 2 for double-click" },
-        modifiers: { type: "array", items: { type: "string" }, description: 'Optional modifier keys (e.g. ["Control"], ["Shift"])' },
-        tabId: { type: "integer", description: "Optional tabId (defaults to active tab)" },
+        elementId: REF,
+        target: TARGET,
+        button: { type: "string", enum: ["left", "right", "middle"] },
+        clickCount: { type: "integer" },
+        modifiers: { type: "array", items: { type: "string" } },
+        dialog: DIALOG_PROP,
+        tabId: TAB,
         browser: BROWSER_PROP,
       },
     },
   },
   {
     name: "browser_type",
-    description:
-      "Type text into an input/textarea/contenteditable by @eN elementId OR refless target label (e.g. \"Email\", \"Search\"). Auto-settles and returns fresh postState.",
+    description: "Replace the text of a field (input, textarea, rich editor) by ref or label.",
     inputSchema: {
       type: "object",
-      properties: {
-        elementId: { type: "string", description: "Element ref like e2 or @e2 (optional if target is given)" },
-        target: { type: "string", description: "Refless input label/placeholder (e.g. \"Email\")" },
-        text: { type: "string", description: "Text to enter" },
-        clear: { type: "boolean", description: "Clear existing value first (default true)" },
-        submit: { type: "boolean", description: "Press Enter/Submit after typing (default false)" },
-        tabId: { type: "integer", description: "Optional tabId (defaults to active tab)" },
-        browser: BROWSER_PROP,
-      },
+      properties: { elementId: REF, target: TARGET, text: { type: "string" }, submit: { type: "boolean", description: "Press Enter after." }, clear: { type: "boolean", description: "Default true." }, tabId: TAB, browser: BROWSER_PROP },
       required: ["text"],
     },
   },
   {
     name: "browser_select",
-    description: "Select an option in a <select> dropdown by @eN elementId or refless target label.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        elementId: { type: "string", description: "Element ref like e4 (optional if target is given)" },
-        target: { type: "string", description: "Refless select label" },
-        value: { type: "string", description: "Option value or visible label" },
-        tabId: { type: "integer", description: "Optional tabId" },
-        browser: BROWSER_PROP,
-      },
-      required: ["value"],
-    },
+    description: "Choose a dropdown option by value or visible label.",
+    inputSchema: { type: "object", properties: { elementId: REF, target: TARGET, value: { type: "string" }, tabId: TAB, browser: BROWSER_PROP }, required: ["value"] },
   },
   {
     name: "browser_upload",
-    description:
-      "Attach a local file (e.g. `.md`, `.log`, `.png`, `.pdf`) directly to a page's `<input type=\"file\">` without opening an OS file picker. Omit elementId/target to auto-select the page's file input.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        filePath: { type: "string", description: "Absolute or workspace path to the local file to attach" },
-        elementId: { type: "string", description: "Optional @eN ref of the <input type=\"file\"> or its dropzone label" },
-        target: { type: "string", description: "Optional refless label/text for the file input" },
-        append: { type: "boolean", description: "Append to already-attached files instead of replacing (default false)" },
-        tabId: { type: "integer", description: "Optional tabId (defaults to active tab)" },
-        browser: BROWSER_PROP,
-      },
-      required: ["filePath"],
-    },
+    description: "Attach a local file to the page's file input (no OS picker).",
+    inputSchema: { type: "object", properties: { filePath: { type: "string" }, elementId: REF, target: TARGET, append: { type: "boolean" }, tabId: TAB, browser: BROWSER_PROP }, required: ["filePath"] },
   },
   {
     name: "browser_batch",
     description:
-      "Execute multiple browser steps (click, fill/type, select, press, scroll, wait) in ONE single extension round-trip (5x faster for forms & multi-step workflows) and return the fresh post-batch snapshot.",
+      'Run several steps in one call; stops at the first failed step. Steps: {op:"fill",target,text} {op:"click",target} {op:"select",target,value} {op:"press",key} {op:"wait",text|selector|urlContains} {op:"upload",filePath}. Returns what changed, or the page text with read:true.',
     inputSchema: {
       type: "object",
-      properties: {
-        steps: {
-          type: "array",
-          description: "Ordered list of step objects (e.g. { op: \"fill\", target: \"Email\", text: \"...\" } or { tool: \"page.click\", args: { target: \"Submit\" } })",
-          items: { type: "object" },
-        },
-        tabId: { type: "integer", description: "Optional tabId (defaults to active tab)" },
-        browser: BROWSER_PROP,
-      },
+      properties: { steps: { type: "array", items: { type: "object" } }, read: READ, dialog: DIALOG_PROP, tabId: TAB, browser: BROWSER_PROP },
       required: ["steps"],
     },
   },
   {
     name: "browser_wait",
-    description:
-      "Deterministic event-driven wait (zero blind sleeps): waits via MutationObserver/tab events until text appears, selector exists, URL contains substring, or DOM settles, returning fresh state.",
+    description: "Wait until text appears, a selector matches, or the URL contains a string.",
     inputSchema: {
       type: "object",
-      properties: {
-        text: { type: "string", description: "Wait until this visible text appears on the page" },
-        selector: { type: "string", description: "Wait until this CSS selector matches" },
-        urlContains: { type: "string", description: "Wait until tab URL contains this substring" },
-        quietMs: { type: "integer", description: "DOM quiet settle window in ms (default 250)" },
-        timeoutMs: { type: "integer", description: "Max wait timeout in ms (default 8000)" },
-        tabId: { type: "integer", description: "Optional tabId" },
-        browser: BROWSER_PROP,
-      },
+      properties: { text: { type: "string" }, selector: { type: "string" }, urlContains: { type: "string" }, timeoutMs: { type: "integer", description: "Default 8000." }, tabId: TAB, browser: BROWSER_PROP },
     },
   },
-  {
-    name: "browser_press",
-    description: "Press a keyboard key on the page (Enter, Escape, Tab, ArrowDown, etc.).",
-    inputSchema: {
-      type: "object",
-      properties: {
-        key: { type: "string", description: "Key name" },
-        tabId: { type: "integer", description: "Optional tabId" },
-        browser: BROWSER_PROP,
-      },
-      required: ["key"],
-    },
-  },
+  { name: "browser_press", description: "Press a key (Enter, Escape, Tab, ArrowDown...).", inputSchema: { type: "object", properties: { key: { type: "string" }, tabId: TAB, browser: BROWSER_PROP }, required: ["key"] } },
   {
     name: "browser_scroll",
-    description: "Scroll the page viewport vertically or horizontally.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        dy: { type: "number", description: "Vertical pixels (positive = down, negative = up)" },
-        dx: { type: "number", description: "Horizontal pixels (default 0)" },
-        tabId: { type: "integer", description: "Optional tabId" },
-        browser: BROWSER_PROP,
-      },
-    },
+    description: "Scroll the page by pixels (dy positive = down).",
+    inputSchema: { type: "object", properties: { dy: { type: "number" }, dx: { type: "number" }, tabId: TAB, browser: BROWSER_PROP } },
   },
   {
     name: "browser_click_at",
-    description: "Click at viewport (x, y) coordinates (fallback for canvas or custom controls).",
-    inputSchema: {
-      type: "object",
-      properties: {
-        x: { type: "number" },
-        y: { type: "number" },
-        tabId: { type: "integer" },
-        browser: BROWSER_PROP,
-      },
-      required: ["x", "y"],
-    },
+    description: "Click viewport coordinates. Only for canvas or controls with no ref.",
+    inputSchema: { type: "object", properties: { x: { type: "number" }, y: { type: "number" }, tabId: TAB, browser: BROWSER_PROP }, required: ["x", "y"] },
   },
   {
     name: "browser_screenshot",
-    description: "Capture a live screenshot of the browser tab viewport. Pass ifChanged:true to skip redundant image tokens when the viewport is visually unchanged.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        tabId: { type: "integer", description: "Optional tabId (defaults to active tab)" },
-        format: { type: "string", enum: ["jpeg", "png"], description: "Image format (default jpeg)" },
-        ifChanged: { type: "boolean", description: "Return { unchanged: true } without image payload if identical to previous capture on this tab" },
-        browser: BROWSER_PROP,
-      },
-    },
+    description: "Image of the tab. Only when layout or visuals matter; prefer browser_read or browser_snapshot.",
+    inputSchema: { type: "object", properties: { tabId: TAB, format: { type: "string", enum: ["jpeg", "png"] }, browser: BROWSER_PROP } },
   },
 ];
 
 export const AGATE_BROWSER_MCP_TOOLS = AGATE_MCP_TOOLS;
+
+/** Transcript for YouTube pages, fetched server-side so it works for background tabs too. */
+async function youTubeBlock(url, maxChars = 14000) {
+  if (!extractYouTubeVideoId(url)) return "";
+  const yt = await fetchYouTubeTranscript(url, { maxChars }).catch(() => null);
+  if (!yt?.ok || !yt.transcript) return "";
+  return `\n\nYouTube Transcript (${yt.durationText || ""}${yt.captionLang ? `, ${yt.captionLang}` : ""}):\n${yt.transcript}`;
+}
 
 function stripAt(id) {
   return String(id ?? "").trim().replace(/^@/, "");
@@ -896,7 +768,7 @@ export function createAgateMcpHandler({
         prevSigById.set(el.id, sig);
       }
     }
-    lastSnapshotsByTab.set(tabId, { url: obs.url, elements: obs.elements || [] });
+    lastSnapshotsByTab.set(tabId, { url: obs.url, elements: obs.elements || [], text: String(obs.text || "") });
 
     if (prev && prev.url === obs.url && prevSigById.size > 0) {
       const changed = [];
@@ -904,6 +776,10 @@ export function createAgateMcpHandler({
         const sig = `${el.tag}|${el.role}|${el.label || el.text}|${el.value ?? ""}|${el.checked ?? ""}`;
         if (!prevSigById.has(el.id)) changed.push({ el, tag: "NEW" });
         else if (prevSigById.get(el.id) !== sig) changed.push({ el, tag: "CHANGED" });
+      }
+      const textChanged = prev.text !== undefined && prev.text !== String(obs.text || "");
+      if (changed.length === 0 && !textChanged) {
+        return `Tab #${tabId}: no visible change (${obs.elements?.length || 0} controls; refs unchanged).`;
       }
       if (changed.length > 0 && changed.length < Math.max(8, Math.floor((obs.elements?.length || 0) * 0.55))) {
         const lines = changed.slice(0, 60).map(({ el, tag }) => {
@@ -931,14 +807,24 @@ export function createAgateMcpHandler({
     if (args.isolated || (cdpDriver && cdpBrowserName === targetBrowser)) {
       return executeViaCdpFallback(name, args, targetBrowser);
     }
-    const relayOpts = { bridgeUrl, browser: targetBrowser, autoLaunchBrowser: false };
+    // No browser named -> use whichever browser has the Agate extension connected (bridge routes it).
+    const browserExplicit = Boolean(String(args.browser || "").trim());
+    const relayOpts = { bridgeUrl, browser: targetBrowser, browserExplicit, autoLaunchBrowser: cdpFallbackEnabled };
     try {
       return await executeViaRelay(name, args, relayOpts);
     } catch (err) {
-      // If no Agate extension is currently attached to the relay, automatically launch the requested
-      // browser (Google Chrome by default!) via direct CDP with in-tab Agate overlay ONLY (never OS desktop!).
-      if (cdpFallbackEnabled && /not connected|Cannot reach Agate bridge|EXTENSION_NOT_CONNECTED/i.test(err?.message || "")) {
-        return executeViaCdpFallback(name, args, targetBrowser);
+      // Never silently switch to a clean, logged-out temporary browser: the agent would act on the
+      // wrong profile. Say exactly what is wrong and how to get the isolated browser on purpose.
+      if (err?.code === "EXTENSION_NOT_CONNECTED" || /not connected|Cannot reach Agate bridge/i.test(err?.message || "")) {
+        const which = browserExplicit ? targetBrowser : err?.lastBrowser || preferredAgateBrowser(targetBrowser);
+        const others = (err?.connectedBrowsers || []).filter((b) => b !== which);
+        const e = new Error(
+          `RELAY_DOWN: the Agate extension is not connected in ${which}. Open ${which} with the Agate extension enabled and retry` +
+            (others.length ? ` (it IS connected in ${others.join(", ")}: omit browser to use that).` : ".") +
+            ` For a clean, logged-out test browser instead, pass isolated:true.`,
+        );
+        e.code = "RELAY_DOWN";
+        throw e;
       }
       throw err;
     }
@@ -960,7 +846,8 @@ export function createAgateMcpHandler({
         relayOpts,
       );
       if (res.page) {
-        return { content: [{ type: "text", text: `Opened tab #${res.tabId}: ${res.page.title}\n${res.page.url}\n\n${res.page.text || ""}` }] };
+        const yt = await youTubeBlock(res.page.url);
+        return { content: [{ type: "text", text: fenceUntrustedContent(`Opened tab #${res.tabId}: ${res.page.title}\n${res.page.url}\n\n${res.page.text || ""}${yt}`, "read") }] };
       }
       if (res.observation) {
         return { content: [{ type: "text", text: formatDiffOrFullSnapshot(res.tabId, res.observation, true) }] };
@@ -982,7 +869,8 @@ export function createAgateMcpHandler({
         relayOpts,
       );
       if (res.page) {
-        return { content: [{ type: "text", text: `Navigated tab #${res.tabId}: ${res.page.title}\n${res.page.url}\n\n${res.page.text || ""}` }] };
+        const yt = await youTubeBlock(res.page.url);
+        return { content: [{ type: "text", text: fenceUntrustedContent(`Navigated tab #${res.tabId}: ${res.page.title}\n${res.page.url}\n\n${res.page.text || ""}${yt}`, "read") }] };
       }
       if (res.observation) {
         return { content: [{ type: "text", text: formatDiffOrFullSnapshot(res.tabId, res.observation, true) }] };
@@ -1017,13 +905,7 @@ export function createAgateMcpHandler({
           /* keep existing page text */
         }
       }
-      let ytBlock = "";
-      if (extractYouTubeVideoId(page.url)) {
-        const yt = await fetchYouTubeTranscript(page.url, { maxChars: 14000 }).catch(() => null);
-        if (yt?.ok && yt.transcript) {
-          ytBlock = `\n\nYouTube Transcript (${yt.durationText || ""}${yt.captionLang ? `, ${yt.captionLang}` : ""}):\n${yt.transcript}`;
-        }
-      }
+      const ytBlock = await youTubeBlock(page.url);
       const out = [`Title: ${page.title || ""}`, `URL: ${page.url || ""}`, ...(pdfHeader ? [pdfHeader] : []), "", bodyText + ytBlock].join("\n");
       return { content: [{ type: "text", text: fenceUntrustedContent(out, "read") }] };
     }
@@ -1038,8 +920,12 @@ export function createAgateMcpHandler({
         },
         { ...relayOpts, timeoutMs: 35000 },
       );
-      const blocks = (res.pages || []).map(
-        (p) => `--- Tab #${p.tabId}: ${p.title || "(untitled)"} (${p.url || ""}) ---\n${p.error ? `Error: ${p.error}` : p.text || "(empty)"}`,
+      const perTab = Number(args.maxCharsPerTab) || 2600;
+      const blocks = await Promise.all(
+        (res.pages || []).map(async (p) => {
+          const yt = p.error ? "" : await youTubeBlock(p.url, Math.max(1500, perTab * 2));
+          return `--- Tab #${p.tabId}: ${p.title || "(untitled)"} (${p.url || ""}) ---\n${p.error ? `Error: ${p.error}` : p.text || "(empty)"}${yt}`;
+        }),
       );
       return { content: [{ type: "text", text: fenceUntrustedContent(blocks.join("\n\n"), "read-batch") }] };
     }
@@ -1052,6 +938,7 @@ export function createAgateMcpHandler({
           ...(args.button ? { button: String(args.button) } : {}),
           ...(args.clickCount ? { clickCount: Number(args.clickCount) } : {}),
           ...(Array.isArray(args.modifiers) ? { modifiers: args.modifiers } : {}),
+          ...(args.dialog ? { dialog: String(args.dialog) } : {}),
           tabId: args.tabId,
         },
         relayOpts,
@@ -1158,10 +1045,33 @@ export function createAgateMcpHandler({
             }),
           )
         : [];
-      const res = await relayCaller("page.batch", { steps, tabId: args.tabId }, { ...relayOpts, timeoutMs: 40000 });
-      const snap = res.observation ? `\n\n${formatDiffOrFullSnapshot(res.tabId, res.observation, false)}` : "";
-      const summary = { ok: res.ok, tabId: res.tabId, completedSteps: res.completedSteps, failedStep: res.failedStep, results: res.results };
-      return { content: [{ type: "text", text: JSON.stringify(summary) + snap }] };
+      const res = await relayCaller(
+        "page.batch",
+        { steps, tabId: args.tabId, ...(args.dialog ? { dialog: String(args.dialog) } : {}) },
+        { ...relayOpts, timeoutMs: 40000, returnFailures: true },
+      );
+      let snap = "";
+      if (args.read && res.ok !== false) {
+        const r = await relayCaller("page.read", { tabId: res.tabId }, relayOpts).catch(() => null);
+        if (r?.page) snap = `\n\n${fenceUntrustedContent(`Title: ${r.page.title || ""}\nURL: ${r.page.url || ""}\n\n${r.page.text || ""}`, "read")}`;
+      }
+      if (!snap && res.observation) snap = `\n\n${formatDiffOrFullSnapshot(res.tabId, res.observation, false)}`;
+      const results = Array.isArray(res.results) ? res.results : [];
+      const dialogs = results.flatMap((r) => r.dialogs || []);
+      const summary = {
+        ok: res.ok,
+        tabId: res.tabId,
+        steps: `${res.completedSteps ?? results.filter((r) => r.ok).length}/${steps.length} ok`,
+        ...(res.failedStep ? { failedStep: res.failedStep } : {}),
+        ...(res.error ? { error: res.error, code: res.code } : {}),
+        ...(res.navigations?.length ? { navigations: res.navigations } : {}),
+        ...(dialogs.length ? { dialogs } : {}),
+        // Per-step details only matter when something failed or was not verified.
+        ...(res.ok === false || results.some((r) => r.verdict && r.verdict !== "confirmed")
+          ? { results: results.map(({ step, tool, ok, verdict, error, code }) => ({ step, tool, ok, ...(verdict ? { verdict } : {}), ...(error ? { error } : {}), ...(code ? { code } : {}) })) }
+          : {}),
+      };
+      return { content: [{ type: "text", text: JSON.stringify(summary) + snap }], ...(res.ok === false ? { isError: true } : {}) };
     }
     if (name === "browser_wait") {
       const res = await relayCaller(
@@ -1208,10 +1118,11 @@ export function createAgateMcpHandler({
       if (res.data) {
         const digest = createHash("sha256").update(res.data).digest("hex");
         const key = `tab:${res.tabId ?? args.tabId ?? "active"}`;
-        const unchanged = Boolean(args.ifChanged) && lastShotHashByTab.get(key) === digest;
+        // Identical pixels to the last capture: skip the image entirely (saves ~1k+ tokens).
+        const unchanged = args.ifChanged !== false && lastShotHashByTab.get(key) === digest;
         lastShotHashByTab.set(key, digest);
         if (unchanged) {
-          return { content: [{ type: "text", text: JSON.stringify({ ok: true, unchanged: true, tabId: res.tabId }) }] };
+          return { content: [{ type: "text", text: `Tab #${res.tabId}: unchanged since the last screenshot.` }] };
         }
         return {
           content: [

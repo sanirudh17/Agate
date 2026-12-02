@@ -3,21 +3,25 @@ import { realpathSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { listAdapters } from "./adapters/index.js";
-import { DEFAULT_REAL_MODEL } from "./brains/index.js";
-import { CdpDriver, launchChrome, resolveChromePath } from "./browser/cdp-driver.js";
 import { parseBatchInput } from "./core/batch-parser.js";
+import { DEFAULT_ACP_BRIDGE_MODEL, DEFAULT_ACP_BRIDGE_PORT, DEFAULT_REAL_MODEL } from "./core/defaults.js";
 import { callSessionDaemon } from "./daemon/session-daemon.js";
-import {
-  DEFAULT_ACP_BRIDGE_MODEL,
-  DEFAULT_ACP_BRIDGE_PORT,
-  startAcpBridge,
-} from "./daemon/acp-bridge.js";
-import { startDemoServer } from "./demo/server.js";
-import { runSmokeSuite } from "./demo/smoke.js";
-import { createAgent } from "./factory.js";
-import { extractDocumentText } from "./core/doc-extract.js";
-import { callExtensionRelay, inferMimeType, startMcpServer } from "./mcp/server.js";
+
+// Heavy modules load only for the commands that use them: `agate os ...` and `agate ext ...` start
+// without paying for the bridge, MCP server, demo server or brains.
+const lazy = (path) => {
+  let p;
+  return () => (p ??= import(path));
+};
+const loadCdp = lazy("./browser/cdp-driver.js");
+const loadBridge = lazy("./daemon/acp-bridge.js");
+const loadMcp = lazy("./mcp/server.js");
+const loadFactory = lazy("./factory.js");
+const loadAdapters = lazy("./adapters/index.js");
+const loadDemoServer = lazy("./demo/server.js");
+const loadSmoke = lazy("./demo/smoke.js");
+const loadDocExtract = lazy("./core/doc-extract.js");
+const callExtensionRelay = async (...a) => (await loadMcp()).callExtensionRelay(...a);
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const SKILL_PATH = join(REPO_ROOT, "skill", "SKILL.md");
@@ -84,7 +88,7 @@ Common Options:
   --session <name>       Persistent session name (default: default)
   --brain <kind>         acp (default) | anthropic | gemini | decision (add-on) | mock
   --addon <name>         Optional add-on: decision (System-1 gemini-decision-1 front-end + core System-2 fallback)
-  --model <id>           Model id (default for acp: ${DEFAULT_REAL_MODEL}; fast free: opencode/beam-free)
+  --model <id>           Model id (default for acp: ${DEFAULT_REAL_MODEL}; fast free: opencode/flint-40b-free)
   --no-batch             Disable batched actions (1 action per step)
   --vision               Attach viewport JPEG screenshot on every decide() step
   --headed               Show browser window (default: headless)
@@ -157,20 +161,20 @@ export function parseArgs(argv) {
 
 async function connectBrowser(args) {
   if (args.attach) {
-    const driver = await CdpDriver.connect(Number(args.attach));
+    const driver = await (await loadCdp()).CdpDriver.connect(Number(args.attach));
     return { driver, chrome: null, mode: `attached port ${args.attach}`, launchMs: 0 };
   }
-  const chromePath = resolveChromePath(args.chrome);
+  const chromePath = (await loadCdp()).resolveChromePath(args.chrome);
   if (!chromePath) {
     throw new Error("No Chrome/Edge found. Pass --chrome <path>, set CHROME_PATH, or use --attach <port>.");
   }
   const t0 = performance.now();
-  const chrome = await launchChrome({
+  const chrome = await (await loadCdp()).launchChrome({
     chromePath,
     headless: !args.headed,
     incognito: Boolean(args.incognito),
   });
-  const driver = await CdpDriver.connect(chrome.wsUrl);
+  const driver = await (await loadCdp()).CdpDriver.connect(chrome.wsUrl);
   return {
     driver,
     chrome,
@@ -265,7 +269,7 @@ async function executeRun(args, { url, task, server = null }) {
   const outDir = resolve(args.out ?? "out");
 
   const { driver, chrome, mode, launchMs } = await connectBrowser(args);
-  const agent = createAgent({
+  const agent = (await loadFactory()).createAgent({
     product,
     brain: brainKind,
     addon: args.addon ?? null,
@@ -327,7 +331,7 @@ async function commandAsk(args) {
   if (!args.url) throw new Error('The "ask" command requires --url <url>');
   const question = args.question ?? "What is on this page?";
   const { driver, chrome } = await connectBrowser(args);
-  const agent = createAgent({
+  const agent = (await loadFactory()).createAgent({
     product: args.product ?? "trycua",
     brain: args.brain ?? "acp",
     model: args.model,
@@ -558,6 +562,7 @@ async function commandDaemon(command, args) {
     const payload = {
       sub,
       allowOsInput: Boolean(args["allow-os-input"]),
+      delivery: args.foreground ? "foreground" : args["background-only"] || args.background ? "background" : "auto",
       ...(wantSnap
         ? {
             afterSnapshot: {
@@ -644,7 +649,7 @@ async function commandDaemon(command, args) {
       payload.sub = "scroll-collect";
       payload.args = {
         app: args.app ?? args._[2] ?? "",
-        maxScrolls: Number(args["max-scrolls"] ?? 24),
+        ...(args["max-scrolls"] ? { maxScrolls: Number(args["max-scrolls"]) } : {}),
         dy: Number(args.dy ?? 700),
         ...(args.x ? { x: Number(args.x) } : {}),
         ...(args.y ? { y: Number(args.y) } : {}),
@@ -684,14 +689,39 @@ async function commandDaemon(command, args) {
       }
     }
     if ((sub === "snapshot" || wantSnap) && !args.json && res.text) {
+      const summary = summarizeOsAction(res);
+      if (summary) console.log(summary);
       console.log(res.text);
       if (args.close) console.log(`[Session "${session}" closed]`);
-      return 0;
+      return res.ok === false ? 1 : 0;
+    }
+    if (res?.ok === false) {
+      console.log(JSON.stringify(res, null, 2));
+      return 1;
     }
   }
 
   console.log(JSON.stringify(res, null, 2));
   return 0;
+}
+
+/** One line that tells the agent what the action actually did, so a readback never hides a failure. */
+export function summarizeOsAction(res) {
+  if (!res || typeof res !== "object") return "";
+  const steps = Array.isArray(res.results) ? res.results : res.mode || res.code ? [res] : [];
+  if (!steps.length) return "";
+  const okCount = steps.filter((r) => r && r.ok !== false).length;
+  const modes = [...new Set(steps.filter((r) => r?.ok !== false && r?.mode).map((r) => r.mode))].join(",");
+  const total = res.total ?? steps.length;
+  const extras = [res.foregroundRestored ? "foreground handed back" : "", steps.some((r) => r?.restored) ? "restored minimized window" : ""]
+    .filter(Boolean)
+    .join("; ");
+  if (res.ok === false) {
+    const bad = steps.find((r) => r?.ok === false) ?? res;
+    const at = res.failedStep ? `step ${res.failedStep}/${total}` : "action";
+    return `Action FAILED at ${at}: ${bad.error || bad.code || "unknown error"}`;
+  }
+  return `Action ok: ${okCount}/${total}${modes ? ` (${modes})` : ""}${extras ? ` | ${extras}` : ""}`;
 }
 
 const COMMAND_ALIASES = {
@@ -811,7 +841,7 @@ async function commandExt(args) {
       {
         ...targetPayload,
         fileName: basename(absPath),
-        mimeType: inferMimeType(absPath),
+        mimeType: (await loadMcp()).inferMimeType(absPath),
         base64: buf.toString("base64"),
         append: Boolean(args.append),
         tabId,
@@ -893,9 +923,9 @@ async function main() {
     if (!filePath) throw new Error("Usage: agate read-doc <path-to-pdf-or-docx> [--max-chars 16000] [--json]");
     const absPath = resolve(filePath);
     const buf = await readFile(absPath);
-    const res = extractDocumentText(buf, {
+    const res = (await loadDocExtract()).extractDocumentText(buf, {
       fileName: basename(absPath),
-      mimeType: inferMimeType(absPath),
+      mimeType: (await loadMcp()).inferMimeType(absPath),
       maxChars: Number(args["max-chars"] || 16000),
     });
     if (args.json) {
@@ -909,14 +939,14 @@ async function main() {
   }
   if (command === "mcp") {
     const bridgeUrl = args["bridge-url"] || `http://127.0.0.1:${args.port ?? DEFAULT_ACP_BRIDGE_PORT}`;
-    await startMcpServer({ bridgeUrl });
+    await (await loadMcp()).startMcpServer({ bridgeUrl });
     return 0;
   }
   if (command === "ext") {
     return commandExt(args);
   }
   if (command === "adapters") {
-    for (const info of listAdapters()) {
+    for (const info of (await loadAdapters()).listAdapters()) {
       console.log(`- ${info.id} [${info.status}] — ${info.name}`);
       console.log(`    control:    ${info.controlPath}`);
       console.log(`    perception: ${info.perceptionPath}`);
@@ -926,11 +956,11 @@ async function main() {
     return 0;
   }
   if (command === "smoke") {
-    await runSmokeSuite({ headed: Boolean(args.headed) });
+    await (await loadSmoke()).runSmokeSuite({ headed: Boolean(args.headed) });
     return 0;
   }
   if (command === "serve") {
-    const server = await startDemoServer({ port: Number(args.port ?? 4173) });
+    const server = await (await loadDemoServer()).startDemoServer({ port: Number(args.port ?? 4173) });
     console.log(`Demo page: ${server.url}`);
     await new Promise((done) => process.on("SIGINT", done));
     await server.close();
@@ -948,7 +978,7 @@ async function main() {
       console.error("[bridge] Handled async rejection (bridge staying online):", err?.message || err);
     });
     console.log(`Starting Agate bridge on http://127.0.0.1:${port}...`);
-    const bridge = await startAcpBridge({
+    const bridge = await (await loadBridge()).startAcpBridge({
       port,
       provider,
       model,
@@ -971,7 +1001,7 @@ async function main() {
     return 0;
   }
   if (command === "demo") {
-    const server = args.url ? null : await startDemoServer({ port: Number(args.port ?? 0) });
+    const server = args.url ? null : await (await loadDemoServer()).startDemoServer({ port: Number(args.port ?? 0) });
     return executeRun(args, {
       url: args.url ?? server.url,
       task: args.task ?? "Fill in the signup form and submit it",

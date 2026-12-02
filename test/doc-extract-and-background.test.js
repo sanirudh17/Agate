@@ -247,7 +247,7 @@ test("Agate MCP supports PDF/DOCX upload previews, conditional screenshots (ifCh
       params: { name: "browser_screenshot", arguments: { tabId: 5, ifChanged: true } },
     });
     assert.equal(shot2.result.content.length, 1);
-    assert.equal(JSON.parse(shot2.result.content[0].text).unchanged, true);
+    assert.match(shot2.result.content[0].text, /unchanged since the last screenshot/);
 
     shotData = Buffer.from("frame-2-changed").toString("base64");
     const shot3 = await mcp.handleRpc({

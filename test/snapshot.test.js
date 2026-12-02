@@ -62,8 +62,11 @@ test("formatDesktopSnapshot emits compact agent-desktop style @dN UIA lines", ()
         rect: { x: 10, y: 50, width: 600, height: 400 },
       },
     ],
+    texts: ["Ln 1, Col 6"],
   });
 
   assert.match(text, /Window: Untitled - Notepad \(gen=2, total=1\)/);
-  assert.match(text, /- Edit "Text Editor" \[@d1\] id="15" value="hello" patterns=\[Value\]/);
+  assert.match(text, /- Edit "Text Editor" \[@d1\] id="15" value="hello"$/m);
+  assert.doesNotMatch(text, /rect=|patterns=/);
+  assert.match(text, /Text \(1\):\n- "Ln 1, Col 6"/);
 });

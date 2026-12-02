@@ -5,7 +5,7 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 
-$nativeDll = Join-Path $env:TEMP "universal-cua-native-v23.dll"
+$nativeDll = Join-Path $env:TEMP "universal-cua-native-v25.dll"
 $nativeCs = @"
 using System;
 using System.Collections.Generic;
@@ -466,6 +466,97 @@ public class UniversalNativeInput {
     SetWindowPos(hWnd, IntPtr.Zero, x, y, width, height, 0x0004); // SWP_NOZORDER
     return hWnd.ToInt64();
   }
+
+  // ---- Safe action primitives (v24): liveness, hit-testing, background text, foreground swap ----
+  [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(POINT p);
+  [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr hWnd, uint flags);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SendMessageTimeoutW")]
+  private static extern IntPtr SendMessageTimeoutText(IntPtr hWnd, uint msg, IntPtr wParam, string lParam, uint flags, uint timeout, out IntPtr result);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SendMessageTimeoutW")]
+  private static extern IntPtr SendMessageTimeoutBuf(IntPtr hWnd, uint msg, IntPtr wParam, StringBuilder lParam, uint flags, uint timeout, out IntPtr result);
+  [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+  public static IntPtr RootOf(IntPtr hWnd) {
+    if (hWnd == IntPtr.Zero) return IntPtr.Zero;
+    IntPtr r = GetAncestor(hWnd, 2); // GA_ROOT
+    return r == IntPtr.Zero ? hWnd : r;
+  }
+
+  public static uint PidOf(IntPtr hWnd) {
+    uint pid = 0;
+    if (hWnd != IntPtr.Zero) GetWindowThreadProcessId(hWnd, out pid);
+    return pid;
+  }
+
+  public static uint ForegroundPid() { return PidOf(GetForegroundWindow()); }
+
+  // A point is safe to click physically only if it lies on the virtual screen and the topmost
+  // window under it belongs to the target process — never the user's other apps or the desktop.
+  public static bool PointHitsProcess(int x, int y, uint pid) {
+    Rectangle vs = SystemInformation.VirtualScreen;
+    if (x < vs.Left || y < vs.Top || x >= vs.Right || y >= vs.Bottom) return false;
+    POINT p; p.X = x; p.Y = y;
+    IntPtr h = WindowFromPoint(p);
+    if (h == IntPtr.Zero) return false;
+    return PidOf(h) == pid || PidOf(RootOf(h)) == pid;
+  }
+
+  // Background text entry straight into a Win32 edit control (no focus, no keyboard).
+  public static bool SetTextBackground(IntPtr hWnd, string text) {
+    IntPtr res;
+    return SendMessageTimeoutText(hWnd, 0x000C, IntPtr.Zero, text ?? "", 0x0002, 1500, out res) != IntPtr.Zero; // WM_SETTEXT
+  }
+
+  public static string GetTextBackground(IntPtr hWnd) {
+    var sb = new StringBuilder(4096);
+    IntPtr res;
+    SendMessageTimeoutBuf(hWnd, 0x000D, new IntPtr(sb.Capacity), sb, 0x0002, 1500, out res); // WM_GETTEXT
+    return sb.ToString();
+  }
+
+  public static void PostChars(IntPtr hWnd, string text) {
+    foreach (char c in text ?? "") {
+      if (c == '\r') continue;
+      PostMessage(hWnd, 0x0102, new IntPtr(c == '\n' ? 13 : (int)c), IntPtr.Zero); // WM_CHAR
+    }
+  }
+
+  // Briefly bring a window forward for input that has no background path, then hand the
+  // foreground (and the user's cursor) back. Returns the previous foreground window.
+  public static IntPtr BeginForegroundSwap(IntPtr target, out POINT cursor) {
+    GetCursorPos(out cursor);
+    IntPtr prev = GetForegroundWindow();
+    if (target != IntPtr.Zero && RootOf(prev) != RootOf(target)) FocusHwnd(target);
+    return prev;
+  }
+
+  public static void EndForegroundSwap(IntPtr prev, POINT cursor) {
+    SetCursorPos(cursor.X, cursor.Y);
+    if (prev != IntPtr.Zero && IsWindow(prev) && RootOf(GetForegroundWindow()) != RootOf(prev)) {
+      bool wasMin = IsIconic(prev);
+      FocusHwnd(prev);
+      if (wasMin) ShowWindow(prev, 6); // keep it minimized if it was
+    }
+  }
+
+  // Hand the foreground back if a background action made the target app raise itself.
+  [DllImport("user32.dll")] private static extern void SwitchToThisWindow(IntPtr hWnd, bool fAltTab);
+
+  // Returns true only when the user's window really is in front again.
+  public static bool RestoreForegroundIfStolen(IntPtr prev, uint targetPid) {
+    if (prev == IntPtr.Zero || !IsWindow(prev)) return false;
+    IntPtr now = GetForegroundWindow();
+    if (RootOf(now) == RootOf(prev)) return false;
+    if (targetPid != 0 && PidOf(now) != targetPid) return false;
+    FocusHwnd(prev);
+    if (RootOf(GetForegroundWindow()) == RootOf(prev)) return true;
+    SwitchToThisWindow(RootOf(prev), true);
+    Thread.Sleep(15);
+    return RootOf(GetForegroundWindow()) == RootOf(prev);
+  }
+
+  public static bool IsForeground(IntPtr h) { return h != IntPtr.Zero && RootOf(GetForegroundWindow()) == RootOf(h); }
 }
 
 public class UniversalDesktopOverlayForm : Form {
@@ -997,6 +1088,9 @@ if (Test-Path $nativeDll) {
 [UniversalNativeInput]::EnableDpiAwareness()
 
 $script:uiaMap = @{}
+$script:uiaRefHwnd = @{}
+$script:lastTargetHwnd = 0
+$script:pendingForeground = $null
 $script:uiaGen = 0
 $script:prevSnapshotByWindow = @{}
 
@@ -1015,6 +1109,16 @@ function Resolve-KnownExecutable([string]$name) {
 
 function Get-UiaTargetWindow([string]$appFilter) {
   $root = [System.Windows.Automation.AutomationElement]::RootElement
+  # "@last" = the window the previous snapshot/action targeted, so post-action readback
+  # (--query/--snap) never silently reads whatever app happens to be in front.
+  if ($appFilter -eq "@last") {
+    $lh = [IntPtr][long]$script:lastTargetHwnd
+    if ($lh -ne [IntPtr]::Zero -and [UniversalNativeInput]::IsWindow($lh)) {
+      if ([UniversalNativeInput]::IsIconic($lh)) { [void][UniversalNativeInput]::RestoreBackgroundWindow($lh) }
+      try { return [System.Windows.Automation.AutomationElement]::FromHandle($lh) } catch {}
+    }
+    $appFilter = ""
+  }
   if ([string]::IsNullOrWhiteSpace($appFilter)) {
     $fg = [UniversalNativeInput]::GetForegroundWindow()
     if ($fg -ne [IntPtr]::Zero) {
@@ -1098,7 +1202,16 @@ function Take-UiaSnapshot([string]$appFilter, [int]$maxDepth, [int]$maxNodes, [s
     return @{ ok = $false; error = "No window matching '$appFilter'. Available: $($avail -join ' | ')"; code = "WINDOW_NOT_FOUND"; availableWindows = $avail }
   }
   $script:uiaGen += 1
-  if ([string]::IsNullOrWhiteSpace($rootRef)) { $script:uiaMap = @{} }
+  # Remember which top-level window owns every ref so actions can check liveness, restore
+  # minimized windows and pin readback to the same window.
+  $targetHwnd = 0
+  if (-not [string]::IsNullOrWhiteSpace($rootRef) -and $script:uiaRefHwnd.ContainsKey($rk)) {
+    $targetHwnd = [long]$script:uiaRefHwnd[$rk]
+  } else {
+    try { $targetHwnd = [long][UniversalNativeInput]::RootOf([IntPtr]$target.Current.NativeWindowHandle) } catch {}
+  }
+  if ($targetHwnd -ne 0) { $script:lastTargetHwnd = $targetHwnd }
+  if ([string]::IsNullOrWhiteSpace($rootRef)) { $script:uiaMap = @{}; $script:uiaRefHwnd = @{} }
   $isChromiumWin = $false
   try {
     $th = [IntPtr]$target.Current.NativeWindowHandle
@@ -1131,6 +1244,8 @@ function Take-UiaSnapshot([string]$appFilter, [int]$maxDepth, [int]$maxNodes, [s
   $cr.Add([System.Windows.Automation.ValuePattern]::ValueProperty)
 
   $queue = New-Object System.Collections.Queue
+  $staticTexts = New-Object System.Collections.ArrayList
+  $seenTexts = @{}
   $scope = $cr.Activate()
   try {
     $cachedRoot = $target.GetUpdatedCache($cr)
@@ -1181,6 +1296,7 @@ function Take-UiaSnapshot([string]$appFilter, [int]$maxDepth, [int]$maxNodes, [s
           $idx += 1
           $ref = "@d$idx"
           $script:uiaMap[$ref] = $node
+          $script:uiaRefHwnd[$ref] = $targetHwnd
           $r = $c.BoundingRectangle
           $rect = $null
           if (-not [double]::IsInfinity($r.Left) -and -not [double]::IsNaN($r.Left)) {
@@ -1197,6 +1313,13 @@ function Take-UiaSnapshot([string]$appFilter, [int]$maxDepth, [int]$maxNodes, [s
             patterns = $patterns
             rect = $rect
           })
+        } elseif ($role -eq "Text" -and -not $c.IsOffscreen -and $staticTexts.Count -lt 40) {
+          # Labels, results and status lines: the agent must be able to read them, not just click.
+          $tn = ([string]$c.Name).Trim()
+          if ($tn.Length -gt 0 -and -not $seenTexts.ContainsKey($tn)) {
+            $seenTexts[$tn] = $true
+            [void]$staticTexts.Add($(if ($tn.Length -gt 200) { $tn.Substring(0, 200) + "…" } else { $tn }))
+          }
         }
 
         # agent-desktop Web Wrapper depth-skipping: anonymous Chromium/Electron Group/Custom/Pane containers
@@ -1288,8 +1411,249 @@ function Take-UiaSnapshot([string]$appFilter, [int]$maxDepth, [int]$maxNodes, [s
     truncated = ($queue.Count -gt 0)
     remainingCount = $queue.Count
     elements = $filtered
+    texts = $(
+      # Skip text that merely repeats a control's own name (list rows, button captions).
+      $ctlNames = @{}; foreach ($el in $allElements) { if ($el.name) { $ctlNames[[string]$el.name] = $true } }
+      $tx = @($staticTexts | Where-Object { -not $ctlNames.ContainsKey($_) })
+      if ([string]::IsNullOrWhiteSpace($query)) { $tx } else { @($tx | Where-Object { $_.IndexOf($query, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 }) }
+    )
     diff = $diffInfo
   }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Safe ref actions. Every clickRef/fillRef (single or batched) goes through these:
+#   1. the ref must still exist and its window must still be alive        -> else STALE_REF
+#   2. a minimized owner window is restored silently behind the user's app
+#   3. background UIA patterns first (Invoke/Toggle/Select/Expand, Value, WM_SETTEXT/WM_CHAR)
+#   4. physical input only as a last resort, and only when the click point provably belongs to the
+#      target process; delivery "auto" swaps the foreground briefly and hands it (and the cursor)
+#      back, "background" refuses with BACKGROUND_UNAVAILABLE instead.
+# Nothing here ever reports ok:true for input that went somewhere else.
+# ---------------------------------------------------------------------------------------------
+# Read-only probe for wait conditions: finds text without touching the @dN ref map, so a wait
+# inside a batch never renumbers the refs that later steps use.
+function Find-UiaText([string]$appFilter, [string]$needle) {
+  $win = Get-UiaTargetWindow $appFilter
+  if ($null -eq $win) { return $null }
+  $q = $needle.Trim()
+  $cr = New-Object System.Windows.Automation.CacheRequest
+  $cr.Add([System.Windows.Automation.AutomationElement]::NameProperty)
+  $cr.Add([System.Windows.Automation.AutomationElement]::IsEnabledProperty)
+  $cr.Add([System.Windows.Automation.AutomationElement]::ControlTypeProperty)
+  $cr.AutomationElementMode = [System.Windows.Automation.AutomationElementMode]::None
+  $scope = $cr.Activate()
+  try {
+    $all = $win.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+    foreach ($e in $all) {
+      $n = [string]$e.Cached.Name
+      if ($n -and $n.IndexOf($q, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+        return @{ name = $n; enabled = [bool]$e.Cached.IsEnabled; role = ($e.Cached.ControlType.ProgrammaticName -replace '^ControlType\.', '') }
+      }
+    }
+  } catch {} finally { $scope.Dispose() }
+  return $null
+}
+
+function Wait-UiaCondition([string]$appFilter, [string]$wantText, [string]$wantEnabled, [string]$wantWinTitle, [int]$timeoutMs) {
+  $sw = [System.Diagnostics.Stopwatch]::StartNew()
+  while ($sw.ElapsedMilliseconds -lt $timeoutMs) {
+    if (-not [string]::IsNullOrWhiteSpace($wantWinTitle)) {
+      $wins = @([UniversalNativeInput]::ListWindows() | Where-Object { $_.title.IndexOf($wantWinTitle, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 })
+      if ($wins.Count -gt 0) { return @{ ok = $true; condition = "windowTitle"; windows = $wins; waitedMs = [int]$sw.ElapsedMilliseconds } }
+    } else {
+      $needle = if (-not [string]::IsNullOrWhiteSpace($wantEnabled)) { $wantEnabled } else { $wantText }
+      $hit = Find-UiaText $appFilter $needle
+      if ($null -ne $hit -and ([string]::IsNullOrWhiteSpace($wantEnabled) -or $hit.enabled)) {
+        return @{ ok = $true; condition = $(if ($wantEnabled) { "enabled" } else { "text" }); matched = $hit; waitedMs = [int]$sw.ElapsedMilliseconds }
+      }
+    }
+    Start-Sleep -Milliseconds 100
+  }
+  $what = if ($wantWinTitle) { "window '$wantWinTitle'" } elseif ($wantEnabled) { "'$wantEnabled' to be enabled" } else { "text '$wantText'" }
+  return @{ ok = $false; code = "WAIT_TIMEOUT"; error = "Timed out after $($timeoutMs)ms waiting for $what"; waitedMs = [int]$sw.ElapsedMilliseconds }
+}
+
+function Get-RefTarget([string]$ref) {
+  $r = if ($ref.StartsWith("@")) { $ref } else { "@$ref" }
+  $el = $script:uiaMap[$r]
+  if ($null -eq $el) {
+    return @{ ok = $false; ref = $r; code = "STALE_REF"; error = "STALE_REF: Desktop ref $r not found - take a fresh os.snapshot" }
+  }
+  $hwnd = [IntPtr]::Zero
+  if ($script:uiaRefHwnd.ContainsKey($r)) { $hwnd = [IntPtr][long]$script:uiaRefHwnd[$r] }
+  if ($hwnd -ne [IntPtr]::Zero -and -not [UniversalNativeInput]::IsWindow($hwnd)) {
+    return @{ ok = $false; ref = $r; code = "STALE_REF"; error = "STALE_REF: the window that owned $r was closed - take a fresh os.snapshot" }
+  }
+  $restored = $false
+  if ($hwnd -ne [IntPtr]::Zero -and [UniversalNativeInput]::IsIconic($hwnd)) {
+    $restored = [UniversalNativeInput]::RestoreBackgroundWindow($hwnd)
+  }
+  $pid0 = 0
+  try {
+    $pid0 = [uint32]$el.Current.ProcessId
+    $null = $el.Current.BoundingRectangle
+  } catch {
+    return @{ ok = $false; ref = $r; code = "STALE_REF"; error = "STALE_REF: Desktop ref $r is no longer available - take a fresh os.snapshot" }
+  }
+  if ($pid0 -ne 0 -and -not (Get-Process -Id $pid0 -ErrorAction SilentlyContinue)) {
+    return @{ ok = $false; ref = $r; code = "STALE_REF"; error = "STALE_REF: the app that owned $r has exited - take a fresh os.snapshot" }
+  }
+  if ($hwnd -ne [IntPtr]::Zero) { $script:lastTargetHwnd = [long]$hwnd }
+  return @{ ok = $true; ref = $r; el = $el; hwnd = $hwnd; pid = $pid0; restored = $restored }
+}
+
+function Get-RefCenter($el) {
+  try {
+    $r = $el.Current.BoundingRectangle
+    if ([double]::IsInfinity($r.Left) -or [double]::IsNaN($r.Left) -or $r.Width -le 0 -or $r.Height -le 0 -or $r.Left -lt -10000) { return $null }
+    return @([int][Math]::Round($r.Left + $r.Width / 2), [int][Math]::Round($r.Top + $r.Height / 2))
+  } catch { return $null }
+}
+
+function Invoke-Physical($t, [string]$delivery, [scriptblock]$action) {
+  # Runs $action (which sends real input) only when it can provably reach the target.
+  if ($delivery -eq "background") {
+    return @{ ok = $false; ref = $t.ref; code = "BACKGROUND_UNAVAILABLE"; error = "BACKGROUND_UNAVAILABLE: $($t.ref) has no UI Automation action; retry with --foreground to allow a brief focus swap" }
+  }
+  $cursor = New-Object UniversalNativeInput+POINT
+  $prev = [UniversalNativeInput]::BeginForegroundSwap($t.hwnd, [ref]$cursor)
+  try {
+    Start-Sleep -Milliseconds 30
+    return (& $action)
+  } finally {
+    if ($delivery -ne "foreground") { [UniversalNativeInput]::EndForegroundSwap($prev, $cursor) }
+  }
+}
+
+function Invoke-RefClick([string]$ref, [string]$delivery = "auto", [bool]$fast = $false) {
+  $t = Get-RefTarget $ref
+  if (-not $t.ok) { return $t }
+  $el = $t.el
+  $center = Get-RefCenter $el
+  if ($null -ne $center) {
+    try {
+      if ($fast) { [UniversalDesktopOverlay]::GlideFast($center[0], $center[1], $true) }
+      else { [UniversalDesktopOverlay]::GlideTo($center[0], $center[1], $true) }
+    } catch {}
+  }
+  try {
+    $p = $null
+    if ($el.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$p)) { $p.Invoke(); return @{ ok = $true; ref = $t.ref; mode = "uia-invoke"; restored = $t.restored } }
+    if ($el.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$p)) { $p.Toggle(); return @{ ok = $true; ref = $t.ref; mode = "uia-toggle"; state = [string]$p.Current.ToggleState; restored = $t.restored } }
+    if ($el.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$p)) { $p.Select(); return @{ ok = $true; ref = $t.ref; mode = "uia-select"; restored = $t.restored } }
+    if ($el.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$p)) {
+      $st = $p.Current.ExpandCollapseState
+      if ($st -eq [System.Windows.Automation.ExpandCollapseState]::Expanded) { $p.Collapse(); $m = "uia-collapse" } else { $p.Expand(); $m = "uia-expand" }
+      return @{ ok = $true; ref = $t.ref; mode = $m; restored = $t.restored }
+    }
+  } catch [System.Windows.Automation.ElementNotAvailableException] {
+    return @{ ok = $false; ref = $t.ref; code = "STALE_REF"; error = "STALE_REF: Desktop ref $($t.ref) is no longer available - take a fresh os.snapshot" }
+  } catch [System.InvalidOperationException] {
+    return @{ ok = $false; ref = $t.ref; code = "NOT_ENABLED"; error = "NOT_ENABLED: $($t.ref) refused the action (disabled or read-only)" }
+  }
+  if ($null -eq $center) {
+    return @{ ok = $false; ref = $t.ref; code = "NOT_INTERACTABLE"; error = "NOT_INTERACTABLE: $($t.ref) has no UI Automation action and no on-screen position" }
+  }
+  return Invoke-Physical $t $delivery {
+    $c = Get-RefCenter $el
+    if ($null -eq $c) { return @{ ok = $false; ref = $t.ref; code = "NOT_INTERACTABLE"; error = "NOT_INTERACTABLE: $($t.ref) is off-screen" } }
+    if (-not [UniversalNativeInput]::PointHitsProcess($c[0], $c[1], [uint32]$t.pid)) {
+      return @{ ok = $false; ref = $t.ref; code = "OCCLUDED"; error = "OCCLUDED: another window covers $($t.ref) at ($($c[0]),$($c[1])); nothing was clicked" }
+    }
+    [UniversalNativeInput]::Click($c[0], $c[1], 0x0002, 0x0004, 1)
+    return @{ ok = $true; ref = $t.ref; mode = "sendinput"; x = $c[0]; y = $c[1]; restored = $t.restored }
+  }
+}
+
+function Invoke-RefFill([string]$ref, [string]$text, [string]$delivery = "auto") {
+  $t = Get-RefTarget $ref
+  if (-not $t.ok) { return $t }
+  $el = $t.el
+  $text = [string]$text
+  try {
+    $role = ($el.Current.ControlType.ProgrammaticName -replace '^ControlType\.', '')
+    if ($role -eq "ComboBox") {
+      $cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, $text)
+      $item = $el.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
+      $sel = $null
+      if ($null -ne $item -and $item.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$sel)) {
+        $sel.Select()
+        return @{ ok = $true; ref = $t.ref; selected = $text; mode = "uia-combobox-select"; verdict = "confirmed" }
+      }
+    }
+    $p = $null
+    if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$p) -and -not $p.Current.IsReadOnly) {
+      $p.SetValue($text)
+      $back = ""
+      try { $back = [string]$p.Current.Value } catch {}
+      $verdict = if ($back -eq $text) { "confirmed" } elseif ($back.Replace("`r", "") -eq $text.Replace("`r", "")) { "confirmed" } else { "unverified" }
+      return @{ ok = $true; ref = $t.ref; typed = $text.Length; mode = "uia-value"; verdict = $verdict; restored = $t.restored }
+    }
+    $nh = [IntPtr]$el.Current.NativeWindowHandle
+    if ($nh -ne [IntPtr]::Zero) {
+      $cls = [UniversalNativeInput]::GetClassNameSafe($nh)
+      if ($cls -match '^(Edit|RichEdit\w*|RICHEDIT\w*|WindowsForms10\.EDIT.*)$') {
+        if ([UniversalNativeInput]::SetTextBackground($nh, $text)) {
+          $back = [UniversalNativeInput]::GetTextBackground($nh)
+          return @{ ok = $true; ref = $t.ref; typed = $text.Length; mode = "win32-settext"; verdict = $(if ($back -eq $text) { "confirmed" } else { "unverified" }) }
+        }
+      }
+    }
+  } catch [System.Windows.Automation.ElementNotAvailableException] {
+    return @{ ok = $false; ref = $t.ref; code = "STALE_REF"; error = "STALE_REF: Desktop ref $($t.ref) is no longer available - take a fresh os.snapshot" }
+  } catch [System.InvalidOperationException] {
+    return @{ ok = $false; ref = $t.ref; code = "NOT_ENABLED"; error = "NOT_ENABLED: $($t.ref) is read-only or disabled" }
+  }
+  return Invoke-Physical $t $delivery {
+    try { $el.SetFocus() } catch {}
+    Start-Sleep -Milliseconds 25
+    $hasFocus = $false
+    try { $hasFocus = [bool]$el.Current.HasKeyboardFocus } catch {}
+    if (-not $hasFocus -and [UniversalNativeInput]::ForegroundPid() -ne [uint32]$t.pid) {
+      return @{ ok = $false; ref = $t.ref; code = "NOT_FOCUSABLE"; error = "NOT_FOCUSABLE: could not focus $($t.ref); nothing was typed" }
+    }
+    [UniversalNativeInput]::TypeUnicode($text)
+    return @{ ok = $true; ref = $t.ref; typed = $text.Length; mode = "sendinput"; verdict = "unverified"; restored = $t.restored }
+  }
+}
+
+function Use-TargetKeyboard([string]$delivery, [scriptblock]$action) {
+  # Keyboard input goes to the agent's target window (last snapshot/focus/launch), never to
+  # whatever app the user happens to be typing in. Already in front -> send directly.
+  $th = [IntPtr][long]$script:lastTargetHwnd
+  if ($th -eq [IntPtr]::Zero -or -not [UniversalNativeInput]::IsWindow($th)) { return (& $action) }
+  $fgRoot = [UniversalNativeInput]::RootOf([UniversalNativeInput]::GetForegroundWindow())
+  if ($fgRoot -eq [UniversalNativeInput]::RootOf($th)) { return (& $action) }
+  if ($delivery -eq "background") {
+    return @{ ok = $false; code = "BACKGROUND_UNAVAILABLE"; error = "BACKGROUND_UNAVAILABLE: keyboard input needs the target window in front; retry with --foreground" }
+  }
+  $cursor = New-Object UniversalNativeInput+POINT
+  $prev = [UniversalNativeInput]::BeginForegroundSwap($th, [ref]$cursor)
+  try {
+    Start-Sleep -Milliseconds 40
+    $r = (& $action)
+    if ($r -is [hashtable]) { $r.foregroundSwap = $true }
+    return $r
+  } finally {
+    if ($delivery -ne "foreground") { [UniversalNativeInput]::EndForegroundSwap($prev, $cursor) }
+  }
+}
+
+function Restore-UserForeground([IntPtr]$prevFg, $res) {
+  # Some apps (UWP Calculator, WinForms buttons) raise themselves when invoked through UIA.
+  # Background actions hand the foreground straight back so the user keeps typing where they were.
+  if ($prevFg -eq [IntPtr]::Zero) { return }
+  $tp = [uint32][UniversalNativeInput]::PidOf([IntPtr][long]$script:lastTargetHwnd)
+  if ($tp -eq 0) { return }
+  if ([UniversalNativeInput]::PidOf($prevFg) -eq $tp) { return }
+  for ($i = 0; $i -lt 4; $i++) {
+    if ([UniversalNativeInput]::RestoreForegroundIfStolen($prevFg, $tp)) { $res.foregroundRestored = $true; break }
+    Start-Sleep -Milliseconds 30
+  }
+  # UWP/WinUI apps can activate themselves a few hundred ms later; keep guarding for 1.5 s and
+  # hand the foreground back on the next request (usually the --query/--snap readback).
+  $script:pendingForeground = @{ prev = [long]$prevFg; pid = $tp; until = [DateTime]::UtcNow.AddMilliseconds(1500) }
 }
 
 [Console]::Out.WriteLine('{"ready":true}')
@@ -1378,9 +1742,12 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
         $preview = ([string]$req.text)
         if ($preview.Length -gt 24) { $preview = $preview.Substring(0, 24) + "..." }
         [UniversalDesktopOverlay]::Show("Typing $preview")
-        [UniversalNativeInput]::TypeUnicode([string]$req.text)
-        $qs = Get-QuickWindowState
-        $res = @{ ok = $true; typed = ([string]$req.text).Length; mode = "sendinput"; windowTitle = $qs.windowTitle; focused = $qs.focused }
+        $kDelivery = if ($req.delivery) { [string]$req.delivery } else { "auto" }
+        $res = Use-TargetKeyboard $kDelivery {
+          [UniversalNativeInput]::TypeUnicode([string]$req.text)
+          $qs = Get-QuickWindowState
+          @{ ok = $true; typed = ([string]$req.text).Length; mode = "sendinput"; windowTitle = $qs.windowTitle; focused = $qs.focused }
+        }
       }
       "paste" {
         [UniversalDesktopOverlay]::Show("Pasting text")
@@ -1393,63 +1760,35 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
           }
         } catch {}
         [System.Windows.Forms.Clipboard]::SetText([string]$req.text)
-        [UniversalNativeInput]::KeyChord([uint16[]]@(0x11), [uint16]0x56) # Ctrl+V
+        $kDelivery = if ($req.delivery) { [string]$req.delivery } else { "auto" }
+        $res = Use-TargetKeyboard $kDelivery {
+          [UniversalNativeInput]::KeyChord([uint16[]]@(0x11), [uint16]0x56) # Ctrl+V
+          # Apps read the clipboard asynchronously after Ctrl+V; restoring too early pastes stale text.
+          Start-Sleep -Milliseconds 80
+          $qs = Get-QuickWindowState
+          @{ ok = $true; pasted = ([string]$req.text).Length; clipboardRestored = $true; mode = "clipboard-paste"; windowTitle = $qs.windowTitle; focused = $qs.focused }
+        }
         try {
           if ($hadText) { [System.Windows.Forms.Clipboard]::SetText($prevText) }
           else { [System.Windows.Forms.Clipboard]::Clear() }
         } catch {}
-        $qs = Get-QuickWindowState
-        $res = @{ ok = $true; pasted = ([string]$req.text).Length; clipboardRestored = $true; mode = "clipboard-paste"; windowTitle = $qs.windowTitle; focused = $qs.focused }
       }
       "key" {
         [UniversalDesktopOverlay]::Show("Pressing $($req.key)")
         $mods = @()
         if ($req.modifiers) { $mods = @($req.modifiers | ForEach-Object { [uint16]$_ }) }
-        [UniversalNativeInput]::KeyChord([uint16[]]$mods, [uint16]$req.vk)
-        Start-Sleep -Milliseconds 60
-        $qs = Get-QuickWindowState
-        $res = @{ ok = $true; key = $req.key; mode = "sendinput"; windowTitle = $qs.windowTitle; focused = $qs.focused }
+        $kDelivery = if ($req.delivery) { [string]$req.delivery } else { "auto" }
+        $res = Use-TargetKeyboard $kDelivery {
+          [UniversalNativeInput]::KeyChord([uint16[]]$mods, [uint16]$req.vk)
+          Start-Sleep -Milliseconds 60
+          $qs = Get-QuickWindowState
+          @{ ok = $true; key = $req.key; mode = "sendinput"; windowTitle = $qs.windowTitle; focused = $qs.focused }
+        }
       }
       "wait" {
-        $appFilter = if ($req.app) { [string]$req.app } else { "" }
-        $wantText = if ($req.text) { [string]$req.text } else { "" }
-        $wantEnabled = if ($req.enabled) { [string]$req.enabled } else { "" }
-        $wantWinTitle = if ($req.windowTitle) { [string]$req.windowTitle } else { "" }
+        $appFilter = if ($req.app) { [string]$req.app } else { "@last" }
         $timeoutMs = if ($req.timeoutMs) { [Math]::Min(120000, [Math]::Max(200, [int]$req.timeoutMs)) } else { 10000 }
-        $sw = [System.Diagnostics.Stopwatch]::StartNew()
-        $deadline = [DateTime]::UtcNow.AddMilliseconds($timeoutMs)
-        $matchedResult = $null
-        while ([DateTime]::UtcNow -lt $deadline) {
-          if (-not [string]::IsNullOrWhiteSpace($wantWinTitle)) {
-            $wins = @([UniversalNativeInput]::ListWindows() | Where-Object { $_.title.IndexOf($wantWinTitle, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 })
-            if ($wins.Count -gt 0) {
-              $matchedResult = @{ ok = $true; condition = "windowTitle"; windows = $wins; waitedMs = [int]$sw.ElapsedMilliseconds }
-              break
-            }
-          } else {
-            $needle = if (-not [string]::IsNullOrWhiteSpace($wantEnabled)) { $wantEnabled } else { $wantText }
-            $snap = Take-UiaSnapshot $appFilter 5 180 $needle $true ""
-            if ($snap.ok -and $snap.elements.Count -gt 0) {
-              if (-not [string]::IsNullOrWhiteSpace($wantEnabled)) {
-                $allEnabled = @($snap.elements | Where-Object { $_.enabled -eq $false }).Count -eq 0
-                if ($allEnabled) {
-                  $matchedResult = @{ ok = $true; condition = "enabled"; windowTitle = $snap.windowTitle; matched = $snap.elements; waitedMs = [int]$sw.ElapsedMilliseconds }
-                  break
-                }
-              } else {
-                $matchedResult = @{ ok = $true; condition = "text"; windowTitle = $snap.windowTitle; matched = $snap.elements; waitedMs = [int]$sw.ElapsedMilliseconds }
-                break
-              }
-            }
-          }
-          Start-Sleep -Milliseconds 80
-        }
-        $sw.Stop()
-        if ($null -ne $matchedResult) {
-          $res = $matchedResult
-        } else {
-          $res = @{ ok = $false; code = "wait_timeout"; error = "Timed out after $($timeoutMs)ms waiting for condition"; waitedMs = [int]$sw.ElapsedMilliseconds }
-        }
+        $res = Wait-UiaCondition $appFilter ([string]$req.text) ([string]$req.enabled) ([string]$req.windowTitle) $timeoutMs
       }
       "windows" {
         $wins = [UniversalNativeInput]::ListWindows()
@@ -1602,6 +1941,16 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
         $disableDiff = [bool]$req.disableDiffing
         $rootRef = if ($req.rootRef) { [string]$req.rootRef } else { "" }
         $res = Take-UiaSnapshot ([string]$req.app) $depth $nodes $query $disableDiff $rootRef
+        # A query that only hits containers (e.g. a web card whose name merely contains "Reload") means the
+        # real control is deeper than the cheap default walk: search deeper once instead of making the agent guess.
+        if (-not [string]::IsNullOrWhiteSpace($query) -and $depth -lt 14) {
+          $q = $query.Trim().ToLowerInvariant()
+          $direct = @($res.elements | Where-Object { $n = ([string]$_.name).Trim().ToLowerInvariant(); $n -eq $q -or ($n.StartsWith($q) -and $n.Length -le ($q.Length + 24)) })
+          if ($direct.Count -eq 0) {
+            $deep = Take-UiaSnapshot ([string]$req.app) 14 ([Math]::Max($nodes, 600)) $query $true $rootRef
+            if ($deep.ok -and @($deep.elements).Count -gt 0) { $deep.deepSearch = $true; $res = $deep }
+          }
+        }
       }
       "scrollCollect" {
         $appLabel = if ($req.app) { [string]$req.app } else { "window" }
@@ -1611,72 +1960,130 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
           $res = @{ ok = $false; code = "WINDOW_NOT_FOUND"; error = "No window matching '$appLabel'" }
         } else {
           $sw = [System.Diagnostics.Stopwatch]::StartNew()
+          $scPrevFg = [UniversalNativeInput]::GetForegroundWindow()
           $winTitle = ""
           try { $winTitle = $target.Current.Name } catch {}
-          $wr = $target.Current.BoundingRectangle
-          $sx = if ($req.x) { [int]$req.x } else { [int][Math]::Round($wr.Left + $wr.Width * 0.55) }
-          $sy = if ($req.y) { [int]$req.y } else { [int][Math]::Round($wr.Top + $wr.Height * 0.55) }
-          $dy = if ($req.dy) { [int]$req.dy } else { 700 }
-          $maxScrolls = if ($req.maxScrolls) { [Math]::Min(60, [Math]::Max(1, [int]$req.maxScrolls)) } else { 24 }
+          $isExplorer = $false
+          try { $isExplorer = $target.Current.ClassName -eq "CabinetWClass" } catch {}
           $seen = New-Object 'System.Collections.Generic.Dictionary[string,hashtable]'
-          $listItemCond = New-Object System.Windows.Automation.PropertyCondition(
-            [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
-            [System.Windows.Automation.ControlType]::ListItem
-          )
-          $typePropCond = New-Object System.Windows.Automation.PropertyCondition(
-            [System.Windows.Automation.AutomationElement]::AutomationIdProperty,
-            "System.ItemTypeText"
-          )
-          $staleRounds = 0
+          $mode = ""
+          $reachedEnd = $false
           $scrollCount = 0
-          for ($iter = 0; $iter -le $maxScrolls; $iter++) {
-            $beforeCount = $seen.Count
-            $rows = $target.FindAll([System.Windows.Automation.TreeScope]::Descendants, $listItemCond)
-            foreach ($row in $rows) {
-              try {
-                $nm = [string]$row.Current.Name
-                if ([string]::IsNullOrWhiteSpace($nm)) { continue }
-                if (-not $seen.ContainsKey($nm)) {
-                  $itemType = ""
-                  try {
-                    $typeNode = $row.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $typePropCond)
-                    if ($null -ne $typeNode) {
-                      $tvp = $null
-                      if ($typeNode.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$tvp)) {
-                        $itemType = [string]$tvp.Current.Value
-                      }
-                    }
-                  } catch {}
-                  $seen[$nm] = @{ name = $nm; type = $itemType }
+
+          # 1. File Explorer: ask the shell for the folder contents directly - complete, instant, no scrolling.
+          try {
+            if ($target.Current.ClassName -eq "CabinetWClass") {
+              $hw = [long]$target.Current.NativeWindowHandle
+              $shell = New-Object -ComObject Shell.Application
+              foreach ($w in @($shell.Windows())) {
+                $whw = 0
+                try { $whw = [long]$w.HWND } catch {}
+                if ($whw -ne $hw) { continue }
+                foreach ($it in @($w.Document.Folder.Items())) {
+                  $nm = [string]$it.Name
+                  # Key by full path: with extensions hidden, foo.dll and foo.exe share the display name "foo".
+                  $key = [string]$it.Path; if (-not $key) { $key = $nm }
+                  if ($nm -and -not $seen.ContainsKey($key)) {
+                    $seen[$key] = @{ name = $nm; type = $(if ($it.IsFolder) { "File folder" } else { [string]$it.Type }) }
+                  }
                 }
-              } catch {}
+                $mode = "shell"
+                break
+              }
             }
-            if ($iter -gt 0 -and $seen.Count -eq $beforeCount) {
-              $staleRounds += 1
-              if ($staleRounds -ge 2) { break }
-            } else {
+          } catch {}
+
+          if (-not $mode) {
+            # Rows are ListItem (Explorer, WinUI), DataItem (WinForms/Win32 list views, grids) or TreeItem.
+            $ctProp = [System.Windows.Automation.AutomationElement]::ControlTypeProperty
+            $listItemCond = New-Object System.Windows.Automation.OrCondition(
+              (New-Object System.Windows.Automation.PropertyCondition($ctProp, [System.Windows.Automation.ControlType]::ListItem)),
+              (New-Object System.Windows.Automation.PropertyCondition($ctProp, [System.Windows.Automation.ControlType]::DataItem)),
+              (New-Object System.Windows.Automation.PropertyCondition($ctProp, [System.Windows.Automation.ControlType]::TreeItem))
+            )
+            $rowCache = New-Object System.Windows.Automation.CacheRequest
+            $rowCache.Add([System.Windows.Automation.AutomationElement]::NameProperty)
+            $typePropCond = New-Object System.Windows.Automation.PropertyCondition(
+              [System.Windows.Automation.AutomationElement]::AutomationIdProperty,
+              "System.ItemTypeText"
+            )
+            $collect = {
+              $rcScope = $rowCache.Activate()
+              try { $rows = $target.FindAll([System.Windows.Automation.TreeScope]::Descendants, $listItemCond) } finally { $rcScope.Dispose() }
+              foreach ($row in $rows) {
+                try {
+                  $nm = [string]$row.Cached.Name
+                  if ([string]::IsNullOrWhiteSpace($nm) -or $seen.ContainsKey($nm)) { continue }
+                  $itemType = ""
+                  # Only Explorer-style views carry a per-row "type" field; looking it up elsewhere is pure cost.
+                  if ($isExplorer) {
+                    try {
+                      $typeNode = $row.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $typePropCond)
+                      $tvp = $null
+                      if ($null -ne $typeNode -and $typeNode.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$tvp)) { $itemType = [string]$tvp.Current.Value }
+                    } catch {}
+                  }
+                  $seen[$nm] = @{ name = $nm; type = $itemType }
+                } catch {}
+              }
+            }
+            # 2. Scroll through UIA ScrollPattern: works in the background, never touches the user's mouse.
+            $scroller = $null
+            try {
+              $scrCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::IsScrollPatternAvailableProperty, $true)
+              foreach ($cand in $target.FindAll([System.Windows.Automation.TreeScope]::Descendants, $scrCond)) {
+                $sp = $cand.GetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern)
+                if ($sp.Current.VerticallyScrollable) { $scroller = $sp; break }
+              }
+            } catch {}
+            $maxScrolls = if ($req.maxScrolls) { [Math]::Min(200, [Math]::Max(1, [int]$req.maxScrolls)) } else { 80 }
+            if ($null -ne $scroller) {
+              $mode = "scrollpattern"
+              try { $scroller.SetScrollPercent([System.Windows.Automation.ScrollPattern]::NoScroll, 0) } catch {}
+              Start-Sleep -Milliseconds 60
               $staleRounds = 0
-            }
-            if ($iter -lt $maxScrolls) {
-              $scrollCount += 1
-              [UniversalDesktopOverlay]::Show("Scanning $appLabel ($($seen.Count) items)")
-              [UniversalDesktopOverlay]::GlideTo($sx, $sy, $false)
-              [UniversalNativeInput]::Wheel($sx, $sy, [int](-1 * $dy))
-              Start-Sleep -Milliseconds 110
+              for ($iter = 0; $iter -le $maxScrolls; $iter++) {
+                $beforeCount = $seen.Count
+                & $collect
+                # Non-virtualized lists expose every row at once: two scrolls with nothing new means done.
+                if ($iter -gt 0 -and $seen.Count -eq $beforeCount) { $staleRounds += 1; if ($staleRounds -ge 2) { $reachedEnd = $true; break } } else { $staleRounds = 0 }
+                $pct = 100
+                try { $pct = $scroller.Current.VerticalScrollPercent } catch {}
+                if ($pct -ge 99.9 -or $pct -lt 0) { $reachedEnd = $true; break }
+                try { $scroller.Scroll([System.Windows.Automation.ScrollAmount]::NoAmount, [System.Windows.Automation.ScrollAmount]::LargeIncrement) } catch { break }
+                $scrollCount += 1
+                Start-Sleep -Milliseconds 70
+              }
+              & $collect
+              try { $scroller.SetScrollPercent([System.Windows.Automation.ScrollPattern]::NoScroll, 0) } catch {}
+            } else {
+              # 3. Last resort: the mouse wheel over the list (this moves the cursor).
+              $mode = "wheel"
+              $wr = $target.Current.BoundingRectangle
+              $sx = if ($req.x) { [int]$req.x } else { [int][Math]::Round($wr.Left + $wr.Width * 0.55) }
+              $sy = if ($req.y) { [int]$req.y } else { [int][Math]::Round($wr.Top + $wr.Height * 0.55) }
+              $dy = if ($req.dy) { [int]$req.dy } else { 700 }
+              $staleRounds = 0
+              for ($iter = 0; $iter -le $maxScrolls; $iter++) {
+                $beforeCount = $seen.Count
+                & $collect
+                if ($iter -gt 0 -and $seen.Count -eq $beforeCount) { $staleRounds += 1; if ($staleRounds -ge 2) { break } } else { $staleRounds = 0 }
+                if ($iter -lt $maxScrolls) {
+                  $scrollCount += 1
+                  [UniversalDesktopOverlay]::GlideTo($sx, $sy, $false)
+                  [UniversalNativeInput]::Wheel($sx, $sy, [int](-1 * $dy))
+                  Start-Sleep -Milliseconds 110
+                }
+              }
             }
           }
+
           $sbText = ""
           try {
-            $sbCond = New-Object System.Windows.Automation.PropertyCondition(
-              [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
-              [System.Windows.Automation.ControlType]::StatusBar
-            )
+            $sbCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::StatusBar)
             $sb = $target.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $sbCond)
             if ($null -ne $sb) {
-              $txtCond = New-Object System.Windows.Automation.PropertyCondition(
-                [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
-                [System.Windows.Automation.ControlType]::Text
-              )
+              $txtCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Text)
               $parts = @()
               foreach ($t in $sb.FindAll([System.Windows.Automation.TreeScope]::Descendants, $txtCond)) {
                 $tn = [string]$t.Current.Name
@@ -1685,145 +2092,90 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
               $sbText = ($parts -join " | ")
             }
           } catch {}
+          if (-not ($sbText -match '\d\s+items?\b')) {
+            # Some apps show the count as plain text instead of in a StatusBar.
+            try {
+              $txtCond2 = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Text)
+              foreach ($t in $target.FindAll([System.Windows.Automation.TreeScope]::Descendants, $txtCond2)) {
+                $tn = [string]$t.Current.Name
+                if ($tn -match '^\s*[\d,.]+\s+items?\b') { $sbText = $(if ($sbText) { "$sbText | $tn" } else { $tn }); break }
+              }
+            } catch {}
+          }
           $itemsList = @($seen.Values)
           $folders = @($itemsList | Where-Object { $_.type -match "folder" })
+          # Say plainly when the list is incomplete instead of letting the agent trust a partial count.
+          $expected = $null
+          if ($sbText -match '([\d,.]+)\s+items?\b') { $expected = [int](($Matches[1]) -replace '[,.]', '') }
+          # No count to compare with: complete only if the scroll provably reached the bottom.
+          $complete = if ($null -ne $expected) { $itemsList.Count -ge $expected } else { $mode -eq "shell" -or $reachedEnd }
           $sw.Stop()
           $res = @{
             ok = $true
+            mode = $mode
             windowTitle = $winTitle
             statusBar = $sbText
             count = $itemsList.Count
+            expected = $expected
+            complete = $complete
             folderCount = $folders.Count
             fileCount = ($itemsList.Count - $folders.Count)
             scrolls = $scrollCount
             ms = [int]$sw.ElapsedMilliseconds
             items = $itemsList
           }
+          if ($null -ne $expected -and -not $complete) {
+            $res.truncated = $true
+            $res.warning = "Collected $($itemsList.Count) of $expected items; the list is incomplete."
+          }
+          # Scrolling some apps' lists can activate their window: hand focus straight back to the user.
+          if ([UniversalNativeInput]::RestoreForegroundIfStolen($scPrevFg, [uint32][UniversalNativeInput]::PidOf([IntPtr][long]$target.Current.NativeWindowHandle))) { $res.foregroundRestored = $true }
         }
       }
       "clickRef" {
-        $ref = [string]$req.ref
-        if (-not $ref.StartsWith("@")) { $ref = "@$ref" }
-        $el = $script:uiaMap[$ref]
-        if ($null -eq $el) {
-          $res = @{ ok = $false; code = "STALE_REF"; error = "STALE_REF: Desktop ref $ref not found - take a fresh os.snapshot" }
-        } else {
-          try {
-            $wantWinCheck = [bool]$req.waitForWindow
-            $beforeHwnds = $null
-            if ($wantWinCheck) {
-              $beforeHwnds = @{}
-              foreach ($w in [UniversalNativeInput]::ListWindows()) { $beforeHwnds[$w.hwnd] = $true }
-            }
-
-            # Glide HD dark agent cursor overlay + whole-screen takeover frame (never hijacks user's hardware mouse on UIA invoke)
-            [UniversalDesktopOverlay]::Show("Agate is taking over")
-            try {
-              $r = $el.Current.BoundingRectangle
-              if (-not [double]::IsInfinity($r.Left) -and $r.Left -gt -10000 -and $r.Width -gt 0 -and $r.Height -gt 0) {
-                [UniversalDesktopOverlay]::GlideTo([int][Math]::Round($r.Left + $r.Width / 2), [int][Math]::Round($r.Top + $r.Height / 2), $true)
-              }
-            } catch {}
-
-            $p = $null
-            $mode = "uia-invoke"
-            if ($el.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$p)) {
-              $p.Invoke()
-              $mode = "uia-invoke"
-            } elseif ($el.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$p)) {
-              $p.Toggle()
-              $mode = "uia-toggle"
-            } elseif ($el.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$p)) {
-              $p.Select()
-              $mode = "uia-select"
-            } else {
-              $r = $el.Current.BoundingRectangle
-              $cx = [int][Math]::Round($r.Left + $r.Width / 2)
-              $cy = [int][Math]::Round($r.Top + $r.Height / 2)
-              [UniversalNativeInput]::Click($cx, $cy, 0x0002, 0x0004, 1)
-              $mode = "sendinput-fallback"
-            }
-
-            $openedWin = $null
-            if ($wantWinCheck) {
-              $winDeadline = [DateTime]::UtcNow.AddMilliseconds(350)
-              do {
-                foreach ($w in [UniversalNativeInput]::ListWindows()) {
-                  if (-not $beforeHwnds.ContainsKey($w.hwnd) -and $w.width -gt 120 -and $w.height -gt 80) {
-                    [void][UniversalNativeInput]::FocusHwnd([IntPtr]$w.hwnd)
-                    $openedWin = @{ hwnd = $w.hwnd; title = $w.title }
-                    break
-                  }
-                }
-                if ($null -ne $openedWin) { break }
-                Start-Sleep -Milliseconds 40
-              } while ([DateTime]::UtcNow -lt $winDeadline)
-            }
-
-            $res = @{ ok = $true; ref = $ref; mode = $mode }
-            if ($null -ne $openedWin) { $res.openedWindow = $openedWin }
-          } catch [System.Windows.Automation.ElementNotAvailableException] {
-            $res = @{ ok = $false; code = "STALE_REF"; error = "STALE_REF: Desktop ref $ref is no longer available - take a fresh os.snapshot" }
-          }
+        [UniversalDesktopOverlay]::Show("Clicking")
+        $delivery = if ($req.delivery) { [string]$req.delivery } else { "auto" }
+        $prevFg = [UniversalNativeInput]::GetForegroundWindow()
+        $beforeHwnds = $null
+        if ([bool]$req.waitForWindow) {
+          $beforeHwnds = @{}
+          foreach ($w in [UniversalNativeInput]::ListWindows()) { $beforeHwnds[$w.hwnd] = $true }
         }
+        $res = Invoke-RefClick ([string]$req.ref) $delivery $false
+        if ($res.ok -and $null -ne $beforeHwnds) {
+          $winDeadline = [DateTime]::UtcNow.AddMilliseconds(350)
+          do {
+            foreach ($w in [UniversalNativeInput]::ListWindows()) {
+              if (-not $beforeHwnds.ContainsKey($w.hwnd) -and $w.width -gt 120 -and $w.height -gt 80) {
+                $res.openedWindow = @{ hwnd = $w.hwnd; title = $w.title }
+                break
+              }
+            }
+            if ($null -ne $res.openedWindow) { break }
+            Start-Sleep -Milliseconds 40
+          } while ([DateTime]::UtcNow -lt $winDeadline)
+        }
+        if ($res.ok -and $delivery -ne "foreground") { Restore-UserForeground $prevFg $res }
       }
       "batch" {
-        [UniversalDesktopOverlay]::Show("Agate is taking over")
+        [UniversalDesktopOverlay]::Show("Agate working")
+        $delivery = if ($req.delivery) { [string]$req.delivery } else { "auto" }
+        $prevFg = [UniversalNativeInput]::GetForegroundWindow()
+        $movesFocus = $false
         $batchResults = @()
+        $failedStep = $null
+        $stepIndex = 0
         foreach ($step in @($req.steps)) {
+          $stepIndex += 1
           $sop = [string]$step.op
           $sres = $null
           if ($sop -eq "clickRef") {
-            $sref = [string]$step.ref
-            if (-not $sref.StartsWith("@")) { $sref = "@$sref" }
-            $sel = $script:uiaMap[$sref]
-            if ($null -eq $sel) {
-              $sres = @{ ok = $false; code = "STALE_REF"; error = "STALE_REF: $sref" }
-            } else {
-              try {
-                try {
-                  $sr = $sel.Current.BoundingRectangle
-                  if (-not [double]::IsInfinity($sr.Left) -and $sr.Left -gt -10000 -and $sr.Width -gt 0) {
-                    [UniversalDesktopOverlay]::GlideFast([int][Math]::Round($sr.Left + $sr.Width / 2), [int][Math]::Round($sr.Top + $sr.Height / 2), $true)
-                  }
-                } catch {}
-                $sp = $null
-                if ($sel.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$sp)) {
-                  $sp.Invoke()
-                  $sres = @{ ok = $true; ref = $sref; mode = "uia-invoke" }
-                } elseif ($sel.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$sp)) {
-                  $sp.Toggle()
-                  $sres = @{ ok = $true; ref = $sref; mode = "uia-toggle" }
-                } elseif ($sel.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$sp)) {
-                  $sp.Select()
-                  $sres = @{ ok = $true; ref = $sref; mode = "uia-select" }
-                } else {
-                  $sr = $sel.Current.BoundingRectangle
-                  [UniversalNativeInput]::Click([int][Math]::Round($sr.Left + $sr.Width / 2), [int][Math]::Round($sr.Top + $sr.Height / 2), 0x0002, 0x0004, 1)
-                  $sres = @{ ok = $true; ref = $sref; mode = "sendinput-fallback" }
-                }
-              } catch {
-                $sres = @{ ok = $false; error = $_.Exception.Message }
-              }
-            }
+            $sres = Invoke-RefClick ([string]$step.ref) $delivery $true
           } elseif ($sop -eq "fillRef") {
-            $sref = [string]$step.ref
-            if (-not $sref.StartsWith("@")) { $sref = "@$sref" }
-            $sel = $script:uiaMap[$sref]
-            if ($null -eq $sel) {
-              $sres = @{ ok = $false; code = "STALE_REF"; error = "STALE_REF: $sref" }
-            } else {
-              $svp = $null
-              if ($sel.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$svp)) {
-                $svp.SetValue([string]$step.text)
-                $sres = @{ ok = $true; ref = $sref; mode = "uia-value" }
-              } else {
-                $sel.SetFocus()
-                [UniversalNativeInput]::TypeUnicode([string]$step.text)
-                $sres = @{ ok = $true; ref = $sref; mode = "sendinput-fallback" }
-              }
-            }
+            [UniversalDesktopOverlay]::Show("Typing")
+            $sres = Invoke-RefFill ([string]$step.ref) ([string]$step.text) $delivery
           } elseif ($sop -eq "launch") {
+            $movesFocus = $true
             $lTarget = [string]$step.app
             $lPair = Resolve-KnownExecutable $lTarget
             $lNeedle = if ($step.title) { [string]$step.title } else { $lPair[1] }
@@ -1848,6 +2200,7 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
               $sres = @{ ok = $true; hwnd = $lHwnd; app = $lTarget; launched = $lLaunched }
             }
           } elseif ($sop -eq "focus") {
+            $movesFocus = $true
             $fTitle = [string]$step.title
             $fPair = Resolve-KnownExecutable $fTitle
             $fNeedle = $fPair[1]
@@ -1865,22 +2218,19 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
             [UniversalDesktopOverlay]::Show("Pressing $($step.key)")
             $kMods = @()
             if ($step.modifiers) { $kMods = @($step.modifiers | ForEach-Object { [uint16]$_ }) }
-            [UniversalNativeInput]::KeyChord([uint16[]]$kMods, [uint16]$step.vk)
-            $sres = @{ ok = $true; key = $step.key; mode = "sendinput" }
+            $sres = Use-TargetKeyboard $delivery { [UniversalNativeInput]::KeyChord([uint16[]]$kMods, [uint16]$step.vk); @{ ok = $true; key = $step.key; mode = "sendinput" } }
           } elseif ($sop -eq "type") {
             $tp = [string]$step.text
             $tpShort = if ($tp.Length -gt 24) { $tp.Substring(0, 24) + "..." } else { $tp }
             [UniversalDesktopOverlay]::Show("Typing $tpShort")
-            [UniversalNativeInput]::TypeUnicode($tp)
-            $sres = @{ ok = $true; typed = $tp.Length; mode = "sendinput" }
+            $sres = Use-TargetKeyboard $delivery { [UniversalNativeInput]::TypeUnicode($tp); @{ ok = $true; typed = $tp.Length; mode = "sendinput" } }
           } elseif ($sop -eq "paste") {
             [UniversalDesktopOverlay]::Show("Pasting text")
             $hadText = $false; $prevText = ""
             try { if ([System.Windows.Forms.Clipboard]::ContainsText()) { $hadText = $true; $prevText = [System.Windows.Forms.Clipboard]::GetText() } } catch {}
             [System.Windows.Forms.Clipboard]::SetText([string]$step.text)
-            [UniversalNativeInput]::KeyChord([uint16[]]@(0x11), [uint16]0x56)
+            $sres = Use-TargetKeyboard $delivery { [UniversalNativeInput]::KeyChord([uint16[]]@(0x11), [uint16]0x56); Start-Sleep -Milliseconds 60; @{ ok = $true; pasted = ([string]$step.text).Length; mode = "clipboard-paste" } }
             try { if ($hadText) { [System.Windows.Forms.Clipboard]::SetText($prevText) } else { [System.Windows.Forms.Clipboard]::Clear() } } catch {}
-            $sres = @{ ok = $true; pasted = ([string]$step.text).Length; mode = "clipboard-paste" }
           } elseif ($sop -eq "scroll") {
             $sx = if ($step.x) { [int]$step.x } else { 640 }
             $sy = if ($step.y) { [int]$step.y } else { 450 }
@@ -1900,10 +2250,15 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
             $sDepth = if ($step.maxDepth) { [int]$step.maxDepth } else { 5 }
             $sres = Take-UiaSnapshot ([string]$step.app) $sDepth $sNodes ([string]$step.query) ([bool]$step.disableDiffing)
           } elseif ($sop -eq "wait") {
-            [UniversalDesktopOverlay]::Show("Agate working")
-            $ms = [Math]::Max(0, [Math]::Min(10000, [int]$step.ms))
-            Start-Sleep -Milliseconds $ms
-            $sres = @{ ok = $true; waitedMs = $ms }
+            if ($step.text -or $step.enabled -or $step.windowTitle) {
+              $wApp = if ($step.app) { [string]$step.app } else { "@last" }
+              $wTimeout = if ($step.timeoutMs) { [Math]::Min(60000, [Math]::Max(200, [int]$step.timeoutMs)) } else { 8000 }
+              $sres = Wait-UiaCondition $wApp ([string]$step.text) ([string]$step.enabled) ([string]$step.windowTitle) $wTimeout
+            } else {
+              $ms = [Math]::Max(0, [Math]::Min(10000, [int]$step.ms))
+              Start-Sleep -Milliseconds $ms
+              $sres = @{ ok = $true; waitedMs = $ms }
+            }
           } elseif ($sop -eq "overlay") {
             if ($step.action -eq "hide" -or $step.action -eq "off") { [UniversalDesktopOverlay]::Hide() }
             else { [UniversalDesktopOverlay]::Show($(if ($step.label) { [string]$step.label } else { "Agate working" })) }
@@ -1911,55 +2266,29 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
           } else {
             $sres = @{ ok = $false; error = "Unsupported batch op: $sop" }
           }
+          if ($sres.ok -and ($sop -eq "launch" -or $sop -eq "focus") -and $sres.hwnd) { $script:lastTargetHwnd = [long][UniversalNativeInput]::RootOf([IntPtr][long]$sres.hwnd) }
+          $sres.step = $stepIndex
           $batchResults += $sres
-          if ($sres.ok -eq $false) { break }
+          if ($sres.ok -eq $false) { $failedStep = $stepIndex; break }
         }
         $lastStep = if (@($req.steps).Count -gt 0) { @($req.steps)[-1] } else { $null }
         if ($null -eq $lastStep -or $lastStep.op -ne "overlay") {
           [UniversalDesktopOverlay]::Show("Agate working")
         }
-        $res = @{ ok = $true; count = $batchResults.Count; results = $batchResults }
+        $res = @{ ok = ($null -eq $failedStep); count = $batchResults.Count; total = @($req.steps).Count; results = $batchResults }
+        if ($null -ne $failedStep) {
+          $res.failedStep = $failedStep
+          $res.error = "Step $failedStep failed: " + [string]$batchResults[-1].error
+          $res.code = $batchResults[-1].code
+        }
+        if (-not $movesFocus -and $delivery -ne "foreground") { Restore-UserForeground $prevFg $res }
       }
       "fillRef" {
-        $ref = [string]$req.ref
-        if (-not $ref.StartsWith("@")) { $ref = "@$ref" }
-        $el = $script:uiaMap[$ref]
-        if ($null -eq $el) {
-          $res = @{ ok = $false; code = "STALE_REF"; error = "STALE_REF: Desktop ref $ref not found - take a fresh os.snapshot" }
-        } else {
-          try {
-            [UniversalDesktopOverlay]::Show("Typing into $ref")
-            try {
-              $fr = $el.Current.BoundingRectangle
-              if (-not [double]::IsInfinity($fr.Left) -and $fr.Left -gt -10000 -and $fr.Width -gt 0 -and $fr.Height -gt 0) {
-                [UniversalDesktopOverlay]::GlideTo([int][Math]::Round($fr.Left + $fr.Width / 2), [int][Math]::Round($fr.Top + $fr.Height / 2), $true)
-              }
-            } catch {}
-            $p = $null
-            $role = ($el.Current.ControlType.ProgrammaticName -replace '^ControlType\.', '')
-            if ($role -eq "ComboBox") {
-              $cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, [string]$req.text)
-              $item = $el.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
-              $sel = $null
-              if ($null -ne $item -and $item.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$sel)) {
-                $sel.Select()
-                $res = @{ ok = $true; ref = $ref; selected = [string]$req.text; mode = "uia-combobox-select" }
-              }
-            }
-            if ($null -eq $res) {
-              if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$p) -and -not $p.Current.IsReadOnly) {
-                $p.SetValue([string]$req.text)
-                $res = @{ ok = $true; ref = $ref; typed = ([string]$req.text).Length; mode = "uia-value" }
-              } else {
-                $el.SetFocus()
-                [UniversalNativeInput]::TypeUnicode([string]$req.text)
-                $res = @{ ok = $true; ref = $ref; typed = ([string]$req.text).Length; mode = "sendinput-fallback" }
-              }
-            }
-          } catch [System.Windows.Automation.ElementNotAvailableException] {
-            $res = @{ ok = $false; code = "STALE_REF"; error = "STALE_REF: Desktop ref $ref is no longer available - take a fresh os.snapshot" }
-          }
-        }
+        [UniversalDesktopOverlay]::Show("Typing")
+        $delivery = if ($req.delivery) { [string]$req.delivery } else { "auto" }
+        $prevFg = [UniversalNativeInput]::GetForegroundWindow()
+        $res = Invoke-RefFill ([string]$req.ref) ([string]$req.text) $delivery
+        if ($res.ok -and $delivery -ne "foreground") { Restore-UserForeground $prevFg $res }
       }
       "googleLens" {
         $appName = if ($req.app) { [string]$req.app } else { "" }
@@ -2272,6 +2601,16 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
         $bmp.Dispose()
       }
       default { throw "Unknown op: $($req.op)" }
+    }
+    if ($null -ne $script:pendingForeground -and $req.op -ne "focus" -and $req.op -ne "launch") {
+      $pf = $script:pendingForeground
+      if ([DateTime]::UtcNow -gt $pf.until) { $script:pendingForeground = $null }
+      elseif ([UniversalNativeInput]::RestoreForegroundIfStolen([IntPtr][long]$pf.prev, [uint32]$pf.pid)) {
+        if ($res -is [hashtable]) { $res.foregroundRestored = $true }
+      }
+    } elseif ($req.op -eq "focus" -or $req.op -eq "launch") { $script:pendingForeground = $null }
+    if (($req.op -eq "focus" -or $req.op -eq "launch") -and $res -is [hashtable] -and $res.ok -and $res.hwnd) {
+      $script:lastTargetHwnd = [long][UniversalNativeInput]::RootOf([IntPtr][long]$res.hwnd)
     }
     $out = @{ id = $id; ok = $true; result = $res } | ConvertTo-Json -Compress -Depth 6
     [Console]::Out.WriteLine($out)

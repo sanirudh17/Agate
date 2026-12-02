@@ -36,7 +36,7 @@ export class AnthropicBrain {
   #requireKey() {
     if (!this.apiKey) {
       throw new BrainError(
-        "Missing ANTHROPIC_API_KEY for AnthropicBrain. Set ANTHROPIC_API_KEY or pass --brain acp --model opencode/tidepool-alpha-free.",
+        "Missing ANTHROPIC_API_KEY for AnthropicBrain. Set ANTHROPIC_API_KEY or pass --brain acp --model opencode/deepseek-v4.1-flash-free.",
       );
     }
   }

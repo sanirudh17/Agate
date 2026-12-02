@@ -62,7 +62,7 @@ test("MockBrain executes batched form fill + submit in 2 steps total", async () 
   assert.match(d2.summary, /Welcome aboard/);
 });
 
-test("AcpBrain defaults to opencode/tidepool-alpha-free, parses batched JSON, repairs prose, and denies tools", async () => {
+test("AcpBrain defaults to opencode/deepseek-v4.1-flash-free, parses batched JSON, repairs prose, and denies tools", async () => {
   let promptCalls = 0;
   let permReply = null;
 
@@ -110,7 +110,7 @@ test("AcpBrain defaults to opencode/tidepool-alpha-free, parses batched JSON, re
 
   const brain = createBrain({ brain: "acp", product: "trycua", transport });
   assert.equal(brain.model, DEFAULT_REAL_MODEL);
-  assert.equal(DEFAULT_REAL_MODEL, "opencode/tidepool-alpha-free");
+  assert.equal(DEFAULT_REAL_MODEL, "opencode/deepseek-v4.1-flash-free");
 
   const decision = await brain.decide({
     task: "click",
@@ -123,7 +123,7 @@ test("AcpBrain defaults to opencode/tidepool-alpha-free, parses batched JSON, re
   assert.equal(decision.actions[0].tool, "page.click");
   assert.deepEqual(permReply, { outcome: { outcome: "cancelled" } });
   const setModel = transport.sent.find((m) => m.method === "session/set_config_option");
-  assert.equal(setModel.params.value, "opencode/tidepool-alpha-free");
+  assert.equal(setModel.params.value, "opencode/deepseek-v4.1-flash-free");
 });
 
 test("AnthropicBrain and GeminiBrain send valid HTTP requests and fail truthfully when key missing", async () => {

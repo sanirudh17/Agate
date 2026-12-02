@@ -196,7 +196,7 @@ test("Agate MCP browser_upload and browser_batch upload step read local .md file
       },
     });
     assert.notEqual(batchRes.result.isError, true);
-    assert.match(batchRes.result.content[0].text, /"completedSteps":5/);
+    assert.match(batchRes.result.content[0].text, /"steps":"5\/5 ok"/);
 
     const batchCmd = receivedCommands.find((c) => c.command === "page.batch");
     assert.ok(batchCmd);

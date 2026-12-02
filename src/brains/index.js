@@ -4,7 +4,8 @@ import { AnthropicBrain } from "./anthropic.js";
 import { GeminiBrain } from "./gemini.js";
 import { MockBrain } from "./mock.js";
 
-export const DEFAULT_REAL_MODEL = "opencode/tidepool-alpha-free";
+import { DEFAULT_REAL_MODEL } from "../core/defaults.js";
+export { DEFAULT_REAL_MODEL };
 
 const PRODUCT_BRAIN_META = {
   aside: {

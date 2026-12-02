@@ -453,7 +453,7 @@ export class GeminiDecisionBrain {
       },
     });
     const p = answers.answerable?.noul ?? 0;
-    return `gemini-decision-1 is a zero-output-token decision model (answerable probability=${p.toFixed(2)} in ${latencyMs}ms). Pair with a generative brain (e.g. --brain acp --model opencode/beam-free) for free-form Q&A.`;
+    return `gemini-decision-1 is a zero-output-token decision model (answerable probability=${p.toFixed(2)} in ${latencyMs}ms). Pair with a generative brain (e.g. --brain acp --model opencode/deepseek-v4.1-flash-free) for free-form Q&A.`;
   }
 
   async close() {

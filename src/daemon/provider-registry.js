@@ -13,11 +13,9 @@ export const PROVIDER_SPECS = [
     protocol: "acp",
     binaries: ["opencode"],
     acpArgs: ["acp"],
-    defaultModel: "opencode/beam-free",
+    defaultModel: "opencode/deepseek-v4.1-flash-free",
     fallbackModels: [
-      { id: "opencode/beam-free", label: "beam-free", badge: "Free · Fast" },
-      { id: "opencode/tidepool-alpha-free", label: "tidepool-alpha-free", badge: "Free · Deep" },
-      { id: "opencode/deepseek-v4.1-flash-free", label: "deepseek-v4.1-flash-free", badge: "Free" },
+      { id: "opencode/deepseek-v4.1-flash-free", label: "deepseek-v4.1-flash-free", badge: "Free · Fast" },
       { id: "opencode/flint-40b-free", label: "flint-40b-free", badge: "Free" },
       { id: "opencode/big-pickle", label: "big-pickle", badge: "OpenCode" },
     ],
@@ -162,8 +160,8 @@ async function probeOpenCodeModels(command = "opencode") {  try {
 
     // Sort free & opencode/* models first for instant accessibility
     const score = (id) => {
-      if (id === "opencode/beam-free") return 0;
-      if (id === "opencode/tidepool-alpha-free") return 1;
+      if (id === "opencode/deepseek-v4.1-flash-free") return 0;
+      if (id === "opencode/flint-40b-free") return 1;
       if (id.startsWith("opencode/") && /-free$/i.test(id)) return 2;
       if (id.startsWith("opencode/")) return 3;
       if (/-free$/i.test(id)) return 4;
@@ -189,10 +187,12 @@ export async function discoverProviders({ probeModels = true, dynamicModelsByPro
     PROVIDER_SPECS.map(async (spec) => {
       const found = await resolveBinary(spec.binaries);
       let models = spec.fallbackModels.map((m) => ({ ...m }));
+      let modelsProbed = false;
 
       if (found && probeModels && spec.id === "opencode") {
         const discovered = await probeOpenCodeModels(found.command);
         if (discovered?.length) {
+          modelsProbed = true;
           // Ensure default fallback free models stay merged if not returned
           const seen = new Set(discovered.map((m) => m.id));
           const extra = spec.fallbackModels.filter((m) => !seen.has(m.id));
@@ -234,6 +234,7 @@ export async function discoverProviders({ probeModels = true, dynamicModelsByPro
         defaultModel: models[0]?.id ?? spec.defaultModel,
         efforts: ["low", "medium", "high", "xhigh"],
         models,
+        modelsProbed,
         installHint: spec.installHint,
       };
     }),

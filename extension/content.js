@@ -17,6 +17,103 @@
 
   const clean = (v) => String(v ?? "").replace(/\s+/g, " ").trim();
 
+  // ---- JS dialogs: answered by dialog-guard.js (MAIN world) while the agent acts; reported here ----
+  const recentDialogs = [];
+  window.addEventListener("agate:dialog", (event) => {
+    try {
+      recentDialogs.push(JSON.parse(event.detail));
+      if (recentDialogs.length > 20) recentDialogs.shift();
+    } catch {
+      /* ignore malformed */
+    }
+  });
+  function stampAgentAction(args = {}) {
+    const root = document.documentElement;
+    if (!root) return;
+    root.setAttribute("data-agate-agent", String(Date.now()));
+    root.setAttribute("data-agate-dialog", args.dialog === "accept" ? "accept" : "dismiss");
+    if (typeof args.promptText === "string") root.setAttribute("data-agate-prompt", args.promptText);
+    else root.removeAttribute("data-agate-prompt");
+  }
+  function dialogsSince(t0) {
+    return recentDialogs.filter((d) => d.at >= t0);
+  }
+  function withDialogs(res, t0) {
+    const dialogs = dialogsSince(t0);
+    if (!dialogs.length || !res || typeof res !== "object") return res;
+    const dismissed = dialogs.find((d) => d.result === "dismissed");
+    return {
+      ...res,
+      dialogs,
+      ...(dismissed
+        ? { dialogNote: `A ${dismissed.type}("${dismissed.message.slice(0, 120)}") was DISMISSED for safety; re-run with dialog:"accept" to accept it.` }
+        : {}),
+    };
+  }
+
+  // Set the moment this document starts unloading (link, form submit, location change), so a batch
+  // never runs its next step on a page that is about to disappear.
+  let leavingPage = false;
+  window.addEventListener("beforeunload", () => { leavingPage = true; }, true);
+  window.addEventListener("pagehide", () => { leavingPage = true; }, true);
+  try {
+    window.navigation?.addEventListener?.("navigate", (e) => {
+      if (!e.destination?.sameDocument && !e.hashChange && !e.downloadRequest) leavingPage = true;
+    });
+  } catch {
+    /* Navigation API unavailable */
+  }
+
+  /** Real condition wait (text / CSS selector / URL) driven by MutationObserver; works in background tabs. */
+  function waitForPageCondition({ text = "", selector = "", urlContains = "", timeoutMs = 8000 } = {}) {
+    const wantText = clean(text).toLowerCase();
+    const wantSel = String(selector || "").trim();
+    const wantUrl = String(urlContains || "").trim().toLowerCase();
+    const matches = () => {
+      if (wantSel) {
+        try {
+          if (!document.querySelector(wantSel)) return false;
+        } catch {
+          return false;
+        }
+      }
+      if (wantUrl && !location.href.toLowerCase().includes(wantUrl)) return false;
+      if (wantText && !clean(document.body?.innerText || "").toLowerCase().includes(wantText)) return false;
+      return Boolean(wantSel || wantText || wantUrl);
+    };
+    const t0 = performance.now();
+    return new Promise((resolve) => {
+      if (matches()) {
+        resolve({ matched: true, waitedMs: 0 });
+        return;
+      }
+      let done = false;
+      let queued = false;
+      const finish = (matched) => {
+        if (done) return;
+        done = true;
+        observer.disconnect();
+        clearInterval(poll);
+        clearTimeout(timer);
+        resolve({ matched, waitedMs: Math.round(performance.now() - t0) });
+      };
+      const check = () => {
+        if (matches()) finish(true);
+      };
+      const observer = new MutationObserver(() => {
+        if (queued) return;
+        queued = true;
+        queueMicrotask(() => {
+          queued = false;
+          check();
+        });
+      });
+      observer.observe(document.documentElement, { childList: true, subtree: true, characterData: true, attributes: true });
+      const poll = setInterval(check, 120);
+      const timer = setTimeout(() => finish(false), Math.max(100, Math.min(30000, Number(timeoutMs) || 8000)));
+    });
+  }
+
   let elementMap = new Map();
   let elementMetaMap = new Map();
   let observedUrl = "";
@@ -1103,9 +1200,23 @@
       const target = document.activeElement || document.body;
       const key = String(args.key || "Enter");
       if (pillLabel) pillLabel.textContent = `Pressing ${key}`;
-      target.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
-      target.dispatchEvent(new KeyboardEvent("keyup", { key, bubbles: true, cancelable: true }));
-      return { ok: true, verdict: "confirmed", key };
+      const codes = { Enter: 13, Escape: 27, Tab: 9, ArrowDown: 40, ArrowUp: 38, ArrowLeft: 37, ArrowRight: 39, Backspace: 8, " ": 32 };
+      const init = { key, code: key === " " ? "Space" : key, keyCode: codes[key] || 0, which: codes[key] || 0, bubbles: true, cancelable: true };
+      const proceed = target.dispatchEvent(new KeyboardEvent("keydown", init));
+      if (key === "Enter") target.dispatchEvent(new KeyboardEvent("keypress", init));
+      target.dispatchEvent(new KeyboardEvent("keyup", init));
+      // Synthetic Enter never triggers the browser's implicit form submission; do what a real Enter does.
+      let submitted = false;
+      if (proceed && key === "Enter" && target instanceof HTMLInputElement && target.form &&
+          !/^(button|submit|reset|checkbox|radio|file|image|hidden)$/i.test(target.type || "")) {
+        try {
+          target.form.requestSubmit();
+          submitted = true;
+        } catch {
+          /* invalid form: the page shows its own validation */
+        }
+      }
+      return { ok: true, verdict: "confirmed", key, ...(submitted ? { submitted: true } : {}) };
     }
 
     if (tool === "page.clickAt" || tool === "page.typeAt") {
@@ -1675,6 +1786,20 @@
   }
 
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+    // A message that sat in the queue while the page was frozen (e.g. by a native dialog) must never
+    // run late: the agent was already told it failed and may retry.
+    if (message?.deadline && Date.now() > Number(message.deadline)) {
+      sendResponse({
+        ok: false,
+        code: "EXPIRED",
+        error: `Command ${message.type} expired before the page could run it (the page was blocked); it was NOT executed.`,
+      });
+      return false;
+    }
+    if (message?.type === "UA_PING") {
+      sendResponse({ ok: true });
+      return false;
+    }
     if (message?.type === "UA_OBSERVE") {
       sendResponse({ ok: true, observation: observePage() });
       return false;
@@ -1692,8 +1817,10 @@
       return false;
     }
     if (message?.type === "UA_ACT") {
+      const t0 = Date.now();
+      stampAgentAction(message.action?.args || {});
       Promise.resolve(executeFastDomAction(message.action))
-        .then((res) => sendResponse(res))
+        .then((res) => sendResponse(withDialogs(res, t0)))
         .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
       return true;
     }
@@ -1751,19 +1878,46 @@
           if (!step || typeof step !== "object") continue;
           const tool = String(step.tool || "").trim();
           const args = step.args && typeof step.args === "object" ? step.args : {};
+          // Lets the service worker resume after this step if it navigates the page away.
+          chrome.runtime.sendMessage({ type: "UA_BATCH_PROGRESS", started: i, results }).catch(() => {});
           if (tool === "page.wait") {
+            if (args.text || args.selector || args.urlContains) {
+              const timeoutMs = Math.max(100, Math.min(30000, Number(args.timeoutMs) || 8000));
+              const w = await waitForPageCondition({ ...args, timeoutMs });
+              const want = args.text ? `text "${args.text}"` : args.selector ? `selector ${args.selector}` : `URL containing "${args.urlContains}"`;
+              results.push({
+                step: i + 1,
+                tool,
+                ok: w.matched,
+                matched: w.matched,
+                waitedMs: w.waitedMs,
+                ...(w.matched ? {} : { code: "WAIT_TIMEOUT", error: `Timed out after ${timeoutMs}ms waiting for ${want}` }),
+              });
+              if (!w.matched) {
+                return { ok: false, failedStep: i + 1, error: `Step ${i + 1} (wait) failed: Timed out after ${timeoutMs}ms waiting for ${want}`, code: "WAIT_TIMEOUT", results, observation: observePage() };
+              }
+              continue;
+            }
             const ms = Math.max(50, Math.min(8000, Number(args.ms) || 250));
-            if (!document.hidden) await sleep(ms);
+            await sleep(ms);
             results.push({ step: i + 1, tool, ok: true, waitedMs: ms });
             continue;
           }
-          const res = await executeFastDomAction({ tool, args: { ...args, fast: true } });
+          const stepT0 = Date.now();
+          stampAgentAction({ ...(message.dialog ? { dialog: message.dialog } : {}), ...args });
+          const res = withDialogs(await executeFastDomAction({ tool, args: { ...args, fast: true } }), stepT0);
           results.push({ step: i + 1, tool, ...res });
           if (!res?.ok) {
-            return { ok: false, failedStep: i + 1, results, observation: observePage() };
+            return { ok: false, failedStep: i + 1, error: `Step ${i + 1} (${tool}) failed: ${res?.error || res?.code || "unknown error"}`, ...(res?.code ? { code: res.code } : {}), results, observation: observePage() };
           }
-          if (!document.hidden && (tool === "page.click" || tool === "page.press" || args.submit)) {
+          if (tool === "page.click" || tool === "page.press" || args.submit || res?.submitted) {
             await sleep(25);
+            if (leavingPage) {
+              // The page is unloading: stop here; the service worker resumes the remaining steps on the
+              // new page. If the navigation gets cancelled, carry on after a short grace period.
+              await sleep(4000);
+              leavingPage = false;
+            }
           }
         }
         return { ok: true, completedSteps: results.length, results, observation: observePage() };

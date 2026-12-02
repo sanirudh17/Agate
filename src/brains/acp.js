@@ -297,7 +297,7 @@ export function resolveSupportedEffort(requested, availableIds = []) {
 }
 
 /**
- * Real OpenCode ACP brain (defaults to `opencode/tidepool-alpha-free`).
+ * Real OpenCode ACP brain (defaults to `opencode/deepseek-v4.1-flash-free`).
  * Reuses one ACP session across turns and supports batched action plans.
  */
 export class AcpBrain {
@@ -322,7 +322,7 @@ export class AcpBrain {
     command = "opencode",
     args = ["acp"],
     cwd = process.cwd(),
-    model = "opencode/tidepool-alpha-free",
+    model = "opencode/deepseek-v4.1-flash-free",
     effort = "",
     product = "trycua",
     batch = true,
