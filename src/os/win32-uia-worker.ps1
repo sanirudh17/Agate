@@ -5,7 +5,7 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 
-$nativeDll = Join-Path $env:TEMP "universal-cua-native-v25.dll"
+$nativeDll = Join-Path $env:TEMP "universal-cua-native-v36.dll"
 $nativeCs = @"
 using System;
 using System.Collections.Generic;
@@ -143,6 +143,7 @@ public class UniversalNativeInput {
   }
 
   public static void Click(int x, int y, uint downFlag, uint upFlag, int clickCount) {
+    AgateInputLease.Take(); UniversalDesktopOverlay.MarkRealInput();
     SetCursorPos(x, y);
     int n = Math.Max(1, Math.Min(3, clickCount));
     var inputs = new INPUT[n * 2];
@@ -154,10 +155,12 @@ public class UniversalNativeInput {
   }
 
   public static void Hover(int x, int y) {
+    AgateInputLease.Take(); UniversalDesktopOverlay.MarkRealInput();
     SetCursorPos(x, y);
   }
 
   public static void SmoothMove(int tx, int ty, int steps) {
+    AgateInputLease.Take(); UniversalDesktopOverlay.MarkRealInput();
     POINT cur;
     if (!GetCursorPos(out cur)) {
       SetCursorPos(tx, ty);
@@ -175,6 +178,7 @@ public class UniversalNativeInput {
   }
 
   public static void Wheel(int x, int y, int deltaY) {
+    AgateInputLease.Take(); UniversalDesktopOverlay.MarkRealInput();
     SetCursorPos(x, y);
     var inputs = new INPUT[1];
     inputs[0].type = 0;
@@ -184,6 +188,7 @@ public class UniversalNativeInput {
   }
 
   public static void Drag(int x1, int y1, int x2, int y2, int steps) {
+    AgateInputLease.Take(); UniversalDesktopOverlay.MarkRealInput();
     int count = Math.Max(6, Math.Min(40, steps));
     SetCursorPos(x1, y1);
     Thread.Sleep(40);
@@ -206,6 +211,7 @@ public class UniversalNativeInput {
   }
 
   public static void TypeUnicode(string text) {
+    AgateInputLease.Take(); UniversalDesktopOverlay.MarkRealInput();
     var list = new List<INPUT>(text.Length * 2);
     foreach (char c in text) {
       if (c == '\r') continue;
@@ -227,6 +233,7 @@ public class UniversalNativeInput {
   }
 
   public static void KeyChord(ushort[] mods, ushort vk) {
+    AgateInputLease.Take(); UniversalDesktopOverlay.MarkRealInput();
     var list = new List<INPUT>();
     foreach (ushort m in mods) {
       var d = new INPUT { type = 1 }; d.u.ki.wVk = m; list.Add(d);
@@ -525,6 +532,7 @@ public class UniversalNativeInput {
   // Briefly bring a window forward for input that has no background path, then hand the
   // foreground (and the user's cursor) back. Returns the previous foreground window.
   public static IntPtr BeginForegroundSwap(IntPtr target, out POINT cursor) {
+    AgateInputLease.Take();
     GetCursorPos(out cursor);
     IntPtr prev = GetForegroundWindow();
     if (target != IntPtr.Zero && RootOf(prev) != RootOf(target)) FocusHwnd(target);
@@ -559,46 +567,217 @@ public class UniversalNativeInput {
   public static bool IsForeground(IntPtr h) { return h != IntPtr.Zero && RootOf(GetForegroundWindow()) == RootOf(h); }
 }
 
-public class UniversalDesktopOverlayForm : Form {
-  [StructLayout(LayoutKind.Sequential)]
-  private struct BLENDFUNCTION {
-    public byte BlendOp;
-    public byte BlendFlags;
-    public byte SourceConstantAlpha;
-    public byte AlphaFormat;
+// Real input (the one mouse and keyboard) is a shared resource: parallel Agate sessions take turns.
+// Held from a session's first physical input until its request ends; waits at most 8 s.
+public static class AgateInputLease {
+  private static Mutex m = null;
+  private static bool owned = false;
+  public static void Take() {
+    try {
+      if (owned) return;
+      if (m == null) m = new Mutex(false, "Local\\AgateRealInputLease");
+      bool got = false;
+      try { got = m.WaitOne(8000); } catch (AbandonedMutexException) { got = true; }
+      owned = got;
+    } catch {}
   }
+  public static void ReleaseAll() {
+    try { if (owned && m != null) { owned = false; m.ReleaseMutex(); } } catch { owned = false; }
+  }
+}
+
+internal static class AgateLayered {
+  [StructLayout(LayoutKind.Sequential)]
+  private struct BLENDFUNCTION { public byte BlendOp; public byte BlendFlags; public byte SourceConstantAlpha; public byte AlphaFormat; }
   [StructLayout(LayoutKind.Sequential)]
   private struct SIZE { public int cx; public int cy; }
-
   [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
-  private static extern bool UpdateLayeredWindow(
-    IntPtr hwnd, IntPtr hdcDst, ref UniversalNativeInput.POINT pptDst, ref SIZE psize,
-    IntPtr hdcSrc, ref UniversalNativeInput.POINT pptSrc, uint crKey,
-    ref BLENDFUNCTION pblend, uint dwFlags);
-  [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
-  private static extern IntPtr GetDC(IntPtr hWnd);
-  [DllImport("user32.dll", ExactSpelling = true)]
-  private static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
-  [DllImport("gdi32.dll", ExactSpelling = true, SetLastError = true)]
-  private static extern IntPtr CreateCompatibleDC(IntPtr hDC);
-  [DllImport("gdi32.dll", ExactSpelling = true, SetLastError = true)]
-  private static extern bool DeleteDC(IntPtr hdc);
-  [DllImport("gdi32.dll", ExactSpelling = true)]
-  private static extern IntPtr SelectObject(IntPtr hDC, IntPtr hObject);
-  [DllImport("gdi32.dll", ExactSpelling = true, SetLastError = true)]
-  private static extern bool DeleteObject(IntPtr hObject);
+  private static extern bool UpdateLayeredWindow(IntPtr hwnd, IntPtr hdcDst, ref UniversalNativeInput.POINT pptDst, ref SIZE psize,
+    IntPtr hdcSrc, ref UniversalNativeInput.POINT pptSrc, uint crKey, ref BLENDFUNCTION pblend, uint dwFlags);
+  [DllImport("user32.dll", ExactSpelling = true)] private static extern IntPtr GetDC(IntPtr hWnd);
+  [DllImport("user32.dll", ExactSpelling = true)] private static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+  [DllImport("gdi32.dll", ExactSpelling = true)] private static extern IntPtr CreateCompatibleDC(IntPtr hDC);
+  [DllImport("gdi32.dll", ExactSpelling = true)] private static extern bool DeleteDC(IntPtr hdc);
+  [DllImport("gdi32.dll", ExactSpelling = true)] private static extern IntPtr SelectObject(IntPtr hDC, IntPtr hObject);
+  [DllImport("gdi32.dll", ExactSpelling = true)] private static extern bool DeleteObject(IntPtr hObject);
 
+  // True 32-bit premultiplied ARGB compositing.
+  public static void Push(IntPtr hwnd, Bitmap bmp, int left, int top) {
+    IntPtr screenDc = GetDC(IntPtr.Zero);
+    IntPtr memDc = CreateCompatibleDC(screenDc);
+    IntPtr hBitmap = IntPtr.Zero, oldBitmap = IntPtr.Zero;
+    try {
+      hBitmap = bmp.GetHbitmap(Color.FromArgb(0));
+      oldBitmap = SelectObject(memDc, hBitmap);
+      var size = new SIZE { cx = bmp.Width, cy = bmp.Height };
+      var src = new UniversalNativeInput.POINT { X = 0, Y = 0 };
+      var dst = new UniversalNativeInput.POINT { X = left, Y = top };
+      var blend = new BLENDFUNCTION { BlendOp = 0, BlendFlags = 0, SourceConstantAlpha = 255, AlphaFormat = 1 };
+      UpdateLayeredWindow(hwnd, screenDc, ref dst, ref size, memDc, ref src, 0, ref blend, 2);
+    } finally {
+      if (oldBitmap != IntPtr.Zero) SelectObject(memDc, oldBitmap);
+      if (hBitmap != IntPtr.Zero) DeleteObject(hBitmap);
+      DeleteDC(memDc);
+      ReleaseDC(IntPtr.Zero, screenDc);
+    }
+  }
+
+  public static GraphicsPath RoundedRect(RectangleF r, float radius) {
+    var path = new GraphicsPath();
+    float d = Math.Min(radius * 2f, Math.Min(r.Width, r.Height));
+    path.AddArc(r.X, r.Y, d, d, 180, 90);
+    path.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+    path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+    path.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+    path.CloseFigure();
+    return path;
+  }
+
+  public static Font HudFont(float px) {
+    try { return new Font("Segoe UI Variable Text", px, FontStyle.Regular, GraphicsUnit.Pixel); } catch {}
+    try { return new Font("Segoe UI", px, FontStyle.Regular, GraphicsUnit.Pixel); } catch {}
+    return new Font(FontFamily.GenericSansSerif, px, FontStyle.Regular, GraphicsUnit.Pixel);
+  }
+
+  public static float DpiScale(Control c) {
+    try { using (var g = c.CreateGraphics()) { return Math.Max(1f, g.DpiX / 96f); } } catch { return 1f; }
+  }
+}
+
+// The status pill: a dark capsule with a small pulsing accent dot and the current step.
+public class UniversalDesktopPillForm : Form {
+  private string text = "Agate working";
+  private double phase = 0;
+  private DateTime last = DateTime.UtcNow;
+  private int anchorX = 0, anchorTop = 0;
+  private Bitmap bmp = null;
+  private readonly System.Windows.Forms.Timer anim;
+
+  public UniversalDesktopPillForm() {
+    this.Text = "AgateDesktopPill";
+    this.AutoScaleMode = AutoScaleMode.None;
+    this.FormBorderStyle = FormBorderStyle.None;
+    this.ShowInTaskbar = false;
+    this.TopMost = true;
+    this.StartPosition = FormStartPosition.Manual;
+    this.Bounds = new Rectangle(-400, -400, 10, 10);
+    this.anim = new System.Windows.Forms.Timer();
+    this.anim.Interval = 33;
+    this.anim.Tick += (s, e) => { if (this.Visible) this.Render(); else this.anim.Stop(); };
+  }
+
+  protected override bool ShowWithoutActivation { get { return true; } }
+  protected override CreateParams CreateParams {
+    get { CreateParams cp = base.CreateParams; cp.ExStyle |= 0x080800A8; return cp; }
+  }
+  protected override void Dispose(bool disposing) {
+    if (disposing) { try { this.anim.Dispose(); } catch {} if (this.bmp != null) { this.bmp.Dispose(); this.bmp = null; } }
+    base.Dispose(disposing);
+  }
+
+  public void SetText(string t) { this.text = string.IsNullOrEmpty(t) ? "Agate working" : t; if (this.Visible) this.Render(); }
+  public void Place(int centerX, int top) { this.anchorX = centerX; this.anchorTop = top; }
+  public void Reveal() {
+    if (!this.Visible) { this.last = DateTime.UtcNow; this.Show(); }
+    this.Render();
+    if (!this.anim.Enabled) this.anim.Start();
+  }
+  public void Conceal() { this.anim.Stop(); if (this.Visible) this.Hide(); }
+
+  private void Render() {
+    if (!this.IsHandleCreated || this.IsDisposed) return;
+    float sc = AgateLayered.DpiScale(this);
+    DateTime now = DateTime.UtcNow;
+    double dt = Math.Min(0.05, (now - this.last).TotalSeconds);
+    this.last = now;
+    double t = now.TimeOfDay.TotalSeconds;
+    this.phase = (this.phase + dt * 0.55) % 1.0; // one ring every ~1.8 s
+
+    using (var font = AgateLayered.HudFont(11f * sc))
+    using (var sf = new StringFormat(StringFormat.GenericTypographic) { FormatFlags = StringFormatFlags.NoWrap | StringFormatFlags.MeasureTrailingSpaces, Trimming = StringTrimming.EllipsisCharacter }) {
+      float margin = 10f * sc;
+      float h = (float)Math.Round(24f * sc);
+      float mxW = 14f * sc;
+      // Lay the label out by its visible ink (not GDI's padded text box), so it is truly centred.
+      string label = this.text.Length > 48 ? this.text.Substring(0, 47) + "…" : this.text;
+      FontFamily ff = font.FontFamily;
+      RectangleF ink, cap;
+      using (var gp = new GraphicsPath()) { gp.AddString(label, ff, (int)FontStyle.Regular, font.Size, PointF.Empty, sf); ink = gp.GetBounds(); }
+      using (var hp = new GraphicsPath()) { hp.AddString("H", ff, (int)FontStyle.Regular, font.Size, PointF.Empty, sf); cap = hp.GetBounds(); }
+      // [pad][dot][gap][label][gap]: the label is centred in the space right of the dot, so the gap
+      // between dot and text equals the gap between text and the right edge.
+      float padX = 9f * sc, dotD = 4.6f * sc, gapX = 9f * sc;
+      float w = (float)Math.Round(padX + dotD + gapX + ink.Width + gapX);
+      int bw = (int)Math.Ceiling(w + margin * 2), bh = (int)Math.Ceiling(h + margin * 2);
+      if (this.bmp == null || this.bmp.Width != bw || this.bmp.Height != bh) {
+        if (this.bmp != null) this.bmp.Dispose();
+        this.bmp = new Bitmap(bw, bh, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+      }
+      using (var g = Graphics.FromImage(this.bmp)) {
+        g.Clear(Color.Transparent);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+        var rect = new RectangleF(margin, margin, w, h);
+        // soft shadow
+        for (int i = 3; i >= 1; i--) {
+          var sr = new RectangleF(rect.X - i * 0.6f * sc, rect.Y + i * 1.6f * sc, rect.Width + i * 1.2f * sc, rect.Height + i * 0.6f * sc);
+          using (var sp = AgateLayered.RoundedRect(sr, sr.Height / 2f))
+          using (var sb = new SolidBrush(Color.FromArgb(22, 0, 0, 0))) { g.FillPath(sb, sp); }
+        }
+        using (var path = AgateLayered.RoundedRect(rect, h / 2f)) {
+          using (var bg = new LinearGradientBrush(new PointF(0, rect.Top), new PointF(0, rect.Bottom), Color.FromArgb(245, 22, 22, 24), Color.FromArgb(245, 8, 8, 9))) g.FillPath(bg, path);
+          using (var rim = new Pen(Color.FromArgb(26, 255, 255, 255), Math.Max(1f, sc))) g.DrawPath(rim, path);
+        }
+        using (var hi = new Pen(Color.FromArgb(13, 255, 255, 255), Math.Max(1f, sc))) {
+          g.DrawLine(hi, rect.X + h / 2f, rect.Y + 1.5f * sc, rect.Right - h / 2f, rect.Y + 1.5f * sc);
+        }
+        // Agate's mark: a small accent dot sending out one faint ring at a time.
+        Color band = UniversalDesktopOverlay.Accent;
+        float gcx = rect.X + padX + dotD / 2f, gcy = rect.Y + h / 2f;
+        double f = this.phase % 1.0;
+        float rr = (float)(2.6f + f * 3f) * sc;
+        using (var rp = new Pen(Color.FromArgb((int)(255 * (1 - f) * 0.5), band.R, band.G, band.B), Math.Max(1f, sc)))
+          g.DrawEllipse(rp, gcx - rr, gcy - rr, rr * 2, rr * 2);
+        float cr = 2.3f * sc;
+        using (var cb = new SolidBrush(band)) g.FillEllipse(cb, gcx - cr, gcy - cr, cr * 2, cr * 2);
+        // Horizontal: ink centred in the pill. Vertical: capital height centred (descenders don't shift it).
+        float regionL = rect.X + padX + dotD;
+        // Optical nudge: 1 px left, so the label reads as centred next to the dot's soft halo.
+        float dx = regionL + ((rect.Right - regionL) - ink.Width) / 2f - ink.X - 1f * sc;
+        float dy = rect.Y + h / 2f - (cap.Y + cap.Height / 2f);
+        using (var tp = new GraphicsPath()) {
+          tp.AddString(label, ff, (int)FontStyle.Regular, font.Size, new PointF(dx, dy), sf);
+          using (var tb = new SolidBrush(Color.FromArgb(248, 237, 237, 239))) g.FillPath(tb, tp);
+        }
+      }
+      int left = this.anchorX - bw / 2;
+      int top = this.anchorTop - (int)margin;
+      var nb = new Rectangle(left, top, bw, bh);
+      if (this.Bounds != nb) this.Bounds = nb;
+      AgateLayered.Push(this.Handle, this.bmp, left, top);
+    }
+  }
+}
+
+public class UniversalDesktopOverlayForm : Form {
   private int cursorX = -200;
   private int cursorY = -200;
   private bool showCursor = false;
+  private bool active = false;
   private int pulseStage = 0;
   private string statusText = "Agate working";
   private bool hasSelectionBox = false;
   private Rectangle selectionBox = Rectangle.Empty;
+  private Rectangle lastFrame = Rectangle.Empty;
+  private float glowT = 0f;
   private Bitmap cachedBmp = null;
+  private readonly UniversalDesktopPillForm pill;
   private readonly System.Windows.Forms.Timer idleTimer;
   private readonly System.Windows.Forms.Timer pulseTimer;
   private readonly System.Windows.Forms.Timer statusResetTimer;
+  private readonly System.Windows.Forms.Timer watchTimer;
+  private readonly System.Windows.Forms.Timer fadeTimer;
 
   public UniversalDesktopOverlayForm() {
     UniversalNativeInput.EnableDpiAwareness();
@@ -609,41 +788,41 @@ public class UniversalDesktopOverlayForm : Form {
     this.TopMost = true;
     this.StartPosition = FormStartPosition.Manual;
     this.Bounds = UniversalNativeInput.GetFullScreenBounds();
+    this.pill = new UniversalDesktopPillForm();
+    var ph = this.pill.Handle; // create on this UI thread
 
     // Keep overlay steady across multi-step LLM thinking pauses (12s) so it never blinks off/on mid-task
     this.idleTimer = new System.Windows.Forms.Timer();
     this.idleTimer.Interval = 12000;
-    this.idleTimer.Tick += (s, e) => {
-      this.idleTimer.Stop();
-      this.statusResetTimer.Stop();
-      this.pulseTimer.Stop();
-      this.showCursor = false;
-      this.hasSelectionBox = false;
-      this.Hide();
-      if (this.cachedBmp != null) { this.cachedBmp.Dispose(); this.cachedBmp = null; }
-    };
+    this.idleTimer.Tick += (s, e) => { this.HideOverlay(); };
 
     // Prevents transient action labels ("Pressing Enter") from lingering after the action finishes
     this.statusResetTimer = new System.Windows.Forms.Timer();
     this.statusResetTimer.Interval = 900;
     this.statusResetTimer.Tick += (s, e) => {
       this.statusResetTimer.Stop();
-      if (this.Visible && this.statusText != "Agate working") {
-        this.statusText = "Agate working";
-        this.RenderLayered();
-      }
+      if (this.statusText != "Agate working") { this.statusText = "Agate working"; this.pill.SetText(this.statusText); }
     };
 
     this.pulseTimer = new System.Windows.Forms.Timer();
     this.pulseTimer.Interval = 32;
     this.pulseTimer.Tick += (s, e) => {
-      if (this.pulseStage > 0) {
-        this.pulseStage--;
-        this.RenderLayered();
-      } else {
-        this.pulseTimer.Stop();
-      }
+      if (this.pulseStage > 0) { this.pulseStage--; this.RenderLayered(); } else { this.pulseTimer.Stop(); }
     };
+
+    // Visuals follow the user's attention: shown only while the window Agate acts on is in front
+    // (or Agate is using the real mouse/keyboard). Switch to it and they appear; switch away and they go.
+    this.fadeTimer = new System.Windows.Forms.Timer();
+    this.fadeTimer.Interval = 16;
+    this.fadeTimer.Tick += (s, e) => {
+      this.glowT = Math.Min(1f, this.glowT + 0.07f); // ~230 ms ease-in of the edge glow
+      this.RenderLayered();
+      if (this.glowT >= 1f) this.fadeTimer.Stop();
+    };
+
+    this.watchTimer = new System.Windows.Forms.Timer();
+    this.watchTimer.Interval = 150;
+    this.watchTimer.Tick += (s, e) => { this.ApplyVisibility(); };
   }
 
   protected override void Dispose(bool disposing) {
@@ -651,6 +830,9 @@ public class UniversalDesktopOverlayForm : Form {
       try { this.idleTimer.Dispose(); } catch {}
       try { this.statusResetTimer.Dispose(); } catch {}
       try { this.pulseTimer.Dispose(); } catch {}
+      try { this.watchTimer.Dispose(); } catch {}
+      try { this.fadeTimer.Dispose(); } catch {}
+      try { this.pill.Dispose(); } catch {}
       if (this.cachedBmp != null) { this.cachedBmp.Dispose(); this.cachedBmp = null; }
     }
     base.Dispose(disposing);
@@ -672,20 +854,46 @@ public class UniversalDesktopOverlayForm : Form {
     if (this.Bounds != full) this.Bounds = full;
   }
 
+  private void Touch() {
+    this.active = true;
+    this.idleTimer.Stop();
+    this.idleTimer.Start();
+    if (!this.watchTimer.Enabled) this.watchTimer.Start();
+  }
+
+  public void ApplyVisibility() {
+    bool want = this.active && UniversalDesktopOverlay.InFront();
+    if (!want) {
+      if (this.Visible) this.Hide();
+      this.pill.Conceal();
+      return;
+    }
+    Rectangle frame;
+    bool hasFrame = UniversalDesktopOverlay.TryTargetFrame(out frame);
+    Rectangle full = UniversalNativeInput.GetFullScreenBounds();
+    Rectangle area = hasFrame ? frame : full;
+    this.pill.Place(area.Left + area.Width / 2, area.Top + (int)Math.Round(10 * AgateLayered.DpiScale(this)));
+    bool changed = !this.Visible || area != this.lastFrame;
+    this.lastFrame = area;
+    if (!this.Visible) { SyncFullBounds(); this.glowT = 0f; this.Show(); this.fadeTimer.Start(); }
+    this.pill.Reveal();
+    if (changed) this.RenderLayered();
+  }
+
   public void ActivateOverlay(string label) {
     string next = string.IsNullOrEmpty(label) ? "Agate working" : label;
     this.statusText = next;
+    this.pill.SetText(next);
     SyncFullBounds();
     if (!this.showCursor || this.cursorX < 0 || this.cursorY < 0) {
       this.cursorX = this.Width / 2;
       this.cursorY = (int)Math.Round(this.Height * 0.09);
       this.showCursor = true;
     }
-    if (!this.Visible) this.Show();
     this.statusResetTimer.Stop();
     if (next != "Agate working") this.statusResetTimer.Start();
-    this.idleTimer.Stop();
-    this.idleTimer.Start();
+    this.Touch();
+    this.ApplyVisibility();
     this.RenderLayered();
   }
 
@@ -694,13 +902,9 @@ public class UniversalDesktopOverlayForm : Form {
     this.cursorX = x - this.Bounds.Left;
     this.cursorY = y - this.Bounds.Top;
     this.showCursor = true;
-    if (!this.Visible) this.Show();
-    if (pulse) {
-      this.pulseStage = 7;
-      this.pulseTimer.Start();
-    }
-    this.idleTimer.Stop();
-    this.idleTimer.Start();
+    this.Touch();
+    this.ApplyVisibility();
+    if (pulse && this.Visible) { this.pulseStage = 7; this.pulseTimer.Start(); }
     this.RenderLayered();
   }
 
@@ -708,256 +912,202 @@ public class UniversalDesktopOverlayForm : Form {
     SyncFullBounds();
     int left = Math.Min(x1, x2) - this.Bounds.Left;
     int top = Math.Min(y1, y2) - this.Bounds.Top;
-    int width = Math.Max(2, Math.Abs(x2 - x1));
-    int height = Math.Max(2, Math.Abs(y2 - y1));
-    this.selectionBox = new Rectangle(left, top, width, height);
+    this.selectionBox = new Rectangle(left, top, Math.Max(2, Math.Abs(x2 - x1)), Math.Max(2, Math.Abs(y2 - y1)));
     this.hasSelectionBox = true;
-    if (!this.Visible) this.Show();
-    this.idleTimer.Stop();
-    this.idleTimer.Start();
+    this.Touch();
+    this.ApplyVisibility();
     this.RenderLayered();
   }
 
   public void ClearSelectionBox() {
     this.hasSelectionBox = false;
-    if (this.Visible) this.RenderLayered();
+    this.RenderLayered();
   }
 
   public void HideOverlay() {
+    this.active = false;
     this.idleTimer.Stop();
     this.statusResetTimer.Stop();
     this.pulseTimer.Stop();
+    this.watchTimer.Stop();
+    this.fadeTimer.Stop();
+    this.glowT = 0f;
     this.showCursor = false;
     this.hasSelectionBox = false;
+    this.lastFrame = Rectangle.Empty;
     this.Hide();
+    this.pill.Conceal();
     if (this.cachedBmp != null) { this.cachedBmp.Dispose(); this.cachedBmp = null; }
   }
 
-  private static GraphicsPath RoundedRect(RectangleF r, float radius) {
-    var path = new GraphicsPath();
-    float d = Math.Min(radius * 2f, Math.Min(r.Width, r.Height));
-    path.AddArc(r.X, r.Y, d, d, 180, 90);
-    path.AddArc(r.Right - d, r.Y, d, d, 270, 90);
-    path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
-    path.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
-    path.CloseFigure();
-    return path;
-  }
-
-  private static Font CreateHudFont(float fontPx) {
-    try { return new Font("Segoe UI Variable Text", fontPx, FontStyle.Regular, GraphicsUnit.Pixel); } catch {}
-    try { return new Font("Segoe UI Semibold", fontPx, FontStyle.Regular, GraphicsUnit.Pixel); } catch {}
-    return new Font(FontFamily.GenericSansSerif, fontPx, FontStyle.Regular, GraphicsUnit.Pixel);
-  }
-
-  // True 32-bit premultiplied ARGB compositing via UpdateLayeredWindow with reusable Bitmap buffer
-  // (avoids allocating 8MB full-screen bitmaps on every cursor frame so desktop stays buttery smooth).
   private void RenderLayered() {
-    if (!this.IsHandleCreated || this.IsDisposed) return;
+    if (!this.IsHandleCreated || this.IsDisposed || !this.Visible) return;
     int w = Math.Max(1, this.Width);
     int h = Math.Max(1, this.Height);
-
     if (this.cachedBmp == null || this.cachedBmp.Width != w || this.cachedBmp.Height != h) {
       if (this.cachedBmp != null) this.cachedBmp.Dispose();
       this.cachedBmp = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
     }
     var bmp = this.cachedBmp;
-    {
-      using (var g = Graphics.FromImage(bmp)) {
-        g.Clear(Color.Transparent);
-        g.SmoothingMode = SmoothingMode.AntiAlias;
-        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-        g.CompositingQuality = CompositingQuality.HighQuality;
-        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+    Color accent = UniversalDesktopOverlay.Accent;
+    using (var g = Graphics.FromImage(bmp)) {
+      g.Clear(Color.Transparent);
+      g.SmoothingMode = SmoothingMode.AntiAlias;
+      g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+      g.CompositingQuality = CompositingQuality.HighQuality;
+      g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+      float scale = AgateLayered.DpiScale(this);
 
-        float scale = 1f;
-        try {
-          using (var sg = this.CreateGraphics()) { scale = Math.Max(1f, sg.DpiX / 96f); }
-        } catch {}
-
-        // 1. Screen perimeter glow
-        {
-          float glowDepth = (float)Math.Round(34f * scale);
-          Color glowEdge = Color.FromArgb(208, 140, 98, 196);  // Luminous Agate amethyst edge
-          Color glowMid  = Color.FromArgb(88, 108, 74, 160);   // Deep dusk amethyst mid-falloff
-          Color glowZero = Color.FromArgb(0, 102, 68, 152);
-          var blend = new ColorBlend(3) {
-            Colors = new Color[] { glowEdge, glowMid, glowZero },
-            Positions = new float[] { 0f, 0.44f, 1f }
-          };
-
-          using (var topBr = new LinearGradientBrush(new PointF(0, 0), new PointF(0, glowDepth), glowEdge, glowZero)) {
-            topBr.InterpolationColors = blend;
-            g.FillRectangle(topBr, 0, 0, w, glowDepth);
-          }
-          using (var botBr = new LinearGradientBrush(new PointF(0, h), new PointF(0, h - glowDepth), glowEdge, glowZero)) {
-            botBr.InterpolationColors = blend;
-            g.FillRectangle(botBr, 0, h - glowDepth, w, glowDepth);
-          }
-          using (var leftBr = new LinearGradientBrush(new PointF(0, 0), new PointF(glowDepth, 0), glowEdge, glowZero)) {
-            leftBr.InterpolationColors = blend;
-            g.FillRectangle(leftBr, 0, 0, glowDepth, h);
-          }
-          using (var rightBr = new LinearGradientBrush(new PointF(w, 0), new PointF(w - glowDepth, 0), glowEdge, glowZero)) {
-            rightBr.InterpolationColors = blend;
-            g.FillRectangle(rightBr, w - glowDepth, 0, glowDepth, h);
-          }
-          float rimW = Math.Max(2.5f, 2.5f * scale);
-          using (var rimPen = new Pen(Color.FromArgb(232, 174, 138, 224), rimW)) {
-            g.DrawRectangle(rimPen, rimW / 2f, rimW / 2f, w - rimW, h - rimW);
-          }
-        }
-
-        // Optional live Google Lens precision selection box
-        if (this.hasSelectionBox && this.selectionBox.Width > 4 && this.selectionBox.Height > 4) {
-          var sr = new RectangleF(this.selectionBox.X, this.selectionBox.Y, this.selectionBox.Width, this.selectionBox.Height);
-          using (var sp = RoundedRect(sr, 10f * scale)) {
-            using (var sFill = new SolidBrush(Color.FromArgb(26, 146, 119, 176))) { g.FillPath(sFill, sp); }
-            using (var sStroke = new Pen(Color.FromArgb(228, 185, 163, 210), 2f * scale)) { g.DrawPath(sStroke, sp); }
-          }
-        }
-
-        // 2. Slim Agate floating HUD pill with exact vertical text centering
-        {
-          string text = string.IsNullOrEmpty(this.statusText) ? "Agate working" : this.statusText;
-          float fontPx = 11.5f * scale;
-          using (var font = CreateHudFont(fontPx))
-          using (var sfMeasure = new StringFormat(StringFormat.GenericTypographic) { FormatFlags = StringFormatFlags.NoWrap | StringFormatFlags.MeasureTrailingSpaces })
-          using (var sfDraw = new StringFormat(StringFormat.GenericTypographic) { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Near, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap }) {
-            float padL = 11f * scale;
-            float padR = 12f * scale;
-            float dotSize = 6f * scale;
-            float dotGap = 8f * scale;
-            float maxTextW = 360f * scale;
-            SizeF measured = g.MeasureString(text, font, (int)Math.Ceiling(maxTextW), sfMeasure);
-            float textW = Math.Min(maxTextW, (float)Math.Ceiling(measured.Width) + 2f * scale);
-            float pillW = (float)Math.Round(padL + dotSize + dotGap + textW + padR);
-            float pillH = (float)Math.Round(28f * scale);
-            float pillX = (float)Math.Round((w - pillW) / 2f);
-            float pillY = (float)Math.Round(12f * scale);
-
-            var shFar = new RectangleF(pillX - 1.5f * scale, pillY + 5f * scale, pillW + 3f * scale, pillH + 1.5f * scale);
-            using (var spFar = RoundedRect(shFar, (pillH + 1.5f * scale) / 2f))
-            using (var sbFar = new SolidBrush(Color.FromArgb(30, 0, 0, 0))) { g.FillPath(sbFar, spFar); }
-
-            var shNear = new RectangleF(pillX - 0.5f * scale, pillY + 2f * scale, pillW + 1f * scale, pillH + 0.5f * scale);
-            using (var spNear = RoundedRect(shNear, pillH / 2f))
-            using (var sbNear = new SolidBrush(Color.FromArgb(56, 0, 0, 0))) { g.FillPath(sbNear, spNear); }
-
-            var pillRect = new RectangleF(pillX, pillY, pillW, pillH);
-            using (var pillPath = RoundedRect(pillRect, pillH / 2f)) {
-              using (var bgGrad = new LinearGradientBrush(
-                new PointF(pillX, pillY), new PointF(pillX, pillY + pillH),
-                Color.FromArgb(242, 26, 26, 33), Color.FromArgb(244, 13, 13, 17))) {
-                g.FillPath(bgGrad, pillPath);
-              }
-              using (var outerRim = new Pen(Color.FromArgb(52, 255, 255, 255), Math.Max(1f, scale))) {
-                g.DrawPath(outerRim, pillPath);
-              }
-            }
-            var innerRect = new RectangleF(pillX + 1f * scale, pillY + 1f * scale, pillW - 2f * scale, pillH - 2f * scale);
-            using (var innerPath = RoundedRect(innerRect, (pillH - 2f * scale) / 2f))
-            using (var innerPen = new Pen(Color.FromArgb(24, 185, 163, 210), Math.Max(1f, 0.9f * scale))) {
-              g.DrawPath(innerPen, innerPath);
-            }
-
-            float dx = pillX + padL;
-            float dy = pillY + (pillH - dotSize) / 2f;
-            float haloPad = 2.6f * scale;
-            using (var haloBr = new SolidBrush(Color.FromArgb(84, 146, 119, 176))) {
-              g.FillEllipse(haloBr, dx - haloPad, dy - haloPad, dotSize + haloPad * 2f, dotSize + haloPad * 2f);
-            }
-            using (var dotBrush = new SolidBrush(Color.FromArgb(255, 196, 175, 224))) {
-              g.FillEllipse(dotBrush, dx, dy, dotSize, dotSize);
-            }
-
-            float textBoxX = dx + dotSize + dotGap;
-            float textBoxW = (pillX + pillW - padR) - textBoxX;
-            float textY = pillY + (pillH - measured.Height) / 2f - 0.4f * scale;
-            var txtRect = new RectangleF(textBoxX, textY, textBoxW, measured.Height + 2f * scale);
-            using (var txtBrush = new SolidBrush(Color.FromArgb(248, 237, 237, 239))) {
-              g.DrawString(text, font, txtBrush, txtRect, sfDraw);
-            }
-          }
-        }
-
-        // 3. Crisp Obsidian + Amethyst Agate agent arrow cursor + click ripple ring
-        if (this.showCursor) {
-          float cx = (float)Math.Round((double)this.cursorX);
-          float cy = (float)Math.Round((double)this.cursorY);
-          if (this.pulseStage > 0) {
-            float prog = (8 - this.pulseStage) / 7f;
-            float rad = (6f + prog * 18f) * scale;
-            int alpha = Math.Max(18, (int)(225 * (1f - prog)));
-            using (var rp = new Pen(Color.FromArgb(alpha, 185, 163, 210), 1.8f * scale)) {
-              g.DrawEllipse(rp, cx - rad, cy - rad, rad * 2f, rad * 2f);
-            }
-          }
-          PointF[] outerArrow = new PointF[] {
-            new PointF(cx, cy),
-            new PointF(cx + 16.5f * scale, cy + 8.6f * scale),
-            new PointF(cx + 9.2f * scale, cy + 10.8f * scale),
-            new PointF(cx + 6.1f * scale, cy + 18.2f * scale),
-          };
-          PointF[] shadowArrow = new PointF[] {
-            new PointF(cx + 1f * scale, cy + 1.5f * scale),
-            new PointF(cx + 17.5f * scale, cy + 10.1f * scale),
-            new PointF(cx + 10.2f * scale, cy + 12.3f * scale),
-            new PointF(cx + 7.1f * scale, cy + 19.7f * scale),
-          };
-          PointF[] accentArrow = new PointF[] {
-            new PointF(cx + 2.4f * scale, cy + 2.7f * scale),
-            new PointF(cx + 12.6f * scale, cy + 8.0f * scale),
-            new PointF(cx + 8.0f * scale, cy + 9.4f * scale),
-            new PointF(cx + 6.0f * scale, cy + 14.2f * scale),
-          };
-          using (var shBr = new SolidBrush(Color.FromArgb(72, 0, 0, 0)))
-          using (var fillBr = new SolidBrush(Color.FromArgb(250, 12, 12, 16)))
-          using (var rimPen = new Pen(Color.FromArgb(245, 243, 238, 248), 1.6f * scale) { LineJoin = LineJoin.Miter })
-          using (var accPen = new Pen(Color.FromArgb(230, 162, 130, 206), 1.1f * scale) { LineJoin = LineJoin.Miter }) {
-            g.FillPolygon(shBr, shadowArrow);
-            g.FillPolygon(fillBr, outerArrow);
-            g.DrawPolygon(rimPen, outerArrow);
-            g.DrawPolygon(accPen, accentArrow);
-          }
+      // 1. A soft glow rising from the inside edges of the window being worked on (no drawn line),
+      //    faded in when the overlay appears.
+      {
+        Rectangle area = this.lastFrame.IsEmpty ? UniversalNativeInput.GetFullScreenBounds() : this.lastFrame;
+        var r = new RectangleF(area.Left - this.Bounds.Left, area.Top - this.Bounds.Top, area.Width, area.Height);
+        float depth = 24f * scale;
+        int edgeA = (int)(62 * this.glowT);
+        if (edgeA > 0) {
+          Color c0 = Color.FromArgb(edgeA, accent.R, accent.G, accent.B);
+          Color c1 = Color.FromArgb(0, accent.R, accent.G, accent.B);
+          var blend = new ColorBlend(3) { Colors = new Color[] { c0, Color.FromArgb(edgeA / 4, accent.R, accent.G, accent.B), c1 }, Positions = new float[] { 0f, 0.45f, 1f } };
+          using (var br = new LinearGradientBrush(new PointF(0, r.Top - 0.5f), new PointF(0, r.Top + depth), c0, c1) { InterpolationColors = blend }) g.FillRectangle(br, r.Left, r.Top, r.Width, depth);
+          using (var br = new LinearGradientBrush(new PointF(0, r.Bottom + 0.5f), new PointF(0, r.Bottom - depth), c0, c1) { InterpolationColors = blend }) g.FillRectangle(br, r.Left, r.Bottom - depth, r.Width, depth);
+          using (var br = new LinearGradientBrush(new PointF(r.Left - 0.5f, 0), new PointF(r.Left + depth, 0), c0, c1) { InterpolationColors = blend }) g.FillRectangle(br, r.Left, r.Top, depth, r.Height);
+          using (var br = new LinearGradientBrush(new PointF(r.Right + 0.5f, 0), new PointF(r.Right - depth, 0), c0, c1) { InterpolationColors = blend }) g.FillRectangle(br, r.Right - depth, r.Top, depth, r.Height);
         }
       }
 
-      IntPtr screenDc = GetDC(IntPtr.Zero);
-      IntPtr memDc = CreateCompatibleDC(screenDc);
-      IntPtr hBitmap = IntPtr.Zero;
-      IntPtr oldBitmap = IntPtr.Zero;
-      try {
-        hBitmap = bmp.GetHbitmap(Color.FromArgb(0));
-        oldBitmap = SelectObject(memDc, hBitmap);
-        var size = new SIZE { cx = w, cy = h };
-        var pointSource = new UniversalNativeInput.POINT { X = 0, Y = 0 };
-        var topPos = new UniversalNativeInput.POINT { X = this.Bounds.Left, Y = this.Bounds.Top };
-        var blendFn = new BLENDFUNCTION {
-          BlendOp = 0, // AC_SRC_OVER
-          BlendFlags = 0,
-          SourceConstantAlpha = 255,
-          AlphaFormat = 1 // AC_SRC_ALPHA
+      if (this.hasSelectionBox && this.selectionBox.Width > 4 && this.selectionBox.Height > 4) {
+        var sr = new RectangleF(this.selectionBox.X, this.selectionBox.Y, this.selectionBox.Width, this.selectionBox.Height);
+        using (var sp = AgateLayered.RoundedRect(sr, 10f * scale)) {
+          using (var sFill = new SolidBrush(Color.FromArgb(24, accent.R, accent.G, accent.B))) { g.FillPath(sFill, sp); }
+          using (var sStroke = new Pen(Color.FromArgb(220, accent.R, accent.G, accent.B), 2f * scale)) { g.DrawPath(sStroke, sp); }
+        }
+      }
+
+      // 2. The agent cursor (in this session's colour), its click ripple and its name tag.
+      if (this.showCursor) {
+        float cx = (float)Math.Round((double)this.cursorX);
+        float cy = (float)Math.Round((double)this.cursorY);
+        if (this.pulseStage > 0) {
+          float prog = (8 - this.pulseStage) / 7f;
+          float rad = (6f + prog * 18f) * scale;
+          int alpha = Math.Max(18, (int)(225 * (1f - prog)));
+          using (var rp = new Pen(Color.FromArgb(alpha, accent.R, accent.G, accent.B), 1.8f * scale)) {
+            g.DrawEllipse(rp, cx - rad, cy - rad, rad * 2f, rad * 2f);
+          }
+        }
+        PointF[] outerArrow = new PointF[] {
+          new PointF(cx, cy), new PointF(cx + 16.5f * scale, cy + 8.6f * scale),
+          new PointF(cx + 9.2f * scale, cy + 10.8f * scale), new PointF(cx + 6.1f * scale, cy + 18.2f * scale),
         };
-        UpdateLayeredWindow(this.Handle, screenDc, ref topPos, ref size, memDc, ref pointSource, 0, ref blendFn, 2); // ULW_ALPHA = 2
-      } finally {
-        if (oldBitmap != IntPtr.Zero) SelectObject(memDc, oldBitmap);
-        if (hBitmap != IntPtr.Zero) DeleteObject(hBitmap);
-        DeleteDC(memDc);
-        ReleaseDC(IntPtr.Zero, screenDc);
+        PointF[] shadowArrow = new PointF[] {
+          new PointF(cx + 1f * scale, cy + 1.5f * scale), new PointF(cx + 17.5f * scale, cy + 10.1f * scale),
+          new PointF(cx + 10.2f * scale, cy + 12.3f * scale), new PointF(cx + 7.1f * scale, cy + 19.7f * scale),
+        };
+        PointF[] accentArrow = new PointF[] {
+          new PointF(cx + 2.4f * scale, cy + 2.7f * scale), new PointF(cx + 12.6f * scale, cy + 8.0f * scale),
+          new PointF(cx + 8.0f * scale, cy + 9.4f * scale), new PointF(cx + 6.0f * scale, cy + 14.2f * scale),
+        };
+        using (var shBr = new SolidBrush(Color.FromArgb(72, 0, 0, 0)))
+        using (var fillBr = new SolidBrush(Color.FromArgb(250, 12, 12, 16)))
+        using (var rimPen = new Pen(Color.FromArgb(245, 243, 238, 248), 1.6f * scale) { LineJoin = LineJoin.Miter })
+        using (var accPen = new Pen(Color.FromArgb(235, accent.R, accent.G, accent.B), 1.1f * scale) { LineJoin = LineJoin.Miter }) {
+          g.FillPolygon(shBr, shadowArrow);
+          g.FillPolygon(fillBr, outerArrow);
+          g.DrawPolygon(rimPen, outerArrow);
+          g.DrawPolygon(accPen, accentArrow);
+        }
       }
     }
+    AgateLayered.Push(this.Handle, bmp, this.Bounds.Left, this.Bounds.Top);
   }
 }
 
 public static class UniversalDesktopOverlay {
   public static volatile bool Suppressed = false;
+  // The window Agate is working on. Visuals appear only while it (or a dialog it owns) is in front.
+  public static long Target = 0;
+  // Set once Agate uses the real mouse/keyboard in the current request: that is always visible work.
+  public static volatile bool RealInput = false;
+  public static Color Accent = Color.FromArgb(255, 169, 139, 220);
+  public static string AgentTag = "";
   private static readonly object sync = new object();
   private static UniversalDesktopOverlayForm form = null;
   private static Thread uiThread = null;
   private static ManualResetEvent readyEvent = null;
   private static int lastX = -1;
   private static int lastY = -1;
+
+  [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr hWnd, uint cmd);
+  [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr hWnd);
+  [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(IntPtr hwnd, int attr, out UniversalNativeInput.RECT value, int size);
+
+  // One amethyst shade per session so parallel agents are told apart; the default session keeps lavender.
+  public static void SetAgent(string name) {
+    string n = (name ?? "").Trim();
+    if (n.Length == 0 || n.Equals("default", StringComparison.OrdinalIgnoreCase)) { AgentTag = ""; return; }
+    Color[] palette = new Color[] {
+      // Amethyst shades only: lavender, orchid, violet, mauve, lilac, plum.
+      Color.FromArgb(255, 169, 139, 220), Color.FromArgb(255, 196, 140, 232), Color.FromArgb(255, 155, 112, 222),
+      Color.FromArgb(255, 214, 150, 210), Color.FromArgb(255, 190, 160, 235), Color.FromArgb(255, 180, 120, 200),
+    };
+    uint h = 0;
+    foreach (char ch in n) h = unchecked(h * 31 + ch);
+    Accent = palette[h % (uint)palette.Length];
+    AgentTag = n.Length > 24 ? n.Substring(0, 24) : n;
+  }
+
+  public static void BeginRequest(long target) {
+    Target = target;
+    RealInput = false;
+  }
+
+  public static void SetTarget(long hwnd) {
+    if (hwnd == 0) return;
+    Target = UniversalNativeInput.RootOf(new IntPtr(hwnd)).ToInt64();
+    Reevaluate();
+  }
+
+  public static void MarkRealInput() {
+    if (RealInput) return;
+    RealInput = true;
+    Reevaluate();
+  }
+
+  public static bool InFront() {
+    if (RealInput) return true;
+    long t = Target;
+    if (t == 0) return false;
+    IntPtr target = new IntPtr(t);
+    if (!UniversalNativeInput.IsWindow(target) || IsIconic(target)) return false;
+    IntPtr root = UniversalNativeInput.RootOf(target);
+    IntPtr fg = UniversalNativeInput.RootOf(GetForegroundWindow());
+    for (int i = 0; i < 6 && fg != IntPtr.Zero; i++) {
+      if (fg == root) return true;
+      fg = GetWindow(fg, 4); // GW_OWNER: a dialog the target owns counts as the target
+    }
+    return false;
+  }
+
+  public static bool TryTargetFrame(out Rectangle frame) {
+    frame = Rectangle.Empty;
+    long t = Target;
+    if (t == 0) return false;
+    IntPtr h = UniversalNativeInput.RootOf(new IntPtr(t));
+    UniversalNativeInput.RECT r;
+    bool ok = DwmGetWindowAttribute(h, 9, out r, Marshal.SizeOf(typeof(UniversalNativeInput.RECT))) == 0; // DWMWA_EXTENDED_FRAME_BOUNDS
+    if (!ok) ok = UniversalNativeInput.GetWindowRect(h, out r);
+    if (!ok || (r.Right - r.Left) < 80 || (r.Bottom - r.Top) < 60) return false;
+    frame = Rectangle.Intersect(new Rectangle(r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top), UniversalNativeInput.GetFullScreenBounds());
+    return frame.Width > 0 && frame.Height > 0;
+  }
+
+  public static void Reevaluate() {
+    try {
+      if (form != null && !form.IsDisposed && form.IsHandleCreated) form.BeginInvoke((Action)(() => form.ApplyVisibility()));
+    } catch {}
+  }
 
   private static void EnsureStarted() {
     lock (sync) {
@@ -1028,6 +1178,8 @@ public static class UniversalDesktopOverlay {
     try {
       EnsureStarted();
       if (form == null || form.IsDisposed || !form.IsHandleCreated) return;
+      // Nobody can see it: jump straight there instead of spending ~70 ms animating.
+      if (!InFront()) { GlideFast(tx, ty, false); return; }
       var bounds = UniversalNativeInput.GetFullScreenBounds();
       int sx = lastX >= 0 ? lastX : bounds.Left + (bounds.Width / 2);
       int sy = lastY >= 0 ? lastY : bounds.Top + (int)Math.Round(bounds.Height * 0.09);
@@ -1048,6 +1200,7 @@ public static class UniversalDesktopOverlay {
 
   public static void ShowAtWindow(long hwndVal, string label) {
     try {
+      if (hwndVal != 0) SetTarget(hwndVal);
       Show(label);
       if (hwndVal != 0) {
         UniversalNativeInput.RECT r;
@@ -1210,7 +1363,7 @@ function Take-UiaSnapshot([string]$appFilter, [int]$maxDepth, [int]$maxNodes, [s
   } else {
     try { $targetHwnd = [long][UniversalNativeInput]::RootOf([IntPtr]$target.Current.NativeWindowHandle) } catch {}
   }
-  if ($targetHwnd -ne 0) { $script:lastTargetHwnd = $targetHwnd }
+  if ($targetHwnd -ne 0) { $script:lastTargetHwnd = $targetHwnd; [UniversalDesktopOverlay]::SetTarget([long]$targetHwnd) }
   if ([string]::IsNullOrWhiteSpace($rootRef)) { $script:uiaMap = @{}; $script:uiaRefHwnd = @{} }
   $isChromiumWin = $false
   try {
@@ -1579,7 +1732,7 @@ function Get-RefTarget([string]$ref) {
   if ($pid0 -ne 0 -and -not (Get-Process -Id $pid0 -ErrorAction SilentlyContinue)) {
     return @{ ok = $false; ref = $r; code = "STALE_REF"; error = "STALE_REF: the app that owned $r has exited - take a fresh os.snapshot" }
   }
-  if ($hwnd -ne [IntPtr]::Zero) { $script:lastTargetHwnd = [long]$hwnd }
+  if ($hwnd -ne [IntPtr]::Zero) { $script:lastTargetHwnd = [long]$hwnd; [UniversalDesktopOverlay]::SetTarget([long]$hwnd) }
   return @{ ok = $true; ref = $r; el = $el; hwnd = $hwnd; pid = $pid0; restored = $restored }
 }
 
@@ -1736,6 +1889,7 @@ function Restore-UserForeground([IntPtr]$prevFg, $res) {
   $script:pendingForeground = @{ prev = [long]$prevFg; pid = $tp; until = [DateTime]::UtcNow.AddMilliseconds(1500) }
 }
 
+try { [UniversalDesktopOverlay]::SetAgent([string]$env:AGATE_SESSION) } catch {}
 [Console]::Out.WriteLine('{"ready":true}')
 [Console]::Out.Flush()
 
@@ -1746,6 +1900,7 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
     $id = $req.id
     $res = $null
     [UniversalDesktopOverlay]::Suppressed = [bool]$req.silentOverlay
+    [UniversalDesktopOverlay]::BeginRequest([long]$script:lastTargetHwnd)
     if ([UniversalDesktopOverlay]::Suppressed) { [UniversalDesktopOverlay]::Hide() }
     switch ($req.op) {
       "clipboard" {
@@ -2260,7 +2415,7 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
             $ah = 0
             if ($null -ne $aw -and $aw -ne [System.Windows.Automation.AutomationElement]::RootElement) { try { $ah = [long]$aw.Current.NativeWindowHandle } catch {} }
             if ($ah -eq 0) { $sres = @{ ok = $false; code = "NO_TARGET_WINDOW"; error = "NO_TARGET_WINDOW: no window matches '$($step.title)'" } }
-            else { $script:lastTargetHwnd = $ah; $sres = @{ ok = $true; app = [string]$aw.Current.Name } }
+            else { $script:lastTargetHwnd = $ah; [UniversalDesktopOverlay]::SetTarget([long]$ah); $sres = @{ ok = $true; app = [string]$aw.Current.Name } }
           } elseif ($sop -eq "launch") {
             $movesFocus = $true
             $lTarget = [string]$step.app
@@ -2353,7 +2508,7 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
           } else {
             $sres = @{ ok = $false; error = "Unsupported batch op: $sop" }
           }
-          if ($sres.ok -and ($sop -eq "launch" -or $sop -eq "focus") -and $sres.hwnd) { $script:lastTargetHwnd = [long][UniversalNativeInput]::RootOf([IntPtr][long]$sres.hwnd) }
+          if ($sres.ok -and ($sop -eq "launch" -or $sop -eq "focus") -and $sres.hwnd) { $script:lastTargetHwnd = [long][UniversalNativeInput]::RootOf([IntPtr][long]$sres.hwnd); [UniversalDesktopOverlay]::SetTarget($script:lastTargetHwnd) }
           $sres.step = $stepIndex
           $batchResults += $sres
           if ($sres.ok -eq $false) { $failedStep = $stepIndex; break }
@@ -2707,4 +2862,5 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
     [Console]::Out.WriteLine($err)
     [Console]::Out.Flush()
   }
+  [AgateInputLease]::ReleaseAll()
 }

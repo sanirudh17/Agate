@@ -169,6 +169,11 @@ function tryAutoLaunchBrowser(browser = "chrome", initialUrl = "") {
   }
 }
 
+// Who is acting: AGATE_AGENT names this agent (its cursor gets a colour and a name tag);
+// otherwise each MCP server process is told apart by pid ("#1234", shown as "Agent N" only
+// when several agents act on the same page).
+const RELAY_AGENT = String(process.env.AGATE_AGENT || "").trim().slice(0, 24) || `#${process.pid}`;
+
 /**
  * Call the Agate Live Extension Relay hosted by `agate bridge` (`http://127.0.0.1:49200`).
  * Controls the user's real Chromium browser (Google Chrome by default, or any browser the
@@ -194,7 +199,7 @@ export async function callExtensionRelay(
     const res = await fetch(`${base}/relay/command`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ command, args, timeoutMs, browser: targetBrowser, strictBrowser: browserExplicit, waitConnectMs }),
+      body: JSON.stringify({ command, args: { agent: RELAY_AGENT, ...args }, timeoutMs, browser: targetBrowser, strictBrowser: browserExplicit, waitConnectMs }),
       signal: AbortSignal.timeout(timeoutMs + waitConnectMs + 3000),
     });
     const data = await res.json().catch(() => null);

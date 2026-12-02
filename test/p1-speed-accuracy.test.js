@@ -206,3 +206,26 @@ test("P2: a browser_wait that never matches is an error, not ok", async () => {
     mcp.close();
   }
 });
+
+test("Overlay: visuals only in front, one amethyst cursor per agent, real input takes turns", () => {
+  const bg = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
+  const content = readFileSync(new URL("../extension/content.js", import.meta.url), "utf8");
+  const panel = readFileSync(new URL("../extension/sidepanel.js", import.meta.url), "utf8");
+  const worker = readFileSync(new URL("../src/os/win32-uia-worker.ps1", import.meta.url), "utf8");
+  // Browser: shown only when the page (or Agate's side panel beside it) has focus.
+  assert.match(content, /document\.hasFocus\(\) \|\| panelFocused/);
+  assert.match(panel, /SIDEPANEL_FOCUS/);
+  assert.match(bg, /PANEL_FOCUS_QUERY/);
+  // No name tags; amethyst shades only; cursor tip lands on the target.
+  assert.doesNotMatch(content, /agent-tag/);
+  assert.match(content, /CURSOR_TIP/);
+  assert.doesNotMatch(worker, /AgentTag\)|string tag = /);
+  // The agent never acts in the user's tab by fallback.
+  assert.match(bg, /NO_AGENT_TAB/);
+  assert.match(bg, /continue in Agate's own window, never in the user's tab/);
+  // Desktop: target-window-in-front rule, soft edge glow, shared input lease.
+  assert.match(worker, /public static bool InFront\(\)/);
+  assert.match(worker, /AgateInputLease\.Take\(\); UniversalDesktopOverlay\.MarkRealInput\(\);/);
+  assert.match(worker, /\[AgateInputLease\]::ReleaseAll\(\)/);
+  assert.match(worker, /soft glow rising from the inside edges/);
+});

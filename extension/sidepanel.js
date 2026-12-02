@@ -10,6 +10,22 @@
 (() => {
   const hasChrome = typeof chrome !== "undefined" && Boolean(chrome.runtime?.connect);
 
+  // While the user types here, the page itself is not focused, yet they are watching it. Tell the
+  // background so the page keeps showing Agate's cursor and glow while this window is in front.
+  if (hasChrome) {
+    const reportFocus = () => {
+      const focused = document.hasFocus();
+      chrome.windows?.getCurrent?.((w) => {
+        if (chrome.runtime.lastError || !w) return;
+        chrome.runtime.sendMessage({ type: "SIDEPANEL_FOCUS", windowId: w.id, focused }, () => void chrome.runtime.lastError);
+      });
+    };
+    window.addEventListener("focus", reportFocus);
+    window.addEventListener("blur", reportFocus);
+    document.addEventListener("visibilitychange", reportFocus);
+    reportFocus();
+  }
+
   const DEFAULT_EFFORT_LEVELS = [
     { id: "low", label: "Low" },
     { id: "medium", label: "Medium" },

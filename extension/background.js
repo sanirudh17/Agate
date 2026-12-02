@@ -2044,7 +2044,32 @@ chrome.runtime.onConnect.addListener((port) => {
   });
 });
 
+// Windows whose Agate side panel has keyboard focus (the user is in that window, watching the page).
+const sidePanelFocus = new Map();
+async function tellActiveTabPanelFocus(windowId) {
+  const focused = sidePanelFocus.get(windowId) === true;
+  const [tab] = await chrome.tabs.query({ active: true, windowId }).catch(() => []);
+  if (tab?.id) chrome.tabs.sendMessage(tab.id, { type: "UA_PANEL_FOCUS", focused }).catch(() => {});
+}
+async function panelFocusForTab(tabId) {
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  return Boolean(tab && tab.active && sidePanelFocus.get(tab.windowId) === true);
+}
+chrome.tabs.onActivated.addListener(({ windowId }) => {
+  if (sidePanelFocus.has(windowId)) tellActiveTabPanelFocus(windowId);
+});
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (msg?.type === "PANEL_FOCUS_QUERY") {
+    panelFocusForTab(sender?.tab?.id).then((focused) => sendResponse({ focused })).catch(() => sendResponse({ focused: false }));
+    return true;
+  }
+  if (msg?.type === "SIDEPANEL_FOCUS" && typeof msg.windowId === "number") {
+    sidePanelFocus.set(msg.windowId, Boolean(msg.focused));
+    tellActiveTabPanelFocus(msg.windowId);
+    sendResponse({ ok: true });
+    return false;
+  }
   if (msg?.type === "UA_BATCH_PROGRESS" && sender?.tab?.id) {
     batchProgress.set(sender.tab.id, { started: Number(msg.started), results: Array.isArray(msg.results) ? msg.results : [] });
     return false;
@@ -2152,9 +2177,9 @@ const RELAY_BROWSER = (() => {
 })();
 const RELAY_CLIENT_ID = `${RELAY_BROWSER}_${Math.random().toString(36).slice(2, 10)}`;
 
-function bumpRelayOverlay(tabId, hideAfterMs = 6500) {
+function bumpRelayOverlay(tabId, agent = "", hideAfterMs = 6500) {
   if (!tabId || (currentRun && currentRun.tabId === tabId)) return;
-  chrome.tabs.sendMessage(tabId, { type: "UA_OVERLAY_START", showVisuals: true }).catch(() => {});
+  chrome.tabs.sendMessage(tabId, { type: "UA_OVERLAY_START", showVisuals: true, agent: String(agent || "") }).catch(() => {});
   const prev = relayOverlayTimers.get(tabId);
   if (prev) clearTimeout(prev);
   const timer = setTimeout(() => {
@@ -2166,7 +2191,7 @@ function bumpRelayOverlay(tabId, hideAfterMs = 6500) {
   relayOverlayTimers.set(tabId, timer);
 }
 
-async function resolveRelayTabId(requestedTabId) {
+async function resolveRelayTabId(requestedTabId, command = "") {
   if (requestedTabId !== undefined && requestedTabId !== null && Number(requestedTabId) > 0) {
     const t = await chrome.tabs.get(Number(requestedTabId)).catch(() => null);
     if (t?.id) {
@@ -2185,6 +2210,28 @@ async function resolveRelayTabId(requestedTabId) {
     const pinned = await chrome.tabs.get(lastRelayTabId).catch(() => null);
     if (pinned?.id) return pinned.id;
     lastRelayTabId = null;
+  }
+  // The agent's tab is gone: continue in Agate's own window, never in the user's tab.
+  const own = await agentWindow();
+  if (own) {
+    const [t] = await chrome.tabs.query({ active: true, windowId: own.id }).catch(() => []);
+    if (t?.id) {
+      rememberRelayTab(t.id);
+      return t.id;
+    }
+  }
+  // Going somewhere new needs no user tab at all: open it in Agate's (background) window.
+  if (command === "page.navigate") {
+    const created = await createTabInAgentWindow("about:blank", true);
+    if (created?.id) {
+      rememberRelayTab(created.id);
+      return created.id;
+    }
+  }
+  // Only reading ("what's on my screen") may fall back to the tab the user is looking at; an
+  // action there needs the tab named explicitly, so Agate never clicks or types into it by accident.
+  if (/^page\.(click|clickAt|type|typeAt|press|select|upload|scroll|batch|dismissCookies)$/.test(command)) {
+    throw new Error("NO_AGENT_TAB: Agate has no tab of its own open. Open the page first (browser_open), or pass tabId to act on one of the user's tabs.");
   }
   const active = await getActiveTab();
   if (active?.id) {
@@ -2552,7 +2599,7 @@ async function handleRelayCommand(command, args = {}) {
     return { ok: true, closedTabId: id };
   }
 
-  const tabId = await resolveRelayTabId(args.tabId);
+  const tabId = await resolveRelayTabId(args.tabId, command);
 
   if (command === "page.navigate") {
     const targetUrl = normalizeUrl(args.url);
@@ -2560,7 +2607,7 @@ async function handleRelayCommand(command, args = {}) {
     await chrome.tabs.update(tabId, { url: targetUrl });
     await waitForTabReady(tabId, 12000, targetUrl).catch(() => {});
     const ready = await ensureContentScript(tabId, targetUrl).catch(() => ({ restricted: true }));
-    if (!ready.restricted && args.showVisuals !== false) bumpRelayOverlay(tabId);
+    if (!ready.restricted && args.showVisuals !== false) bumpRelayOverlay(tabId, args.agent);
     const tab = await chrome.tabs.get(tabId).catch(() => null);
     const out = { ok: true, tabId, url: tab?.url || targetUrl, title: tab?.title || "" };
     if (!ready.restricted && (args.snapshot || args.read)) {
@@ -2635,7 +2682,7 @@ async function handleRelayCommand(command, args = {}) {
     if (args.action === "stop") {
       await sendTabMessage(tabId, { type: "UA_OVERLAY_STOP" }, 4000).catch(() => {});
     } else {
-      await sendTabMessage(tabId, { type: "UA_OVERLAY_START", showVisuals: true }, 4000).catch(() => {});
+      await sendTabMessage(tabId, { type: "UA_OVERLAY_START", showVisuals: true, agent: String(args.agent || "") }, 4000).catch(() => {});
     }
     return { ok: true, tabId };
   }
@@ -2719,7 +2766,7 @@ async function handleRelayCommand(command, args = {}) {
   }
 
   if (command === "page.batch") {
-    if (args.showVisuals !== false) bumpRelayOverlay(tabId);
+    if (args.showVisuals !== false) bumpRelayOverlay(tabId, args.agent);
     const steps = Array.isArray(args.steps) ? args.steps : [];
     const done = [];
     const navigations = [];
@@ -2776,7 +2823,7 @@ async function handleRelayCommand(command, args = {}) {
 
   const domTools = new Set(["page.click", "page.type", "page.select", "page.upload", "page.dismissCookies", "page.press", "page.scroll", "page.clickAt", "page.typeAt"]);
   if (domTools.has(command)) {
-    if (args.showVisuals !== false) bumpRelayOverlay(tabId);
+    if (args.showVisuals !== false) bumpRelayOverlay(tabId, args.agent);
     const cleanArgs = { ...args, fast: true };
     delete cleanArgs.tabId;
     delete cleanArgs.showVisuals;

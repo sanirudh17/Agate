@@ -112,9 +112,12 @@ test("extension removes gemini-decision-1 key support and provides auto-detected
 
   // Soft smoked-amethyst glow (zero yellow) + razor-sharp obsidian cursor + modern pill + screen-rect helper
   assert.doesNotMatch(contentJs, /217,\s*165,\s*110/);
-  assert.match(contentJs, /146,\s*119,\s*176/);
   assert.match(contentJs, /#0b0b0f/);
-  assert.match(contentJs, /#9277b0/);
+  // Visuals only on the page in front of the user; one accent colour per agent; minimal pulsing mark.
+  assert.match(contentJs, /function overlayInFront\(\)/);
+  assert.match(contentJs, /document\.hasFocus\(\)/);
+  assert.match(contentJs, /--ua-accent/);
+  assert.match(contentJs, /canvas\.matrix/);
   assert.match(contentJs, /async function glideCursorToElement/);
   assert.match(contentJs, /\.target-ring/);
   assert.match(contentJs, /UA_COMPUTE_SCREEN_RECT/);

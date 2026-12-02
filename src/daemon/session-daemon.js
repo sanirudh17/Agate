@@ -62,7 +62,7 @@ export async function startDaemonServer({
   persistState = true,
 } = {}) {
   const token = randomBytes(16).toString("hex");
-  const computerUse = createComputerUseTools();
+  const computerUse = createComputerUseTools({ session });
   const osRegistry = new ToolRegistry({ allowOsInput: Boolean(allowOsInput) });
   osRegistry.registerAll(computerUse.tools);
 

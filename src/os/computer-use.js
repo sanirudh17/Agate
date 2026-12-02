@@ -86,6 +86,12 @@ export class PersistentPowerShellWorker {
   #nextId = 1;
   #pending = new Map();
   #buffer = "";
+  #env = {};
+
+  /** @param {{ session?: string }} [opts] session names this worker's cursor (colour + tag) on screen. */
+  constructor({ session = "" } = {}) {
+    if (session) this.#env = { AGATE_SESSION: String(session) };
+  }
 
   async #ensureStarted() {
     if (this.#child && !this.#child.killed) return;
@@ -95,7 +101,7 @@ export class PersistentPowerShellWorker {
       const child = spawn(
         "powershell.exe",
         ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", WORKER_SCRIPT],
-        { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] },
+        { windowsHide: true, stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, ...this.#env } },
       );
       this.#child = child;
       let stderr = "";
@@ -190,7 +196,8 @@ export class PersistentPowerShellWorker {
  */
 export function createComputerUseTools({
   platform = process.platform,
-  worker = new PersistentPowerShellWorker(),
+  session = "",
+  worker = new PersistentPowerShellWorker({ session }),
 } = {}) {
   const ensureWindows = () => {
     if (platform !== "win32") {

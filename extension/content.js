@@ -133,6 +133,113 @@
   let blockInput = false;
   let takeoverActive = false;
   let cursorPos = { x: -1, y: -1 };
+  let matrixCanvas = null;
+  let matrixRaf = 0;
+  const CURSOR_TIP = { x: 4, y: 3 }; // arrow tip within the 28px cursor glyph (path starts at 3.5,2.5 of 24)
+  const agentsSeen = new Map(); // agent id -> last seen ms
+
+  // Agate draws its glow, cursor and pill only on a page the user is looking at: the tab is
+  // showing AND its window has OS focus (the page itself, or Agate's side panel next to it).
+  // Work in Agate's background window (or in a window the user has switched away from) runs
+  // without any visuals, which also keeps screenshots clean.
+  let panelFocused = false;
+  function overlayInFront() {
+    try {
+      return document.visibilityState === "visible" && (document.hasFocus() || panelFocused);
+    } catch {
+      return false;
+    }
+  }
+
+  function syncOverlayVisibility() {
+    if (!overlayHost) return;
+    const show = overlayInFront();
+    overlayHost.style.display = show ? "" : "none";
+    if (show) startMatrix();
+  }
+  window.addEventListener("focus", syncOverlayVisibility, true);
+  window.addEventListener("blur", () => setTimeout(syncOverlayVisibility, 0), true);
+  document.addEventListener("visibilitychange", syncOverlayVisibility, true);
+
+  // One colour per agent so parallel agents are told apart; a single unnamed agent keeps Agate lavender.
+  const AGENT_COLORS = ["#a98bdc", "#c48ce8", "#9b70de", "#d696d2", "#bea0eb", "#b478c8"]; // all amethyst shades
+  function applyAgentIdentity(agent) {
+    const id = String(agent || "").trim();
+    const now = Date.now();
+    if (id) agentsSeen.set(id, now);
+    for (const [k, t] of agentsSeen) if (now - t > 20000) agentsSeen.delete(k);
+    if (!overlayHost) return;
+    const named = id && !id.startsWith("#");
+    const crowd = agentsSeen.size > 1;
+    let color = AGENT_COLORS[0];
+    if (id && (named || crowd)) {
+      let h = 0;
+      for (const ch of id) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+      color = AGENT_COLORS[h % AGENT_COLORS.length];
+    }
+    overlayHost.style.setProperty("--ua-accent", color);
+  }
+
+  // Agate's mark: a small amethyst dot that sends out one faint ring at a time while working.
+  // Paused turns it amber and still; done turns it green and still.
+  const MX = { W: 14, H: 14 };
+  const MX_PALETTE = {
+    working: [169, 139, 220],
+    stopped: [169, 139, 220],
+    paused: [226, 160, 96],
+    done: [64, 200, 150],
+  };
+  let mxPhase = 0;
+  let mxSwell = 0; // ring strength, eased between states
+  let mxLast = 0;
+  const reducedMotion = () => {
+    try { return window.matchMedia("(prefers-reduced-motion: reduce)").matches; } catch { return false; }
+  };
+  const rgba = (c, a) => `rgba(${c[0]},${c[1]},${c[2]},${Math.max(0, Math.min(1, a)).toFixed(3)})`;
+
+  function drawMatrix(nowMs) {
+    const c = matrixCanvas;
+    if (!c) return;
+    const ctx = c.getContext("2d");
+    if (!ctx) return;
+    const dpr = c._dpr || 1;
+    const t = nowMs / 1000;
+    const dt = mxLast ? Math.min(0.05, t - mxLast) : 0.016;
+    mxLast = t;
+    const state = pillEl?.dataset.state || "working";
+    const col = MX_PALETTE[state] || MX_PALETTE.working;
+    const flowing = state === "working" || state === "stopped";
+    mxSwell += ((flowing ? 1 : 0) - mxSwell) * Math.min(1, dt * 5);
+    mxPhase = (mxPhase + dt * 0.55) % 1;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, MX.W, MX.H);
+    const cx = MX.W / 2, cy = MX.H / 2;
+    if (mxSwell > 0.01) {
+      const f = mxPhase;
+      ctx.beginPath();
+      ctx.arc(cx, cy, 3 + f * 3.6, 0, Math.PI * 2);
+      ctx.lineWidth = 1;
+      ctx.strokeStyle = rgba(col, (1 - f) * 0.5 * mxSwell);
+      ctx.stroke();
+    }
+    ctx.beginPath();
+    ctx.arc(cx, cy, 2.6, 0, Math.PI * 2);
+    ctx.fillStyle = rgba(col, 1);
+    ctx.fill();
+  }
+
+  function startMatrix() {
+    if (matrixRaf || !matrixCanvas) return;
+    const tick = (ts) => {
+      matrixRaf = 0;
+      if (!matrixCanvas || !overlayHost || overlayHost.style.display === "none") return;
+      drawMatrix(ts);
+      const state = pillEl?.dataset.state || "working";
+      const settled = state !== "working" && state !== "stopped" && mxSwell < 0.01;
+      if (!reducedMotion() && !settled) matrixRaf = requestAnimationFrame(tick);
+    };
+    matrixRaf = requestAnimationFrame(tick);
+  }
 
   const BLOCKED_EVENTS = [
     "pointerdown", "pointerup", "mousedown", "mouseup", "click", "dblclick",
@@ -732,7 +839,7 @@
   /* Subtle warm outer border + GPU ghost cursor overlay              */
   /* ---------------------------------------------------------------- */
 
-  function ensureOverlay({ profile = "unified", showVisuals = true, forceWorking = false } = {}) {
+  function ensureOverlay({ profile = "unified", showVisuals = true, forceWorking = false, agent = "" } = {}) {
     blockInput = profile === "comet";
     takeoverActive = true;
     if (!showVisuals) {
@@ -741,6 +848,7 @@
     }
 
     if (overlayHost) {
+      applyAgentIdentity(agent);
       // Never clobber an active Paused state when background.js sends UA_OVERLAY_START mid-step or on tab return!
       if (!forceWorking && pillEl?.dataset.state === "paused") {
         return;
@@ -760,22 +868,15 @@
       *, *::before, *::after { box-sizing: border-box; }
       .hairline-border {
         position: fixed; inset: 0; pointer-events: none;
-        box-shadow:
-          inset 0 0 0 2.5px rgba(154, 116, 204, 0.90),
-          inset 0 0 20px 4px rgba(132, 92, 186, 0.56),
-          inset 0 0 50px 10px rgba(102, 68, 152, 0.32);
-        animation: ua-glow-breathe 2.8s ease-in-out infinite;
+        box-shadow: inset 0 0 26px 2px color-mix(in srgb, var(--ua-accent, #a98bdc) 26%, transparent);
+        animation: ua-fade-in 600ms ease-out both;
       }
-      @keyframes ua-glow-breathe {
-        0%, 100% { opacity: 1; }
-        50% { opacity: 0.78; }
-      }
+      @keyframes ua-fade-in { from { opacity: 0; } to { opacity: 1; } }
       .target-ring {
         position: fixed; top: 0; left: 0; pointer-events: none;
-        border: 1.5px solid rgba(185, 163, 210, 0.92);
-        background: rgba(146, 119, 176, 0.14);
+        background: color-mix(in srgb, var(--ua-accent, #a98bdc) 9%, transparent);
         border-radius: 8px;
-        box-shadow: 0 0 0 3px rgba(146, 119, 176, 0.20), 0 6px 18px rgba(0, 0, 0, 0.28);
+        box-shadow: 0 0 14px 3px color-mix(in srgb, var(--ua-accent, #a98bdc) 28%, transparent);
         opacity: 0;
         transition: opacity 140ms ease, transform 170ms cubic-bezier(0.16, 1, 0.3, 1), width 170ms ease, height 170ms ease;
       }
@@ -791,8 +892,8 @@
       .agent-cursor svg { display: block; overflow: visible; }
       .agent-cursor .ring {
         position: absolute; top: -9px; left: -9px; width: 24px; height: 24px;
-        border-radius: 999px; border: 2px solid rgba(185, 163, 210, 0.96);
-        box-shadow: 0 0 12px rgba(146, 119, 176, 0.62);
+        border-radius: 999px; border: 2px solid var(--ua-accent, #a98bdc); margin: 0 0 0 1px;
+        box-shadow: 0 0 10px color-mix(in srgb, var(--ua-accent, #a98bdc) 55%, transparent);
         opacity: 0; transform: scale(0.4);
       }
       .agent-cursor.pulse .ring { animation: ua-pulse 280ms ease-out forwards; }
@@ -800,37 +901,32 @@
       .pill {
         position: fixed; left: 50%; top: 10px; transform: translateX(-50%);
         display: inline-flex; align-items: center;
-        height: 30px; padding: 0 5px 0 10px; pointer-events: auto;
-        background: linear-gradient(180deg, rgba(24, 24, 30, 0.95) 0%, rgba(13, 13, 17, 0.95) 100%);
+        height: 30px; padding: 0 4px 0 9px; pointer-events: auto;
+        background: linear-gradient(180deg, rgba(22, 22, 24, 0.96) 0%, rgba(8, 8, 9, 0.96) 100%);
         color: #ededef;
-        backdrop-filter: blur(22px) saturate(140%);
-        border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 999px;
+        border: 1px solid rgba(255, 255, 255, 0.10); border-radius: 15px;
         font-size: 11.5px; font-weight: 500; line-height: 1; letter-spacing: -0.012em;
         box-shadow:
-          0 10px 26px -4px rgba(0, 0, 0, 0.54),
-          0 2px 5px rgba(0, 0, 0, 0.34),
-          inset 0 1px 0 rgba(255, 255, 255, 0.10);
+          0 6px 18px rgba(0, 0, 0, 0.40),
+          0 1px 2px rgba(0, 0, 0, 0.35),
+          inset 0 1px 0 rgba(255, 255, 255, 0.05);
         user-select: none;
         z-index: 4;
+        animation: ua-pill-open 320ms cubic-bezier(0.16, 1, 0.3, 1) both;
+      }
+      @keyframes ua-pill-open {
+        from { clip-path: inset(0 calc(50% - 15px) round 15px); opacity: 0.3; }
+        to { clip-path: inset(0 0 round 15px); opacity: 1; }
       }
       .pill-left {
         display: flex; align-items: center; justify-content: center;
-        flex-shrink: 0; width: 10px; height: 22px;
+        flex-shrink: 0; width: 14px; height: 22px;
       }
-      .dot {
-        flex-shrink: 0; width: 6px; height: 6px; border-radius: 999px;
-        background: #b9a3d2;
-        box-shadow: 0 0 0 2.5px rgba(146, 119, 176, 0.28), 0 0 9px rgba(185, 163, 210, 0.72);
-        animation: ua-dot-pulse 1.6s ease-in-out infinite;
-      }
-      .pill[data-state="paused"] .dot { background: #d49b6a; box-shadow: 0 0 0 2.5px rgba(212, 155, 106, 0.24); animation: none; }
-      .pill[data-state="done"] .dot { background: #34d399; box-shadow: 0 0 0 2.5px rgba(52, 211, 153, 0.24); animation: none; }
-      .pill[data-state="stopped"] .dot { background: #f06e75; box-shadow: 0 0 0 2.5px rgba(240, 110, 117, 0.24); animation: none; }
-      @keyframes ua-dot-pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.52; transform: scale(0.84); } }
+      canvas.matrix { display: block; width: 14px; height: 14px; }
       .label {
         display: inline-flex; align-items: center; justify-content: center;
-        flex: 1 1 auto; min-width: 68px; max-width: 280px; height: 22px;
-        padding: 0 10px; color: #ededef; text-align: center;
+        flex: 1 1 auto; min-width: 60px; max-width: 280px; height: 22px;
+        padding: 0 9px 0 5px; color: #ededef; text-align: center;
         white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
         line-height: 22px;
       }
@@ -853,7 +949,7 @@
       button.icon-btn.stop:hover { background: rgba(240, 110, 117, 0.28); }
       [hidden] { display: none !important; }
       @media (prefers-reduced-motion: reduce) {
-        .hairline-border, .dot { animation: none !important; }
+        .hairline-border, .pill { animation: none !important; }
       }
     `;
     root.appendChild(sheet);
@@ -871,7 +967,7 @@
     const startX = Math.round(window.innerWidth * 0.5);
     const startY = 74;
     cursorPos = { x: startX, y: startY };
-    cursorEl.style.transform = `translate3d(${startX}px,${startY}px,0)`;
+    cursorEl.style.transform = `translate3d(${startX - CURSOR_TIP.x}px,${startY - CURSOR_TIP.y}px,0)`;
     const svgNS = "http://www.w3.org/2000/svg";
     const svg = document.createElementNS(svgNS, "svg");
     svg.setAttribute("width", "28");
@@ -890,7 +986,7 @@
     const pAccent = document.createElementNS(svgNS, "path");
     pAccent.setAttribute("d", "M5.8 5.2L15.6 10.3L11.2 11.7L9.3 16.3L5.8 5.2Z");
     pAccent.setAttribute("fill", "none");
-    pAccent.setAttribute("stroke", "#9277b0");
+    pAccent.setAttribute("stroke", "var(--ua-accent, #a98bdc)");
     pAccent.setAttribute("stroke-width", "1.1");
     pAccent.setAttribute("stroke-linejoin", "miter");
     svg.append(pOuter, pAccent);
@@ -929,9 +1025,13 @@
     pillEl.dataset.state = "working";
     const leftSlot = document.createElement("div");
     leftSlot.className = "pill-left";
-    const dot = document.createElement("span");
-    dot.className = "dot";
-    leftSlot.appendChild(dot);
+    matrixCanvas = document.createElement("canvas");
+    matrixCanvas.className = "matrix";
+    const dpr = Math.max(1, Math.min(3, window.devicePixelRatio || 1));
+    matrixCanvas._dpr = dpr;
+    matrixCanvas.width = Math.round(MX.W * dpr);
+    matrixCanvas.height = Math.round(MX.H * dpr);
+    leftSlot.appendChild(matrixCanvas);
 
     pillLabel = document.createElement("span");
     pillLabel.className = "label";
@@ -1004,6 +1104,20 @@
     (document.documentElement || document.body).appendChild(overlayHost);
     // Keep agent cursor visibly active from overlay mount until pause/done/stop (no 650ms flicker!)
     if (cursorEl) cursorEl.classList.add("active");
+    applyAgentIdentity(agent);
+    mxSwell = 0;
+    mxLast = 0;
+    syncOverlayVisibility();
+    try {
+      chrome.runtime.sendMessage({ type: "PANEL_FOCUS_QUERY" }, (resp) => {
+        if (chrome.runtime.lastError) return;
+        panelFocused = Boolean(resp?.focused);
+        syncOverlayVisibility();
+      });
+    } catch {
+      /* extension reloaded */
+    }
+    drawMatrix(performance.now());
   }
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -1029,7 +1143,8 @@
     cursorEl.hidden = false;
     cursorEl.classList.add("active");
     cursorPos = { x: Math.round(x), y: Math.round(y) };
-    cursorEl.style.transform = `translate3d(${cursorPos.x}px,${cursorPos.y}px,0)`;
+    // Offset by the arrow's tip so the tip (not the glyph's corner) sits exactly on the target.
+    cursorEl.style.transform = `translate3d(${cursorPos.x - CURSOR_TIP.x}px,${cursorPos.y - CURSOR_TIP.y}px,0)`;
     if (pulse) {
       cursorEl.classList.remove("pulse");
       void cursorEl.offsetWidth;
@@ -1047,7 +1162,7 @@
     if (actionLabel && pillLabel) pillLabel.textContent = actionLabel;
     // In background tabs Chrome/Edge aggressively throttle setTimeout (1s-60s+):
     // skip animation sleeps so background tasks run at full speed with zero stalling!
-    if (document.hidden) return;
+    if (document.hidden || !overlayInFront()) return;
     const r = el.getBoundingClientRect();
     const cx = r.left + r.width / 2;
     const cy = r.top + r.height / 2;
@@ -1076,6 +1191,7 @@
   function updateOverlayState(state, message) {
     if (!pillEl) return;
     pillEl.dataset.state = state;
+    startMatrix();
     if (message) pillLabel.textContent = message;
     if (state === "paused") {
       if (pillEl._makeIcon) pauseBtn.replaceChildren(pillEl._makeIcon("play"));
@@ -1100,6 +1216,9 @@
 
   function removeOverlay() {
     takeoverActive = false;
+    if (matrixRaf) cancelAnimationFrame(matrixRaf);
+    matrixRaf = 0;
+    matrixCanvas = null;
     overlayHost?.remove();
     overlayHost = null;
     cursorEl = null;
@@ -1867,6 +1986,12 @@
     }
     if (message?.type === "UA_OVERLAY_START") {
       ensureOverlay(message);
+      sendResponse({ ok: true });
+      return false;
+    }
+    if (message?.type === "UA_PANEL_FOCUS") {
+      panelFocused = Boolean(message.focused);
+      syncOverlayVisibility();
       sendResponse({ ok: true });
       return false;
     }
