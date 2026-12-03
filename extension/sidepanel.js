@@ -747,7 +747,22 @@
       requestModelEfforts(provider.id, modelId);
     };
 
+    // "Cloudflare Workers AI / Gemma 4" -> a "Cloudflare Workers AI" group header + "Gemma 4", so
+    // names aren't all cut off at the same repeated prefix.
+    const splitLabel = (label) => {
+      const i = label.lastIndexOf(" / ");
+      return i > 0 ? [label.slice(0, i), label.slice(i + 3)] : ["", label];
+    };
+    let lastGroup = null;
     for (const m of filtered.slice(0, 80)) {
+      const [group, shortName] = splitLabel(String(m.label || m.id));
+      if (group && group !== lastGroup) {
+        const head = document.createElement("div");
+        head.className = "model-group-head";
+        head.textContent = group;
+        els.modelList.appendChild(head);
+      }
+      lastGroup = group;
       const btn = document.createElement("button");
       btn.type = "button";
       const isSelected = state.provider === provider.id && state.model === m.id;
@@ -757,11 +772,18 @@
 
       const name = document.createElement("span");
       name.className = "model-option-name";
-      name.textContent = m.label || m.id;
-      const badge = document.createElement("span");
-      badge.className = "model-badge";
-      badge.textContent = isSelected ? "Active" : m.badge || provider.protocol.toUpperCase();
-      btn.append(name, badge);
+      name.textContent = shortName;
+      btn.title = m.label && m.label !== m.id ? `${m.label}
+${m.id}` : m.id;
+      btn.append(name);
+      // The provider's protocol is the same on every row: only show a badge that tells something.
+      const badgeText = isSelected ? "Active" : m.badge && m.badge.toLowerCase() !== String(provider.protocol).toLowerCase() ? m.badge : "";
+      if (badgeText) {
+        const badge = document.createElement("span");
+        badge.className = "model-badge";
+        badge.textContent = badgeText;
+        btn.append(badge);
+      }
       btn.addEventListener("click", (e) => {
         e.stopPropagation();
         selectModel(m.id);
@@ -890,12 +912,17 @@
     // Keep promptInput compact & always typable in the SAME box for live steering/queuing!
     els.promptInput.hidden = false;
     if (!els.promptInput.value) els.promptInput.style.height = "";
-    els.promptInput.placeholder = state.running
+    els.promptInput.placeholder = state.paused
+      ? "Paused · type guidance, then resume"
+      : state.running
       ? "Enter to steer · Ctrl+Enter to queue"
       : "Ask anything or describe a workflow…";
 
     els.liveDot.dataset.state = mode;
     if (text && els.liveStatus) els.liveStatus.textContent = text;
+    // The open turn's header says what is happening now, so a paused run never reads as working.
+    if (state.activeTurn?.toggleText) state.activeTurn.toggleText.textContent = state.paused ? "Paused" : "Working…";
+    if (state.activeTurn?.traceBlock) state.activeTurn.traceBlock.dataset.paused = String(state.paused);
 
     if (state.running) {
       if (!state.elapsedTimer) {
@@ -1194,6 +1221,7 @@
     if (metaText) {
       const m = document.createElement("span");
       m.textContent = metaText;
+      if (!/^\d/.test(metaText)) m.className = "trace-meta-word";
       meta.appendChild(m);
     }
     const ch = document.createElement("span");
@@ -1404,7 +1432,10 @@
     const active = state.activeTurn || beginAgentTurn();
     const elapsedMs = totalMs ?? Math.round(performance.now() - state.runStartMs);
     const elapsedSec = (elapsedMs / 1000).toFixed(1);
-    active.toggleText.textContent = `Worked for ${elapsedSec}s`;
+    const runStatus = status || (isError ? "error" : "done");
+    active.toggleText.textContent =
+      runStatus === "stopped" ? `Stopped after ${elapsedSec}s` : runStatus === "error" ? `Failed after ${elapsedSec}s` : `Worked for ${elapsedSec}s`;
+    active.traceBlock.dataset.paused = "false";
 
     const prose = document.createElement("div");
     prose.className = isError ? "prose is-error" : "prose";

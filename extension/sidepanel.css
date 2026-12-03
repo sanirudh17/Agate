@@ -523,6 +523,16 @@ body {
   color: var(--ua-text-muted);
 }
 
+.trace-meta-word {
+  font-family: var(--ua-font-sans, inherit);
+  font-variant-numeric: normal;
+  letter-spacing: 0;
+}
+
+.trace-block[data-paused="true"] .trace-toggle {
+  color: var(--ua-warning, #e0a050);
+}
+
 .prose {
   color: var(--ua-text);
   font-size: 13.5px;
@@ -1360,6 +1370,22 @@ body {
   background: var(--ua-accent-soft);
   color: var(--ua-text);
   font-weight: 500;
+}
+
+.model-group-head {
+  flex-shrink: 0;
+  padding: 8px 8px 3px;
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  color: var(--ua-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.model-group-head:first-child {
+  padding-top: 2px;
 }
 
 .model-option-name {

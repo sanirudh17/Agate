@@ -393,3 +393,18 @@ test("User first: presence check, shared Stop, Stop-only pills, faster helpers",
   assert.match(worker, /if \(\$env:AGATE_WARM_ONLY\) \{ exit 0 \}/);
   assert.match(worker, /Start-Sleep -Milliseconds \$\(if \(\$sw\.ElapsedMilliseconds -lt 800\) \{ 40 \} else \{ 100 \}\)/);
 });
+
+test("Side panel: paused reads as paused, honest run headers, readable model list", () => {
+  const sp = readFileSync(new URL("../extension/sidepanel.js", import.meta.url), "utf8");
+  const css = readFileSync(new URL("../extension/sidepanel.css", import.meta.url), "utf8");
+  assert.match(sp, /state\.activeTurn\.toggleText\.textContent = state\.paused \? "Paused" : "Working…"/);
+  assert.match(sp, /"Paused · type guidance, then resume"/);
+  assert.match(sp, /Stopped after \$\{elapsedSec\}s/);
+  assert.match(sp, /Failed after \$\{elapsedSec\}s/);
+  assert.match(sp, /head\.className = "model-group-head"/);
+  assert.match(css, /\.model-group-head \{\s*flex-shrink: 0;/);
+  assert.match(css, /\.trace-meta-word \{/);
+  // The panel keeps both Pause and Stop; the pills keep only Stop.
+  assert.match(sp, /els\.pauseBtn\.addEventListener\("click"/);
+  assert.match(sp, /els\.stopBtn\.addEventListener\("click"/);
+});
