@@ -514,7 +514,8 @@ async function enrichNonInteractiveObservation(run, obs) {
   const tab = await chrome.tabs.get(run.tabId).catch(() => null);
   if (tab?.active && typeof tab.windowId === "number") {
     try {
-      const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "jpeg", quality: 72 });
+      // In Agate's background window this call can take minutes or never return: time-box it.
+      const dataUrl = await withTimeout(chrome.tabs.captureVisibleTab(tab.windowId, { format: "jpeg", quality: 72 }), 1500, "captureVisibleTab timed out");
       const m = String(dataUrl || "").match(/^data:image\/jpeg;base64,(.+)$/);
       if (m) result.screenshotBase64 = m[1];
     } catch {
@@ -1595,7 +1596,7 @@ async function runExtensionTask({
       const captureScreen = async () => {
         if (!tab.active || typeof tab.windowId !== "number") return;
         try {
-          const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "jpeg", quality: 65 });
+          const dataUrl = await withTimeout(chrome.tabs.captureVisibleTab(tab.windowId, { format: "jpeg", quality: 65 }), 1500, "captureVisibleTab timed out");
           const small = await downscaleDataUrl(dataUrl, 1280, "jpeg", 65).catch(() => dataUrl);
           const m = String(small || "").match(/^data:image\/jpeg;base64,(.+)$/);
           if (m) screenshotBase64 = m[1];
@@ -1875,7 +1876,9 @@ async function runExtensionTask({
       // Skip slow UIA on blank/newtab pages (edge://newtab, chrome://newtab, about:blank) so the
       // model navigates immediately instead of reasoning over 55 browser toolbar buttons!
       const isBlankNewTab = /^(?:about:blank|(?:edge|chrome|brave|opera|vivaldi):\/\/(?:newtab|startpage|blank)\/?)/i.test(String(obs?.url || ""));
-      if (!isBlankNewTab && (ready.restricted || !obs?.elements?.length)) {
+      // Only for pages with nothing to act on AND little to read (canvas apps, image viewers): a page
+      // of text without controls (a JSON reply, a plain article) is read from its text.
+      if (!isBlankNewTab && (ready.restricted || (!obs?.elements?.length && String(obs?.text || "").trim().length < 200))) {
         const enriched = await enrichNonInteractiveObservation(run, obs);
         obs = enriched.obs;
         screenshotBase64 = enriched.screenshotBase64;

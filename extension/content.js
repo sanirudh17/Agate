@@ -730,6 +730,16 @@
   }
   const CHROME_LINE = /^(copy|copy to clipboard|copied!?|share|print|edit|edit this page|skip to (main )?content|toggle (the )?table of contents|was this (page|article|answer) helpful( to you)?\??( yes no)?|yes no|filter sidebar( clear filter input)?)$/i;
 
+  // The page's main content: <main>/[role=main], or its one <article>. Several <article>s are cards
+  // (a product grid, a blog index, a feed): taking the first would read one card as the whole page.
+  function primaryRegion(root) {
+    const main = root.querySelector?.("main, [role='main']");
+    if (main) return main;
+    const articles = root.querySelectorAll?.("article") || [];
+    if (articles.length === 1) return articles[0];
+    return null;
+  }
+
   function extractFullUnrestrictedText(maxChars = 16000) {
     // Unrestricted page text extraction: reads visible DOM + open Shadow DOM + same-origin <iframe>
     // content directly from the node tree, unaffected by CSS `user-select: none`, `oncopy`, or `contextmenu` blockers.
@@ -750,7 +760,7 @@
       if (!root || depth > 5 || total >= maxChars || seenRoots.has(root)) return;
       seenRoots.add(root);
 
-      const primary = root.querySelector?.("main, article, [role='main']") || root.body || root;
+      const primary = primaryRegion(root) || root.body || root;
       const isShadow = typeof ShadowRoot !== "undefined" && primary instanceof ShadowRoot;
       if (isShadow) {
         // A shadow root has no innerText of its own: read each rendered child (innerText keeps line
@@ -833,7 +843,7 @@
       .map((h) => ({ level: h.tagName.toLowerCase(), text: clean(h.innerText).slice(0, 140) }))
       .filter((h) => h.text)
       .slice(0, 20);
-    const main = document.querySelector("main, article, [role='main']") || document.body;
+    const main = primaryRegion(document) || document.body;
     const paragraphs = Array.from(main?.querySelectorAll?.("p, li") || [])
       .map((p) => clean(p.innerText))
       .filter((t) => t.length > 20)

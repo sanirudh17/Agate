@@ -544,7 +544,9 @@ export async function startDaemonServer({
           `(() => {
             const sel = ${JSON.stringify(selector)};
             const includeNav = ${includeNav ? "true" : "false"};
-            const root = sel ? document.querySelector(sel) : (document.querySelector('main, article, [role="main"]') || document.body);
+            // <main>, or the page's only <article>: several articles are cards, not the content.
+            const articles = document.querySelectorAll('article');
+            const root = sel ? document.querySelector(sel) : (document.querySelector('main, [role="main"]') || (articles.length === 1 ? articles[0] : null) || document.body);
             if (!root) return { ok: false, error: 'Selector not found: ' + sel };
             const clone = root.cloneNode(true);
             if (!includeNav && !sel) {

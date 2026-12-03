@@ -94,3 +94,25 @@ test("clicks (from Orbit): shadow-aware cover check, label counts as the control
   assert.match(content, /async function stillDisabled\(el\)/);
   assert.match(content, /code: "DISABLED"/);
 });
+
+test("the planner never takes an irreversible final step the task did not ask for (Google's computer-use guidance)", async () => {
+  const { buildDecisionSystemPrompt } = await import("../src/brains/prompt.js");
+  const prompt = buildDecisionSystemPrompt({ batch: true });
+  assert.match(prompt, /Irreversible final steps \(pay, place order, delete, send, publish, transfer, cancel a subscription\): click them ONLY when the task explicitly says to/);
+});
+
+test("page reading: several <article> cards are not 'the main content' (one product card is not the page)", () => {
+  const content = src("extension/content.js");
+  assert.match(content, /function primaryRegion\(root\)/);
+  assert.match(content, /if \(articles\.length === 1\) return articles\[0\];/);
+  assert.doesNotMatch(content, /querySelector\??\.?\("main, article, \[role='main'\]"\)/);
+  const daemon = src("src/daemon/session-daemon.js");
+  assert.doesNotMatch(daemon, /document\.querySelector\('main, article, \[role="main"\]'\)/);
+});
+
+test("background-window screenshots are time-boxed, and text pages without controls skip the visual fallback", () => {
+  const bg = src("extension/background.js");
+  assert.doesNotMatch(bg, /= await chrome\.tabs\.captureVisibleTab\(/);
+  assert.equal((bg.match(/withTimeout\(chrome\.tabs\.captureVisibleTab\(/g) || []).length, 2);
+  assert.match(bg, /\(!obs\?\.elements\?\.length && String\(obs\?\.text \|\| ""\)\.trim\(\)\.length < 200\)/);
+});
