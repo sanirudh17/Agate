@@ -32,6 +32,15 @@
         ],
         "createdAt": "2026-12-03T13:08:00.025Z",
         "reason": "Claude: the on-page edge glow, target ring and cursor ring are Agate's functional 'agent is acting here' signal on arbitrary pages, user-toggleable in Settings (Soft glow & live cursor)"
+      },
+      {
+        "rule": "design-system-font",
+        "value": "*",
+        "files": [
+          "test/extension.test.js"
+        ],
+        "createdAt": "2026-12-03T13:21:15.102Z",
+        "reason": "Claude: test regexes asserting theme.css declares Geist/Geist Mono (which DESIGN.md documents); not UI font usage"
       }
     ]
   }
