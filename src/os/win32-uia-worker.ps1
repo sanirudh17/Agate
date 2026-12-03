@@ -2502,6 +2502,9 @@ function Invoke-ScrollTo([string]$target, [string]$appFilter) {
 }
 
 function Invoke-TargetAction([string]$target, [string]$appFilter, [string]$purpose, [string]$text, [string]$delivery, [bool]$fast) {
+  # A click or fill ends any pending Explorer rename; typing right after THIS click may name what it creates.
+  $script:explorerRename = $null
+  $script:lastClickAt = [DateTime]::UtcNow
   # An Excel cell by its address ("B6"): Excel's accessibility layer accepts a value and reports it
   # back without putting it in the workbook, so write and check it through Excel itself.
   if ($target -match '^\$?[A-Za-z]{1,3}\$?\d{1,7}$' -and $delivery -ne "foreground") {
@@ -2938,7 +2941,7 @@ function Invoke-ExplorerInput([string]$kind, $mods, [uint16]$vk, [string]$text) 
         $dir = [string]$w.Document.Folder.Self.Path
         if (-not (Test-Path -LiteralPath $dir -PathType Container)) { break }
         $fresh = Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue |
-          Where-Object { $_.Name -match '^New (folder|.+)( \(\d+\))?' -and $_.CreationTimeUtc -gt [DateTime]::UtcNow.AddSeconds(-30) } |
+          Where-Object { $_.Name -match '^New (folder|.+)( \(\d+\))?' -and $_.CreationTimeUtc -gt [DateTime]::UtcNow.AddSeconds(-30) -and $script:lastClickAt -and $_.CreationTimeUtc -gt $script:lastClickAt.AddMilliseconds(-300) } |
           Sort-Object CreationTimeUtc -Descending | Select-Object -First 1
         if ($fresh) { $pending = @{ win = [long]$root; path = $fresh.FullName; at = [DateTime]::UtcNow }; $script:explorerRename = $pending }
         break
@@ -2999,10 +3002,12 @@ function Invoke-ExcelCell([string]$addr, [string]$purpose, [string]$text) {
       $cell = $win.ActiveSheet.Range($a)
       if ($purpose -eq "fill") {
         if ($text.StartsWith("=")) { $cell.Formula = $text } else { $cell.Value2 = $text }
-        $back = if ($text.StartsWith("=")) { [string]$cell.Formula } else { [string]$cell.Text }
+        # Excel parses what it is given as if typed ("4200" shows "4,200", "2027-01-02" a date):
+        # the check is that the cell now holds something, and the model sees what it shows.
+        $back = [string]$cell.Formula
         $shown = [string]$cell.Text
-        if ($back -ne $text -and $shown -ne $text) {
-          return @{ ok = $false; code = "NOT_SET"; error = "NOT_SET: $a holds '$back' after writing '$text'"; target = $a }
+        if ($text -and -not $back) {
+          return @{ ok = $false; code = "NOT_SET"; error = "NOT_SET: $a is still empty after writing '$text'"; target = $a }
         }
         # The filled cell becomes the active one, as after typing in it: Enter/Tab then move on from it.
         try { [void]$cell.Select() } catch {}
