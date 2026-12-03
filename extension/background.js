@@ -168,7 +168,8 @@ async function runDesktopGroup(run, group, { step, bridgeUrl, history, emitRunEv
   const perMs = Math.round((performance.now() - t0) / Math.max(1, group.length));
   group.forEach((action, i) => {
     const r = out?.results?.[i] || (out?.ok ? { ok: true, verdict: "confirmed" } : { ok: false, verdict: "error", error: out?.error });
-    const verdict = r.ok ? "confirmed" : `${r.code || r.verdict || "error"}${r.error ? `: ${String(r.error).slice(0, 220)}` : ""}`;
+    // (A success can carry a note for the model, e.g. that a store app refused the Enter after a fill.)
+    const verdict = r.ok ? r.verdict || "confirmed" : `${r.code || r.verdict || "error"}${r.error ? `: ${String(r.error).slice(0, 220)}` : ""}`;
     history.push({ step, tool: action.tool, args: action.args, verdict });
     emitRunEvent({
       type: "action",

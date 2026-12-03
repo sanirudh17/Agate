@@ -14,7 +14,7 @@ export const DESKTOP_TOOLS_DOC = [
   "- WINDOWS APPS (desktop.*): only for installed Windows apps (Calculator, Notepad, File Explorer, Settings, Paint, Word…), never for websites. They run in the background without taking the user's screen.",
   '- desktop.launch({ app }): Open or attach to an app ("calc", "notepad", "File Explorer"). Its controls come back in DESKTOP APP.',
   '- desktop.click({ target }): Click a control by its name ("Seven", "Save") or @dN ref from DESKTOP APP.',
-  '- desktop.fill({ target, text, submit?: false }): Put text into an edit box (name or @dN); submit:true presses Enter.',
+  '- desktop.fill({ target, text, submit?: false }): Put text into an edit box (name or @dN); submit:true presses Enter (not in store apps: there, fill and then click the suggestion or button).',
   '- desktop.key({ key }): Key or chord ("Enter", "Escape", "Ctrl+S").  desktop.type({ text }): Type at the focused control. Store apps (Calculator, Settings) refuse background keys: use desktop.click / desktop.fill by name there.',
   '- desktop.scroll({ to }): Bring a control or text into view by name ("About", "Windows specifications"), or "end" / "top". Use it for anything below the visible part of a page; clicking a Pane does not scroll.',
   '- desktop.wait({ text, timeoutMs?: 8000 }): Wait until text appears in the app.  desktop.read({ query? }): Fresh controls and text of the app.',
@@ -33,6 +33,8 @@ const SNAPSHOT_DEPTH = 9;
 export function toWorkerSteps(actions, { app = "", fresh = false } = {}) {
   const steps = [];
   const owner = [];
+  // Indexes of the Enter steps that submit a fill: optional, see runDesktopActions.
+  const submits = new Set();
   let current = String(app || "");
   let targeted = false;
   const push = (step, idx) => {
@@ -61,7 +63,10 @@ export function toWorkerSteps(actions, { app = "", fresh = false } = {}) {
     if (tool === "desktop.click") push({ op: "clickRef", ref }, idx);
     else if (tool === "desktop.fill") {
       push({ op: "fillRef", ref, text: String(args.text ?? "") }, idx);
-      if (args.submit) push({ op: "key", ...parseKeyChord("Enter") }, idx);
+      if (args.submit) {
+        submits.add(steps.length);
+        push({ op: "key", ...parseKeyChord("Enter") }, idx);
+      }
     } else if (tool === "desktop.key") push({ op: "key", ...parseKeyChord(String(args.key || "Enter")) }, idx);
     else if (tool === "desktop.type") push({ op: "type", text: String(args.text ?? "") }, idx);
     else if (tool === "desktop.scroll") push({ op: "scrollTo", target: String(args.to ?? args.target ?? args.direction ?? "end"), app: "@last" }, idx);
@@ -74,7 +79,7 @@ export function toWorkerSteps(actions, { app = "", fresh = false } = {}) {
   // The closing read: full (not a diff), so the model always sees the whole current state.
   steps.push({ op: "snapshot", app: current && !targeted ? current : "@last", query: String(query), maxNodes: SNAPSHOT_NODES, maxDepth: SNAPSHOT_DEPTH, disableDiffing: true });
   owner.push(-1);
-  return { steps, owner, app: current, fresh };
+  return { steps, owner, submits, app: current, fresh };
 }
 
 export function isDesktopTool(tool) {
@@ -88,7 +93,7 @@ export function isDesktopTool(tool) {
 export async function runDesktopActions(worker, actions, { app = "", fresh = false } = {}) {
   const t0 = Date.now();
   if (fresh) await worker.call("stop", { clear: true }, 4000).catch(() => {});
-  const { steps, owner, app: nextApp } = toWorkerSteps(actions, { app });
+  const { steps, owner, submits, app: nextApp } = toWorkerSteps(actions, { app });
   const runBatch = async () => {
     try {
       return await worker.call("batch", { steps, delivery: "background" }, 45000);
@@ -110,6 +115,15 @@ export async function runDesktopActions(worker, actions, { app = "", fresh = fal
     if (idx < 0 || idx === undefined) return;
     if (r?.ok === false) perAction[idx] = { ok: false, verdict: r.code || "error", code: r.code, error: r.error };
   });
+  // A fill whose text went in but whose Enter could not be pressed (store apps such as Settings
+  // refuse keys in the background) did its part: say so, and how to go on, instead of "failed".
+  const failedIdx = res?.failedStep ? res.failedStep - 1 : -1;
+  if (submits.has(failedIdx) && String(res.code || results[failedIdx]?.code || "") === "BACKGROUND_UNAVAILABLE") {
+    perAction[owner[failedIdx]] = {
+      ok: true,
+      verdict: "confirmed: the text is in the box, but Enter could not be pressed in the background (this app refuses background keys). Click a suggestion or the app's search/submit button instead.",
+    };
+  }
   // Steps never reached after a failure did not happen.
   if (res?.failedStep) {
     const failedOwner = owner[res.failedStep - 1];

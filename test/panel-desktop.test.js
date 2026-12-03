@@ -175,3 +175,20 @@ test("worker: drop-down lists report their current choice (Selection pattern, th
   assert.match(ps, /if \(\[string\]::IsNullOrEmpty\(\$val\) -and \$role -eq "ComboBox" -and -not \$c\.IsOffscreen\) \{/);
   assert.match(ps, /\$sel = @\(\$sp\.Current\.GetSelection\(\)\)/);
 });
+
+test("a fill whose Enter a store app refuses in the background counts as done, with how to go on", async () => {
+  const { runDesktopActions, toWorkerSteps } = await import("../src/os/panel-desktop.js");
+  const { submits, steps } = toWorkerSteps([{ tool: "desktop.fill", args: { target: "Search box", text: "mouse pointer", submit: true } }], { app: "Settings" });
+  assert.equal(steps[submits.values().next().value].op, "key");
+  const worker = {
+    async call(op) {
+      if (op === "batch") {
+        return { ok: false, failedStep: 3, code: "BACKGROUND_UNAVAILABLE", error: "keyboard input needs the target window in front", results: [{ ok: true }, { ok: true }, { ok: false, code: "BACKGROUND_UNAVAILABLE" }] };
+      }
+      return { ok: true, elements: [{ ref: "@d1", role: "ListItem", name: "Mouse pointer size" }], totalCount: 20, windowTitle: "Settings" };
+    },
+  };
+  const out = await runDesktopActions(worker, [{ tool: "desktop.fill", args: { target: "Search box", text: "mouse pointer", submit: true } }], { app: "Settings" });
+  assert.equal(out.results[0].ok, true);
+  assert.match(out.results[0].verdict, /Enter could not be pressed in the background/);
+});
