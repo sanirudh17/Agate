@@ -52,9 +52,9 @@
       name: "Antigravity",
       protocol: "acp",
       installed: false,
-      defaultModel: "gemini-3.8-flash",
+      defaultModel: "gemini-4-hydrogen",
       models: [
-        { id: "gemini-3.8-flash", label: "Gemini 3.8 Flash", badge: "Fast" },
+        { id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen", badge: "Fast" },
         { id: "gemini-4-neon", label: "Gemini 4 Neon", badge: "ACP" },
         { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5", badge: "ACP" },
       ],

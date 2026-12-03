@@ -3,7 +3,7 @@ import http from "node:http";
 import { fileURLToPath } from "node:url";
 import { AcpBrain, normalizeEffortOptions, resolveSupportedEffort } from "../brains/acp.js";
 import { CliAgentBrain } from "../brains/cli-agent.js";
-import { prepareBrainSandbox } from "../brains/sandbox.js";
+import { prepareBrainSandbox, sandboxAgentArgs } from "../brains/sandbox.js";
 import { extractSearchQuery, tryReflexDecision } from "../browser/reflex.js";
 import { normalizeRef } from "../browser/snapshot.js";
 import { extractDocumentText, extractPdfText, isRichDocumentFile } from "../core/doc-extract.js";
@@ -537,7 +537,8 @@ export async function startAcpBridge({
     if (spec.protocol === "acp") {
       return new AcpBrain({
         command: info.command ?? spec.binaries[0],
-        args: spec.acpArgs ?? ["acp"],
+        // brainCwd is the sandbox folder (or the project, if it could not be made).
+        args: [...(spec.acpArgs ?? ["acp"]), ...(sandboxCwd() !== cwd ? sandboxAgentArgs(providerId, brainCwd) : [])],
         model: selectedModel,
         effort: selectedEffort,
         cwd: sandboxCwd(),

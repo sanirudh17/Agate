@@ -27,13 +27,13 @@ export const PROVIDER_SPECS = [
     protocol: "acp",
     binaries: ["agy", "antigravity"],
     acpArgs: ["acp"],
-    defaultModel: "gemini-3.8-flash",
+    // The models `agy acp` offers (Gemini 3.8 Flash is gone; asking for a missing model silently
+    // ran Gemini 4 Neon at high effort). Hydrogen at low effort decides fastest.
+    defaultModel: "gemini-4-hydrogen",
     fallbackModels: [
-      { id: "gemini-3.8-flash", label: "Gemini 3.8 Flash", badge: "Fast" },
+      { id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen", badge: "Fast" },
       { id: "gemini-4-neon", label: "Gemini 4 Neon", badge: "ACP" },
       { id: "gemini-4-carbon", label: "Gemini 4 Carbon", badge: "ACP" },
-      { id: "gemini-4-argon", label: "Gemini 4 Argon", badge: "ACP" },
-      { id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen", badge: "ACP" },
       { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5", badge: "ACP" },
       { id: "claude-opus-5-5", label: "Claude Opus 5.5", badge: "ACP" },
       { id: "gpt-oss-120b-medium", label: "GPT-OSS 120B (Medium)", badge: "ACP" },

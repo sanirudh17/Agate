@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { BRAIN_SANDBOX_CONFIG, prepareBrainSandbox } from "../src/brains/sandbox.js";
+import { BRAIN_SANDBOX_CONFIG, prepareBrainSandbox, sandboxAgentArgs } from "../src/brains/sandbox.js";
 
 test("the model's folder denies every tool of its own (files, code, the user's MCP servers)", () => {
   const dir = prepareBrainSandbox(path.join(mkdtempSync(path.join(os.tmpdir(), "agate-test-")), "brain"));
@@ -17,4 +17,19 @@ test("the bridge runs every model in that folder, never in the project", () => {
   const bridge = readFileSync(new URL("../src/daemon/acp-bridge.js", import.meta.url), "utf8");
   assert.equal((bridge.match(/cwd: sandboxCwd\(\),/g) || []).length, 2);
   assert.doesNotMatch(bridge, /new AcpBrain\(\{[^}]*\n\s+cwd,\n/);
+});
+
+test("Antigravity gets its own config folder (no user MCP servers) where a hook denies every tool", () => {
+  const dir = prepareBrainSandbox(path.join(mkdtempSync(path.join(os.tmpdir(), "agate-test-")), "brain"));
+  assert.deepEqual(sandboxAgentArgs("antigravity", dir), ["--gemini-dir", path.join(dir, "gemini")]);
+  assert.deepEqual(sandboxAgentArgs("opencode", dir), []);
+  for (const hooksDir of [path.join(dir, ".agents"), path.join(dir, "gemini", "config")]) {
+    const hooks = JSON.parse(readFileSync(path.join(hooksDir, "hooks.json"), "utf8"));
+    const group = hooks["agate-no-tools"].PreToolUse[0];
+    assert.equal(group.matcher, "*");
+    const script = group.hooks[0].command.replace(/^"|"$/g, "");
+    assert.match(readFileSync(script, "utf8"), /"decision":"deny"/);
+  }
+  const bridge = readFileSync(new URL("../src/daemon/acp-bridge.js", import.meta.url), "utf8");
+  assert.match(bridge, /sandboxAgentArgs\(providerId, brainCwd\)/);
 });
