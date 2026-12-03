@@ -5,7 +5,7 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 
-$nativeDll = Join-Path $env:TEMP "universal-cua-native-v40.dll"
+$nativeDll = Join-Path $env:TEMP "universal-cua-native-v41.dll"
 $nativeCs = @"
 using System;
 using System.Collections.Generic;
@@ -573,6 +573,29 @@ public class UniversalNativeInput {
   [DllImport("user32.dll")] private static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
 
   public static bool IsForeground(IntPtr h) { return h != IntPtr.Zero && RootOf(GetForegroundWindow()) == RootOf(h); }
+
+  // An explicit "bring this window forward". Returns true only when Windows really put it in front:
+  // SetForegroundWindow can be refused silently (foreground lock), so every step is checked.
+  private static bool WaitForeground(IntPtr h, int ms) {
+    for (int t = 0; t <= ms; t += 15) { if (IsForeground(h)) return true; Thread.Sleep(15); }
+    return false;
+  }
+  public static bool BringToFront(IntPtr hWnd) {
+    IntPtr h = RootOf(hWnd);
+    if (h == IntPtr.Zero || !IsWindow(h)) return false;
+    if (IsForeground(h)) return true;
+    FocusHwnd(h);
+    if (WaitForeground(h, 120)) return true;
+    SwitchToThisWindow(h, true);
+    if (WaitForeground(h, 120)) return true;
+    // A synthetic press of an unassigned key (0xFF, no app reacts to it) makes this process the
+    // last input source, which lifts the foreground lock without typing into the user's window.
+    keybd_event(0xFF, 0, 0, UIntPtr.Zero);
+    keybd_event(0xFF, 0, 2, UIntPtr.Zero);
+    BringWindowToTop(h);
+    SetForegroundWindow(h);
+    return WaitForeground(h, 250);
+  }
 }
 
 // Real input (the one mouse and keyboard) is a shared resource: parallel Agate sessions take turns.
@@ -2117,7 +2140,7 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
         $existing = [UniversalNativeInput]::FocusWindow($needle, $expectedProc)
         if ($existing -ne 0) {
           [UniversalDesktopOverlay]::ShowAtWindow($existing, "Focused $needle")
-          $res = @{ ok = $true; hwnd = $existing; app = $target; launched = $false; focused = $true }
+          $res = @{ ok = $true; hwnd = $existing; app = $target; launched = $false; focused = [UniversalNativeInput]::BringToFront([IntPtr][long]$existing) }
         } else {
           Start-Process -FilePath $exe
           $deadline = [DateTime]::UtcNow.AddMilliseconds(6000)
@@ -2129,7 +2152,7 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
           }
           if ($hwnd -eq 0) { throw "Launched '$exe' but no matching window '$needle' appeared within 6s" }
           [UniversalDesktopOverlay]::ShowAtWindow($hwnd, "Opened $needle")
-          $res = @{ ok = $true; hwnd = $hwnd; app = $exe; launched = $true; focused = $true }
+          $res = @{ ok = $true; hwnd = $hwnd; app = $exe; launched = $true; focused = [UniversalNativeInput]::BringToFront([IntPtr][long]$hwnd) }
         }
       }
       "focus" {
@@ -2157,8 +2180,13 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
           $avail = ([UniversalNativeInput]::ListWindows() | Select-Object -First 8 | ForEach-Object { $_.title }) -join " | "
           throw "No window matching '$t'. Open windows: $avail"
         }
+        if (-not [UniversalNativeInput]::BringToFront([IntPtr][long]$hwnd)) {
+          $script:lastTargetHwnd = [long][UniversalNativeInput]::RootOf([IntPtr][long]$hwnd)
+          [UniversalDesktopOverlay]::SetTarget($script:lastTargetHwnd)
+          throw "FOCUS_REFUSED: Windows kept '$needle' behind the current window. It is still the target, so background clicks and fills work; only use --foreground input if the user is fine with that."
+        }
         [UniversalDesktopOverlay]::ShowAtWindow($hwnd, "Controlling $needle")
-        $res = @{ ok = $true; hwnd = $hwnd; title = $t; launched = $launched }
+        $res = @{ ok = $true; hwnd = $hwnd; title = $t; launched = $launched; focused = $true }
       }
       "omnibox" {
         $appName = if ($req.app) { [string]$req.app } else { "Chrome" }
@@ -2509,9 +2537,15 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
             $lNeedle = if ($step.title) { [string]$step.title } else { $lPair[1] }
             $lProc = if ($step.title) { "" } elseif ($lPair.Count -ge 3) { [string]$lPair[2] } else { "" }
             [UniversalDesktopOverlay]::Show("Opening $lNeedle")
-            $lHwnd = [UniversalNativeInput]::FocusWindow($lNeedle, $lProc)
+            $lHwnd = 0
             $lLaunched = $false
-            if ($lHwnd -eq 0) {
+            if ($delivery -ne "foreground") {
+              # Same as the launch command: open (or find) it in the background, keep the user's focus.
+              $movesFocus = $false
+              $lBg = Start-AppInBackground $lTarget ([string]$step.title)
+              $lHwnd = [long]$lBg.hwnd; $lLaunched = [bool]$lBg.launched
+            } else { $lHwnd = [UniversalNativeInput]::FocusWindow($lNeedle, $lProc) }
+            if ($lHwnd -eq 0 -and $delivery -eq "foreground") {
               Start-Process -FilePath $lPair[0]
               $lLaunched = $true
               $lDeadline = [DateTime]::UtcNow.AddMilliseconds(6000)
@@ -2538,9 +2572,12 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
             if ($fHwnd -eq 0 -and $fNeedle -ne $fTitle) { $fHwnd = [UniversalNativeInput]::FocusWindow($fNeedle, $fProc) }
             if ($fHwnd -eq 0) {
               $sres = @{ ok = $false; error = "No window matching '$fTitle'" }
+            } elseif (-not [UniversalNativeInput]::BringToFront([IntPtr][long]$fHwnd)) {
+              $script:lastTargetHwnd = [long][UniversalNativeInput]::RootOf([IntPtr][long]$fHwnd); [UniversalDesktopOverlay]::SetTarget($script:lastTargetHwnd)
+              $sres = @{ ok = $false; code = "FOCUS_REFUSED"; error = "FOCUS_REFUSED: Windows kept '$fNeedle' behind the current window (use 'app $fTitle' to target it in the background)" }
             } else {
               [UniversalDesktopOverlay]::ShowAtWindow($fHwnd, "Controlling $fNeedle")
-              $sres = @{ ok = $true; hwnd = $fHwnd; title = $fTitle }
+              $sres = @{ ok = $true; hwnd = $fHwnd; title = $fTitle; focused = $true }
             }
           } elseif ($sop -eq "key") {
             [UniversalDesktopOverlay]::Show("Pressing $($step.key)")

@@ -250,3 +250,12 @@ test("Desktop: apps open in the background, UWP focus is handed back, expect che
   assert.match(daemon, /const rest = item\.slice\(1\)\.map\(String\)\.join\(" "\)\.trim\(\);/);
   assert.match(daemon, /if \(op === "expect"\) \{/);
 });
+
+test("Desktop: focus only reports success when the window really is in front; batch launch stays in the background", () => {
+  const worker = readFileSync(new URL("../src/os/win32-uia-worker.ps1", import.meta.url), "utf8");
+  assert.match(worker, /public static bool BringToFront\(IntPtr hWnd\)/);
+  assert.match(worker, /throw "FOCUS_REFUSED:/);
+  assert.match(worker, /code = "FOCUS_REFUSED"/);
+  assert.doesNotMatch(worker, /launched = \$true; focused = \$true/);
+  assert.match(worker, /\$lBg = Start-AppInBackground \$lTarget/);
+});
