@@ -8,7 +8,7 @@ import { normalizeRef } from "../browser/snapshot.js";
 import { extractDocumentText, extractPdfText, isRichDocumentFile } from "../core/doc-extract.js";
 import { fenceUntrustedContent, PROMPT_INJECTION_FENCE_RULE } from "../core/security.js";
 import { extractYouTubeVideoId, fetchYouTubeTranscript, findYouTubeUrlInText } from "../core/youtube.js";
-import { PersistentPowerShellWorker } from "../os/computer-use.js";
+import { PersistentPowerShellWorker, prewarmDesktopWorker } from "../os/computer-use.js";
 import { dismissNativeBrowserDialog } from "../os/browser-dialog.js";
 import { recalledRelayBrowser, rememberRelayBrowser } from "../core/agate-browser.js";
 import { discoverProviders, getProviderSpec } from "./provider-registry.js";
@@ -1276,6 +1276,8 @@ export async function startAcpBridge({
     await new Promise((r) => server.close(() => r()));
   }
   const url = `http://${host}:${actualPort}`;
+  // A real bridge (not a test's port-0 one): build the desktop worker's DLL now if an update needs it.
+  if (port !== 0) prewarmDesktopWorker();
 
   await refreshProviders(true);
   const requestedInfo = cachedProviders.find((p) => p.id === activeProvider);

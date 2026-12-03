@@ -5,7 +5,7 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 
-$nativeDll = Join-Path $env:TEMP "universal-cua-native-v65.dll"
+$nativeDll = Join-Path $env:TEMP "universal-cua-native-v69.dll"
 $nativeCs = @"
 using System;
 using System.Collections.Generic;
@@ -154,6 +154,14 @@ public class UniversalNativeInput {
     try {
       ShowWindow(hWnd, 4); // SW_SHOWNOACTIVATE
       SetWindowPos(hWnd, new IntPtr(1), 0, 0, 0, 0, 0x0013); // HWND_BOTTOM | SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
+      // An app that started minimized (Agate launches them that way) has no normal position yet and
+      // restores as a sliver at -32000: give it a proper place, still at the bottom and inactive.
+      RECT r;
+      if (GetWindowRect(hWnd, out r) && (r.Left < -10000 || r.Top < -10000 || (r.Right - r.Left) < 300 || (r.Bottom - r.Top) < 200)) {
+        Rectangle wa = Screen.PrimaryScreen.WorkingArea;
+        int w = Math.Min(wa.Width, Math.Max(900, wa.Width * 2 / 3)), h = Math.Min(wa.Height, Math.Max(600, wa.Height * 3 / 4));
+        SetWindowPos(hWnd, new IntPtr(1), wa.Left + (wa.Width - w) / 2, wa.Top + (wa.Height - h) / 2, w, h, 0x0010); // SWP_NOACTIVATE
+      }
       Thread.Sleep(55);
       return true;
     } catch { return false; }
@@ -169,7 +177,8 @@ public class UniversalNativeInput {
   }
 
   public static void Click(int x, int y, uint downFlag, uint upFlag, int clickCount) {
-    AgateInputLease.Take(); UniversalDesktopOverlay.MarkRealInput();
+    UniversalDesktopOverlay.ClearPoint(x, y);
+    AgateInputLease.Take(); UniversalDesktopOverlay.MarkRealInput(); AgatePresence.MarkInject();
     SetCursorPos(x, y);
     int n = Math.Max(1, Math.Min(3, clickCount));
     var inputs = new INPUT[n * 2];
@@ -181,12 +190,12 @@ public class UniversalNativeInput {
   }
 
   public static void Hover(int x, int y) {
-    AgateInputLease.Take(); UniversalDesktopOverlay.MarkRealInput();
+    AgateInputLease.Take(); UniversalDesktopOverlay.MarkRealInput(); AgatePresence.MarkInject();
     SetCursorPos(x, y);
   }
 
   public static void SmoothMove(int tx, int ty, int steps) {
-    AgateInputLease.Take(); UniversalDesktopOverlay.MarkRealInput();
+    AgateInputLease.Take(); UniversalDesktopOverlay.MarkRealInput(); AgatePresence.MarkInject();
     POINT cur;
     if (!GetCursorPos(out cur)) {
       SetCursorPos(tx, ty);
@@ -204,7 +213,8 @@ public class UniversalNativeInput {
   }
 
   public static void Wheel(int x, int y, int deltaY) {
-    AgateInputLease.Take(); UniversalDesktopOverlay.MarkRealInput();
+    UniversalDesktopOverlay.ClearPoint(x, y);
+    AgateInputLease.Take(); UniversalDesktopOverlay.MarkRealInput(); AgatePresence.MarkInject();
     SetCursorPos(x, y);
     var inputs = new INPUT[1];
     inputs[0].type = 0;
@@ -214,7 +224,8 @@ public class UniversalNativeInput {
   }
 
   public static void Drag(int x1, int y1, int x2, int y2, int steps) {
-    AgateInputLease.Take(); UniversalDesktopOverlay.MarkRealInput();
+    UniversalDesktopOverlay.ClearPoint(x1, y1); UniversalDesktopOverlay.ClearPoint(x2, y2);
+    AgateInputLease.Take(); UniversalDesktopOverlay.MarkRealInput(); AgatePresence.MarkInject();
     int count = Math.Max(6, Math.Min(40, steps));
     SetCursorPos(x1, y1);
     Thread.Sleep(40);
@@ -237,11 +248,12 @@ public class UniversalNativeInput {
       var up = new INPUT[1];
       up[0].type = 0; up[0].u.mi.dwFlags = 0x0004;
       SendInput(1, up, Marshal.SizeOf(typeof(INPUT)));
+      AgatePresence.MarkInject();
     }
   }
 
   public static void TypeUnicode(string text) {
-    AgateInputLease.Take(); UniversalDesktopOverlay.MarkRealInput();
+    AgateInputLease.Take(); UniversalDesktopOverlay.MarkRealInput(); AgatePresence.MarkInject();
     var list = new List<INPUT>(text.Length * 2);
     foreach (char c in text) {
       if (c == '\r') continue;
@@ -260,10 +272,11 @@ public class UniversalNativeInput {
       list.Add(down); list.Add(up);
     }
     if (list.Count > 0) SendInput((uint)list.Count, list.ToArray(), Marshal.SizeOf(typeof(INPUT)));
+    AgatePresence.MarkInject();
   }
 
   public static void KeyChord(ushort[] mods, ushort vk) {
-    AgateInputLease.Take(); UniversalDesktopOverlay.MarkRealInput();
+    AgateInputLease.Take(); UniversalDesktopOverlay.MarkRealInput(); AgatePresence.MarkInject();
     var list = new List<INPUT>();
     foreach (ushort m in mods) {
       var d = new INPUT { type = 1 }; d.u.ki.wVk = m; list.Add(d);
@@ -274,6 +287,7 @@ public class UniversalNativeInput {
       var u = new INPUT { type = 1 }; u.u.ki.wVk = mods[i]; u.u.ki.dwFlags = 0x0002; list.Add(u);
     }
     SendInput((uint)list.Count, list.ToArray(), Marshal.SizeOf(typeof(INPUT)));
+    AgatePresence.MarkInject();
   }
 
   public static List<UniversalWinInfo> ListWindows() {
@@ -555,6 +569,7 @@ public class UniversalNativeInput {
   public static bool PointHitsProcess(int x, int y, uint pid) {
     Rectangle vs = SystemInformation.VirtualScreen;
     if (x < vs.Left || y < vs.Top || x >= vs.Right || y >= vs.Bottom) return false;
+    UniversalDesktopOverlay.ClearPoint(x, y);
     POINT p; p.X = x; p.Y = y;
     IntPtr h = WindowFromPoint(p);
     if (h == IntPtr.Zero) return false;
@@ -619,8 +634,10 @@ public class UniversalNativeInput {
     if (RootOf(GetForegroundWindow()) == RootOf(prev)) return true;
     // Sandboxed (UWP) apps refuse thread attachment. A bare Alt tap counts as user input and lifts
     // the foreground lock; it lands in the app that just grabbed focus (ours), never the user's.
+    AgatePresence.MarkInject();
     keybd_event(0x12, 0, 0, UIntPtr.Zero);
     keybd_event(0x12, 0, 2, UIntPtr.Zero);
+    AgatePresence.MarkInject();
     SetForegroundWindow(RootOf(prev));
     Thread.Sleep(15);
     return RootOf(GetForegroundWindow()) == RootOf(prev);
@@ -650,6 +667,7 @@ public class UniversalNativeInput {
       while (DateTime.UtcNow < end && gen == guardGen) {
         try {
           IntPtr now = GetForegroundWindow();
+          if (AgatePresence.SinceUserClickMs() < 700) break; // the user took over
           if (now != IntPtr.Zero && RootOf(now) != RootOf(prev) &&
               (PidOf(now) == pid || GetClassNameSafe(now) == "Windows.UI.Core.CoreWindow")) {
             RestoreForegroundIfStolen(prev, 0);
@@ -692,6 +710,8 @@ public class UniversalNativeInput {
       try {
         if (SentinelDebug) SentinelLog += "ev:" + GetClassNameSafe(hwnd) + (DateTime.UtcNow > sentinelUntil ? "(off)" : "") + ";";
         if (DateTime.UtcNow > sentinelUntil || hwnd == IntPtr.Zero) return;
+        // The user clicked just now: this switch is theirs. Stop guarding for this command.
+        if (AgatePresence.SinceUserClickMs() < 700) { sentinelUntil = DateTime.MinValue; return; }
         IntPtr p = sentinelPrev; IntPtr root = RootOf(hwnd);
         if (p == IntPtr.Zero || root == p || !IsWindow(p)) return;
         string cls = GetClassNameSafe(hwnd);
@@ -701,7 +721,7 @@ public class UniversalNativeInput {
           bool okR = false;
           // Fast path: an unassigned key press (0xFF, no app reacts) gives this process foreground
           // rights, then switch straight back. UWP apps refuse thread attachment, so this is what works.
-          keybd_event(0xFF, 0, 0, UIntPtr.Zero); keybd_event(0xFF, 0, 2, UIntPtr.Zero);
+          AgatePresence.MarkInject(); keybd_event(0xFF, 0, 0, UIntPtr.Zero); keybd_event(0xFF, 0, 2, UIntPtr.Zero); AgatePresence.MarkInject();
           SetForegroundWindow(p);
           for (int k = 0; k < 10 && !okR; k++) { if (RootOf(GetForegroundWindow()) == p) okR = true; else Thread.Sleep(2); }
           // The event can arrive a moment before the switch completes: keep checking for ~200 ms.
@@ -747,8 +767,10 @@ public class UniversalNativeInput {
     if (WaitForeground(h, 120)) return true;
     // A synthetic press of an unassigned key (0xFF, no app reacts to it) makes this process the
     // last input source, which lifts the foreground lock without typing into the user's window.
+    AgatePresence.MarkInject();
     keybd_event(0xFF, 0, 0, UIntPtr.Zero);
     keybd_event(0xFF, 0, 2, UIntPtr.Zero);
+    AgatePresence.MarkInject();
     BringWindowToTop(h);
     SetForegroundWindow(h);
     return WaitForeground(h, 250);
@@ -757,6 +779,78 @@ public class UniversalNativeInput {
 
 // Real input (the one mouse and keyboard) is a shared resource: parallel Agate sessions take turns.
 // Held from a session's first physical input until its request ends; waits at most 8 s.
+// Is the human using the machine? Windows' last-input time covers everyone's input, so every Agate
+// worker writes the time of its own injected input into a small shared block; input newer than that
+// is the user's. A polling thread also notices real mouse clicks and the Ctrl+Alt+Esc stop chord.
+public static class AgatePresence {
+  [StructLayout(LayoutKind.Sequential)] struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
+  [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LASTINPUTINFO p);
+  [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vk);
+  static System.IO.MemoryMappedFiles.MemoryMappedFile mmf;
+  static System.IO.MemoryMappedFiles.MemoryMappedViewAccessor view;
+  static Thread poll;
+  static volatile int lastClickTick = 0;
+  static volatile int stopTick = 0;
+  public static volatile string StopSource = "";
+
+  static void EnsureShared() {
+    if (view != null) return;
+    try {
+      mmf = System.IO.MemoryMappedFiles.MemoryMappedFile.CreateOrOpen("Local\\AgateInjectTick", 16);
+      view = mmf.CreateViewAccessor(0, 16);
+    } catch {}
+  }
+  public static void MarkInject() {
+    EnsureShared();
+    try { if (view != null) view.Write(0, Environment.TickCount); } catch {}
+  }
+  static int LastInject() { EnsureShared(); try { return view != null ? view.ReadInt32(0) : 0; } catch { return 0; } }
+
+  // Milliseconds since the user's own last input (int.MaxValue when the newest input was Agate's).
+  public static int UserIdleMs() {
+    var li = new LASTINPUTINFO(); li.cbSize = (uint)Marshal.SizeOf(typeof(LASTINPUTINFO));
+    if (!GetLastInputInfo(ref li)) return int.MaxValue;
+    int last = unchecked((int)li.dwTime);
+    // Injected input is stamped a little after it is sent: allow 150 ms of slack.
+    if (unchecked(last - LastInject()) <= 150) return int.MaxValue;
+    return Math.Max(0, unchecked(Environment.TickCount - last));
+  }
+  public static int SinceUserClickMs() { int t = lastClickTick; return t == 0 ? int.MaxValue : unchecked(Environment.TickCount - t); }
+
+  // Stop is shared by every Agate worker (same block): one press stops all desktop agents.
+  public static void RequestStop(string source) {
+    int t = Environment.TickCount; if (t == 0) t = 1;
+    stopTick = t; StopSource = source;
+    EnsureShared(); try { if (view != null) view.Write(4, t); } catch {}
+  }
+  // A stop holds for 10 s, so an agent issuing one command after another cannot run straight past it.
+  public static bool StopActive() {
+    int t = stopTick;
+    EnsureShared(); try { if (view != null) { int sh = view.ReadInt32(4); if (sh != 0) t = sh; } } catch {}
+    return t != 0 && unchecked(Environment.TickCount - t) < 10000;
+  }
+  public static void ClearStop() { stopTick = 0; EnsureShared(); try { if (view != null) view.Write(4, 0); } catch {} }
+
+  public static void Start() {
+    if (poll != null) return;
+    EnsureShared();
+    poll = new Thread(() => {
+      while (true) {
+        try {
+          bool injectedRecently = unchecked(Environment.TickCount - LastInject()) < 200;
+          if (!injectedRecently && ((GetAsyncKeyState(0x01) & 0x8001) != 0 || (GetAsyncKeyState(0x02) & 0x8001) != 0 || (GetAsyncKeyState(0x04) & 0x8001) != 0))
+            lastClickTick = Environment.TickCount == 0 ? 1 : Environment.TickCount;
+          if ((GetAsyncKeyState(0x11) & 0x8000) != 0 && (GetAsyncKeyState(0x12) & 0x8000) != 0 && (GetAsyncKeyState(0x1B) & 0x8001) != 0)
+            RequestStop("hotkey");
+        } catch {}
+        Thread.Sleep(30);
+      }
+    });
+    poll.IsBackground = true;
+    poll.Start();
+  }
+}
+
 public static class AgateInputLease {
   private static Mutex m = null;
   private static bool owned = false;
@@ -832,13 +926,20 @@ internal static class AgateLayered {
   }
 }
 
-// The status pill: a dark capsule with a small pulsing accent dot and the current step.
+// The status pill: a dark capsule with the agent's pulsing accent dot, who is acting and the current
+// step, and a Stop button. It never takes focus (WS_EX_NOACTIVATE, MA_NOACTIVATE); only the visible
+// capsule takes clicks, the rest is see-through. The static layer is drawn once per text change and
+// each animation frame only repaints the dot.
 public class UniversalDesktopPillForm : Form {
   private string text = "Agate working";
   private double phase = 0;
   private DateTime last = DateTime.UtcNow;
-  private int anchorX = 0, anchorTop = 0;
-  private Bitmap bmp = null;
+  private int anchorX = 0, anchorBottom = 0;
+  private Bitmap baseBmp = null, frame = null;
+  private string baseKey = "";
+  private RectangleF capsule, stopRect;
+  private float dotX, dotY, sc = 1f;
+  private bool hoverStop = false;
   private readonly System.Windows.Forms.Timer anim;
 
   public UniversalDesktopPillForm() {
@@ -850,101 +951,154 @@ public class UniversalDesktopPillForm : Form {
     this.StartPosition = FormStartPosition.Manual;
     this.Bounds = new Rectangle(-400, -400, 10, 10);
     this.anim = new System.Windows.Forms.Timer();
-    this.anim.Interval = 33;
+    this.anim.Interval = 50;
     this.anim.Tick += (s, e) => { if (this.Visible) this.Render(); else this.anim.Stop(); };
   }
 
   protected override bool ShowWithoutActivation { get { return true; } }
+  // TOPMOST | TOOLWINDOW | LAYERED | NOACTIVATE (not TRANSPARENT: the capsule takes the Stop click).
   protected override CreateParams CreateParams {
-    get { CreateParams cp = base.CreateParams; cp.ExStyle |= 0x080800A8; return cp; }
+    get { CreateParams cp = base.CreateParams; cp.ExStyle |= 0x08080088; return cp; }
   }
+  protected override void WndProc(ref Message m) {
+    const int WM_MOUSEACTIVATE = 0x21, WM_NCHITTEST = 0x84, WM_SETCURSOR = 0x20, WM_LBUTTONDOWN = 0x201, WM_MOUSEMOVE = 0x200, WM_MOUSELEAVE = 0x2A3;
+    if (m.Msg == WM_MOUSEACTIVATE) { m.Result = new IntPtr(3); return; } // MA_NOACTIVATE
+    if (m.Msg == WM_NCHITTEST) {
+      int x = unchecked((short)(m.LParam.ToInt64() & 0xFFFF)) - this.Left, y = unchecked((short)((m.LParam.ToInt64() >> 16) & 0xFFFF)) - this.Top;
+      m.Result = this.capsule.Contains(x, y) ? new IntPtr(1) : new IntPtr(-1); // HTCLIENT : HTTRANSPARENT
+      return;
+    }
+    if (m.Msg == WM_SETCURSOR) {
+      Point p = this.PointToClient(Cursor.Position);
+      Cursor.Current = this.stopRect.Contains(p) ? Cursors.Hand : Cursors.Default;
+      m.Result = new IntPtr(1); return;
+    }
+    if (m.Msg == WM_MOUSEMOVE) {
+      int x = unchecked((short)(m.LParam.ToInt64() & 0xFFFF)), y = unchecked((short)((m.LParam.ToInt64() >> 16) & 0xFFFF));
+      bool h = this.stopRect.Contains(x, y);
+      if (h != this.hoverStop) { this.hoverStop = h; this.baseKey = ""; this.Render(); }
+      TrackLeave();
+    }
+    if (m.Msg == WM_MOUSELEAVE) { if (this.hoverStop) { this.hoverStop = false; this.baseKey = ""; this.Render(); } }
+    if (m.Msg == WM_LBUTTONDOWN) {
+      int x = unchecked((short)(m.LParam.ToInt64() & 0xFFFF)), y = unchecked((short)((m.LParam.ToInt64() >> 16) & 0xFFFF));
+      if (this.stopRect.Contains(x, y)) { AgatePresence.RequestStop("pill"); this.SetText("Stopped"); }
+      m.Result = IntPtr.Zero; return;
+    }
+    base.WndProc(ref m);
+  }
+  [StructLayout(LayoutKind.Sequential)] struct TRACKMOUSEEVENT { public int cbSize; public uint dwFlags; public IntPtr hwnd; public uint hover; }
+  [DllImport("user32.dll")] static extern bool TrackMouseEvent(ref TRACKMOUSEEVENT t);
+  private void TrackLeave() { var t = new TRACKMOUSEEVENT(); t.cbSize = Marshal.SizeOf(typeof(TRACKMOUSEEVENT)); t.dwFlags = 2; t.hwnd = this.Handle; TrackMouseEvent(ref t); }
   protected override void Dispose(bool disposing) {
-    if (disposing) { try { this.anim.Dispose(); } catch {} if (this.bmp != null) { this.bmp.Dispose(); this.bmp = null; } }
+    if (disposing) { try { this.anim.Dispose(); } catch {} if (this.baseBmp != null) { this.baseBmp.Dispose(); this.baseBmp = null; } if (this.frame != null) { this.frame.Dispose(); this.frame = null; } }
     base.Dispose(disposing);
   }
 
   public void SetText(string t) { this.text = string.IsNullOrEmpty(t) ? "Agate working" : t; if (this.Visible) this.Render(); }
-  public void Place(int centerX, int top) { this.anchorX = centerX; this.anchorTop = top; }
+  // Anchored at the bottom centre of the target window, so it never covers title bars or tabs.
+  public void Place(int centerX, int bottom) { this.anchorX = centerX; this.anchorBottom = bottom; }
+  private DateTime holdUntil = DateTime.MinValue;
+  public void HoldHidden(int ms) { this.holdUntil = DateTime.UtcNow.AddMilliseconds(ms); this.Conceal(); }
   public void Reveal() {
+    if (DateTime.UtcNow < this.holdUntil) return;
     if (!this.Visible) { this.last = DateTime.UtcNow; this.Show(); }
     this.Render();
     if (!this.anim.Enabled) this.anim.Start();
   }
   public void Conceal() { this.anim.Stop(); if (this.Visible) this.Hide(); }
 
-  private void Render() {
-    if (!this.IsHandleCreated || this.IsDisposed) return;
-    float sc = AgateLayered.DpiScale(this);
-    DateTime now = DateTime.UtcNow;
-    double dt = Math.Min(0.05, (now - this.last).TotalSeconds);
-    this.last = now;
-    double t = now.TimeOfDay.TotalSeconds;
-    this.phase = (this.phase + dt * 0.55) % 1.0; // one ring every ~1.8 s
+  private static string Who() {
+    string a = (Environment.GetEnvironmentVariable("AGATE_AGENT") ?? "").Trim();
+    return a.Length > 18 ? a.Substring(0, 18) : a;
+  }
 
+  // Background, text and Stop button: redrawn only when the text, hover or scale changes.
+  private void BuildBase() {
+    string who = Who();
+    string label = (who.Length > 0 ? who + " · " : "") + this.text;
+    if (label.Length > 52) label = label.Substring(0, 51) + "…";
+    string key = label + "|" + this.sc + "|" + this.hoverStop + "|" + UniversalDesktopOverlay.Accent.ToArgb();
+    if (key == this.baseKey && this.baseBmp != null) return;
+    this.baseKey = key;
     using (var font = AgateLayered.HudFont(11f * sc))
-    using (var sf = new StringFormat(StringFormat.GenericTypographic) { FormatFlags = StringFormatFlags.NoWrap | StringFormatFlags.MeasureTrailingSpaces, Trimming = StringTrimming.EllipsisCharacter }) {
-      float margin = 10f * sc;
-      float h = (float)Math.Round(24f * sc);
-      float mxW = 14f * sc;
-      // Lay the label out by its visible ink (not GDI's padded text box), so it is truly centred.
-      string label = this.text.Length > 48 ? this.text.Substring(0, 47) + "…" : this.text;
+    using (var sf = new StringFormat(StringFormat.GenericTypographic) { FormatFlags = StringFormatFlags.NoWrap | StringFormatFlags.MeasureTrailingSpaces }) {
+      float margin = 10f * sc, h = (float)Math.Round(26f * sc);
       FontFamily ff = font.FontFamily;
       RectangleF ink, cap;
       using (var gp = new GraphicsPath()) { gp.AddString(label, ff, (int)FontStyle.Regular, font.Size, PointF.Empty, sf); ink = gp.GetBounds(); }
       using (var hp = new GraphicsPath()) { hp.AddString("H", ff, (int)FontStyle.Regular, font.Size, PointF.Empty, sf); cap = hp.GetBounds(); }
-      // [pad][dot][gap][label][gap]: the label is centred in the space right of the dot, so the gap
-      // between dot and text equals the gap between text and the right edge.
-      float padX = 9f * sc, dotD = 4.6f * sc, gapX = 9f * sc;
-      float w = (float)Math.Round(padX + dotD + gapX + ink.Width + gapX);
+      float padX = 10f * sc, dotD = 4.6f * sc, gapX = 9f * sc, stopW = 22f * sc, sepGap = 8f * sc;
+      float w = (float)Math.Round(padX + dotD + gapX + ink.Width + sepGap + 1f * sc + 4f * sc + stopW + 4.5f * sc);
       int bw = (int)Math.Ceiling(w + margin * 2), bh = (int)Math.Ceiling(h + margin * 2);
-      if (this.bmp == null || this.bmp.Width != bw || this.bmp.Height != bh) {
-        if (this.bmp != null) this.bmp.Dispose();
-        this.bmp = new Bitmap(bw, bh, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+      if (this.baseBmp == null || this.baseBmp.Width != bw || this.baseBmp.Height != bh) {
+        if (this.baseBmp != null) this.baseBmp.Dispose();
+        this.baseBmp = new Bitmap(bw, bh, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+        if (this.frame != null) { this.frame.Dispose(); this.frame = null; }
       }
-      using (var g = Graphics.FromImage(this.bmp)) {
+      using (var g = Graphics.FromImage(this.baseBmp)) {
         g.Clear(Color.Transparent);
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
         var rect = new RectangleF(margin, margin, w, h);
-        // soft shadow
+        this.capsule = rect;
         for (int i = 3; i >= 1; i--) {
           var sr = new RectangleF(rect.X - i * 0.6f * sc, rect.Y + i * 1.6f * sc, rect.Width + i * 1.2f * sc, rect.Height + i * 0.6f * sc);
           using (var sp = AgateLayered.RoundedRect(sr, sr.Height / 2f))
           using (var sb = new SolidBrush(Color.FromArgb(22, 0, 0, 0))) { g.FillPath(sb, sp); }
         }
         using (var path = AgateLayered.RoundedRect(rect, h / 2f)) {
-          using (var bg = new LinearGradientBrush(new PointF(0, rect.Top), new PointF(0, rect.Bottom), Color.FromArgb(245, 22, 22, 24), Color.FromArgb(245, 8, 8, 9))) g.FillPath(bg, path);
-          using (var rim = new Pen(Color.FromArgb(26, 255, 255, 255), Math.Max(1f, sc))) g.DrawPath(rim, path);
+          using (var bg = new LinearGradientBrush(new PointF(0, rect.Top), new PointF(0, rect.Bottom), Color.FromArgb(246, 24, 24, 27), Color.FromArgb(246, 9, 9, 11))) g.FillPath(bg, path);
+          using (var rim = new Pen(Color.FromArgb(28, 255, 255, 255), Math.Max(1f, sc))) g.DrawPath(rim, path);
         }
-        using (var hi = new Pen(Color.FromArgb(13, 255, 255, 255), Math.Max(1f, sc))) {
-          g.DrawLine(hi, rect.X + h / 2f, rect.Y + 1.5f * sc, rect.Right - h / 2f, rect.Y + 1.5f * sc);
-        }
-        // Agate's mark: a small accent dot sending out one faint ring at a time.
-        Color band = UniversalDesktopOverlay.Accent;
-        float gcx = rect.X + padX + dotD / 2f, gcy = rect.Y + h / 2f;
-        double f = this.phase % 1.0;
-        float rr = (float)(2.6f + f * 3f) * sc;
-        using (var rp = new Pen(Color.FromArgb((int)(255 * (1 - f) * 0.5), band.R, band.G, band.B), Math.Max(1f, sc)))
-          g.DrawEllipse(rp, gcx - rr, gcy - rr, rr * 2, rr * 2);
-        float cr = 2.3f * sc;
-        using (var cb = new SolidBrush(band)) g.FillEllipse(cb, gcx - cr, gcy - cr, cr * 2, cr * 2);
-        // Horizontal: ink centred in the pill. Vertical: capital height centred (descenders don't shift it).
-        float regionL = rect.X + padX + dotD;
-        // Optical nudge: 1 px left, so the label reads as centred next to the dot's soft halo.
-        float dx = regionL + ((rect.Right - regionL) - ink.Width) / 2f - ink.X - 1f * sc;
+        this.dotX = rect.X + padX + dotD / 2f; this.dotY = rect.Y + h / 2f;
+        float textL = rect.X + padX + dotD + gapX;
         float dy = rect.Y + h / 2f - (cap.Y + cap.Height / 2f);
         using (var tp = new GraphicsPath()) {
-          tp.AddString(label, ff, (int)FontStyle.Regular, font.Size, new PointF(dx, dy), sf);
+          tp.AddString(label, ff, (int)FontStyle.Regular, font.Size, new PointF(textL - ink.X, dy), sf);
           using (var tb = new SolidBrush(Color.FromArgb(248, 237, 237, 239))) g.FillPath(tb, tp);
         }
+        // hairline separator, then the Stop button (a rounded square in a soft red circle)
+        float sepX = textL + ink.Width + sepGap;
+        using (var sp = new Pen(Color.FromArgb(34, 255, 255, 255), Math.Max(1f, sc))) g.DrawLine(sp, sepX, rect.Y + 6f * sc, sepX, rect.Bottom - 6f * sc);
+        float bx = sepX + 4f * sc, by = rect.Y + (h - stopW) / 2f;
+        this.stopRect = new RectangleF(bx, by, stopW, stopW);
+        using (var cb = new SolidBrush(Color.FromArgb(this.hoverStop ? 86 : 44, 240, 110, 117))) g.FillEllipse(cb, this.stopRect);
+        float q = 7f * sc;
+        using (var sq = AgateLayered.RoundedRect(new RectangleF(bx + (stopW - q) / 2f, by + (stopW - q) / 2f, q, q), 1.6f * sc))
+        using (var qb = new SolidBrush(Color.FromArgb(250, 246, 164, 169))) g.FillPath(qb, sq);
       }
-      int left = this.anchorX - bw / 2;
-      int top = this.anchorTop - (int)margin;
-      var nb = new Rectangle(left, top, bw, bh);
-      if (this.Bounds != nb) this.Bounds = nb;
-      AgateLayered.Push(this.Handle, this.bmp, left, top);
     }
+  }
+
+  private void Render() {
+    if (!this.IsHandleCreated || this.IsDisposed) return;
+    this.sc = AgateLayered.DpiScale(this);
+    DateTime now = DateTime.UtcNow;
+    double dt = Math.Min(0.08, (now - this.last).TotalSeconds);
+    this.last = now;
+    this.phase = (this.phase + dt * 0.55) % 1.0; // one ring every ~1.8 s
+    BuildBase();
+    if (this.frame == null) this.frame = new Bitmap(this.baseBmp.Width, this.baseBmp.Height, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+    using (var g = Graphics.FromImage(this.frame)) {
+      g.CompositingMode = CompositingMode.SourceCopy;
+      g.DrawImageUnscaled(this.baseBmp, 0, 0);
+      g.CompositingMode = CompositingMode.SourceOver;
+      g.SmoothingMode = SmoothingMode.AntiAlias;
+      Color band = UniversalDesktopOverlay.Accent;
+      double f = this.phase % 1.0;
+      float rr = (float)(2.6f + f * 3f) * sc;
+      using (var rp = new Pen(Color.FromArgb((int)(255 * (1 - f) * 0.5), band.R, band.G, band.B), Math.Max(1f, sc)))
+        g.DrawEllipse(rp, dotX - rr, dotY - rr, rr * 2, rr * 2);
+      float cr = 2.3f * sc;
+      using (var cb = new SolidBrush(band)) g.FillEllipse(cb, dotX - cr, dotY - cr, cr * 2, cr * 2);
+    }
+    int bw = this.frame.Width, bh = this.frame.Height;
+    int left = this.anchorX - bw / 2;
+    int top = this.anchorBottom - bh;
+    var nb = new Rectangle(left, top, bw, bh);
+    if (this.Bounds != nb) this.Bounds = nb;
+    AgateLayered.Push(this.Handle, this.frame, left, top);
   }
 }
 
@@ -961,6 +1115,7 @@ public class UniversalDesktopOverlayForm : Form {
   private float glowT = 0f;
   private Bitmap cachedBmp = null;
   private readonly UniversalDesktopPillForm pill;
+  public void HidePillIfAt(int x, int y) { if (this.pill.Bounds.Contains(x, y)) this.pill.HoldHidden(600); }
   private readonly System.Windows.Forms.Timer idleTimer;
   private readonly System.Windows.Forms.Timer pulseTimer;
   private readonly System.Windows.Forms.Timer statusResetTimer;
@@ -1066,7 +1221,7 @@ public class UniversalDesktopOverlayForm : Form {
     }
     Rectangle full = UniversalNativeInput.GetFullScreenBounds();
     Rectangle area = hasFrame ? frame : full;
-    this.pill.Place(area.Left + area.Width / 2, area.Top + (int)Math.Round(10 * AgateLayered.DpiScale(this)));
+    this.pill.Place(area.Left + area.Width / 2, area.Bottom - (int)Math.Round(6 * AgateLayered.DpiScale(this)));
     // No known target window: no glow at all (it used to outline the whole screen during launches).
     Rectangle glowArea = hasFrame ? frame : Rectangle.Empty;
     bool changed = !this.Visible || glowArea != this.lastFrame;
@@ -1254,6 +1409,14 @@ public static class UniversalDesktopOverlay {
     AgentTag = n.Length > 24 ? n.Substring(0, 24) : n;
   }
 
+  // Agate's own real click must never land on its pill: hide the pill if it covers the point.
+  public static void ClearPoint(int x, int y) {
+    try {
+      if (form == null || form.IsDisposed || !form.IsHandleCreated) return;
+      form.Invoke((Action)(() => form.HidePillIfAt(x, y)));
+    } catch {}
+  }
+
   public static void BeginRequest(long target) {
     Target = target;
     RealInput = false;
@@ -1435,6 +1598,8 @@ if (Test-Path $nativeDll) {
     Add-Type -TypeDefinition $nativeCs -ReferencedAssemblies @("System.Drawing", "System.Windows.Forms")
   }
 }
+# Warm-up run (after an install or update): build the native DLL ahead of time, then exit.
+if ($env:AGATE_WARM_ONLY) { exit 0 }
 
 # Enable Per-Monitor-V2 DPI awareness immediately so screen bounds, WinForms overlay,
 # and UIA coordinates match physical pixels 1:1 on 125%/150%/200% Windows scaling.
@@ -1899,7 +2064,9 @@ function Wait-UiaCondition([string]$appFilter, [string]$wantText, [string]$wantE
         return @{ ok = $true; condition = $(if ($wantEnabled) { "enabled" } else { "text" }); matched = $hit; waitedMs = [int]$sw.ElapsedMilliseconds }
       }
     }
-    Start-Sleep -Milliseconds 100
+    if ([AgatePresence]::StopActive()) { return @{ ok = $false; code = "STOPPED_BY_USER"; error = $script:stoppedError; waitedMs = [int]$sw.ElapsedMilliseconds } }
+    # Most UI settles within a few hundred ms: check often at first, then ease off.
+    Start-Sleep -Milliseconds $(if ($sw.ElapsedMilliseconds -lt 800) { 40 } else { 100 })
   }
   $what = if ($wantWinTitle) { "window '$wantWinTitle'" } elseif ($wantEnabled) { "'$wantEnabled' to be enabled" } else { "text '$wantText'" }
   return @{ ok = $false; code = "WAIT_TIMEOUT"; error = "Timed out after $($timeoutMs)ms waiting for $what"; waitedMs = [int]$sw.ElapsedMilliseconds }
@@ -2138,11 +2305,30 @@ function Get-RefCenter($el) {
   } catch { return $null }
 }
 
+$script:stoppedError = "STOPPED_BY_USER: the user pressed Stop (Ctrl+Alt+Esc or the pill). Nothing more was sent. Don't continue: tell the user and wait for them."
+
+# Real mouse/keyboard input never fights the user's own: Stop wins outright, and while the user is
+# typing or moving the mouse Agate waits for a pause (up to 2.5 s) before touching the real input.
+function Wait-UserIdle {
+  if ([AgatePresence]::StopActive()) { return @{ ok = $false; code = "STOPPED_BY_USER"; error = $script:stoppedError } }
+  $sw = [Diagnostics.Stopwatch]::StartNew()
+  while ([AgatePresence]::UserIdleMs() -lt 350) {
+    if ([AgatePresence]::StopActive()) { return @{ ok = $false; code = "STOPPED_BY_USER"; error = $script:stoppedError } }
+    if ($sw.ElapsedMilliseconds -gt 2500) {
+      return @{ ok = $false; code = "USER_ACTIVE"; error = "USER_ACTIVE: the user is using the mouse or keyboard, so no real input was sent. Retry in a moment." }
+    }
+    Start-Sleep -Milliseconds 60
+  }
+  return $null
+}
+
 function Invoke-Physical($t, [string]$delivery, [scriptblock]$action) {
   # Runs $action (which sends real input) only when it can provably reach the target.
   if ($delivery -eq "background") {
     return @{ ok = $false; ref = $t.ref; code = "BACKGROUND_UNAVAILABLE"; error = "BACKGROUND_UNAVAILABLE: $($t.ref) has no UI Automation action; retry with --foreground to allow a brief focus swap" }
   }
+  $busy = Wait-UserIdle
+  if ($busy) { $busy.ref = $t.ref; return $busy }
   $cursor = New-Object UniversalNativeInput+POINT
   $prev = [UniversalNativeInput]::BeginForegroundSwap($t.hwnd, [ref]$cursor)
   try {
@@ -2316,6 +2502,24 @@ function Send-PostedKey($mods, [uint16]$vk) {
   $lf = $script:lastFill
   if ($null -eq $lf -or ([DateTime]::UtcNow - $lf.at).TotalSeconds -gt 20) { return $null }
   if ($lf.win -ne [long][UniversalNativeInput]::RootOf([IntPtr][long]$script:lastTargetHwnd)) { return $null }
+  # File Explorer: Enter after typing a folder path is a navigation. Do it through the Shell's own
+  # window object (works minimized and behind other apps) instead of a real Enter in the XAML box.
+  if ($vk -eq 0x0D -and [UniversalNativeInput]::GetClassNameSafe([IntPtr][long]$lf.win) -eq "CabinetWClass") {
+    $dest = [Environment]::ExpandEnvironmentVariables(([string]$lf.text).Trim().Trim('"'))
+    if ($dest -match '^shell:' -or (($dest -match '^([a-zA-Z]:\\|\\\\)') -and (Test-Path -LiteralPath $dest -PathType Container))) {
+      try {
+        $shellApp = New-Object -ComObject Shell.Application
+        foreach ($w in @($shellApp.Windows())) {
+          if ($null -ne $w -and [long]$w.HWND -eq [long]$lf.win) {
+            $w.Navigate2($dest)
+            $script:lastFill = $null
+            Start-Sleep -Milliseconds 120
+            return @{ ok = $true; mode = "shell-navigate" }
+          }
+        }
+      } catch {}
+    }
+  }
   $eh = [IntPtr]::Zero
   try { $eh = [IntPtr]$lf.el.Current.NativeWindowHandle } catch {}
   if ($eh -eq [IntPtr]::Zero) {
@@ -2331,6 +2535,8 @@ function Send-PostedKey($mods, [uint16]$vk) {
 function Use-TargetKeyboard([string]$delivery, [scriptblock]$action) {
   # Keyboard input goes to the agent's target window (last snapshot/focus/launch), never to
   # whatever app the user happens to be typing in. Already in front -> send directly.
+  $busy = Wait-UserIdle
+  if ($busy) { return $busy }
   $th = [IntPtr][long]$script:lastTargetHwnd
   if ($th -eq [IntPtr]::Zero -or -not [UniversalNativeInput]::IsWindow($th)) { return (& $action) }
   $fgRoot = [UniversalNativeInput]::RootOf([UniversalNativeInput]::GetForegroundWindow())
@@ -2354,6 +2560,8 @@ function Restore-UserForeground([IntPtr]$prevFg, $res) {
   # Some apps (UWP Calculator, WinForms buttons) raise themselves when invoked through UIA.
   # Background actions hand the foreground straight back so the user keeps typing where they were.
   if ($prevFg -eq [IntPtr]::Zero) { return }
+  # The user clicked during the command: whatever is in front now is their choice.
+  if ([AgatePresence]::SinceUserClickMs() -lt 1500) { return }
   $tp = [uint32][UniversalNativeInput]::PidOf([IntPtr][long]$script:lastTargetHwnd)
   if ($tp -eq 0) { return }
   if ([UniversalNativeInput]::PidOf($prevFg) -eq $tp) { return }
@@ -2442,6 +2650,7 @@ function Start-AppInBackground([string]$app, [string]$title, [bool]$allowLaunch 
 
 try { [UniversalDesktopOverlay]::SetAgent([string]$env:AGATE_SESSION) } catch {}
 try { [UniversalNativeInput]::StartSentinel() } catch {}
+try { [AgatePresence]::Start() } catch {}
 [Console]::Out.WriteLine('{"ready":true}')
 [Console]::Out.Flush()
 
@@ -2456,6 +2665,11 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
     if ([UniversalDesktopOverlay]::Suppressed) { [UniversalDesktopOverlay]::Hide() }
     # Background commands keep the user's window in front for their whole run: the sentinel sends
     # back any app that activates itself (UWP apps do on a UIA Invoke) within a frame or two.
+    if ([AgatePresence]::StopActive() -and $req.op -notin @("windows", "screenshot", "snapshot", "ping", "close", "wait", "clipboard", "stop")) {
+      $out = @{ id = $id; ok = $true; result = @{ ok = $false; code = "STOPPED_BY_USER"; error = $script:stoppedError } } | ConvertTo-Json -Compress -Depth 4
+      [Console]::Out.WriteLine($out); [Console]::Out.Flush()
+      continue
+    }
     $sentinelOp = $req.delivery -ne "foreground" -and $req.op -notin @("focus", "windows", "screenshot", "clipboard", "ping", "close")
     if ($sentinelOp) {
       $opFg = [UniversalNativeInput]::GetForegroundWindow()
@@ -2464,6 +2678,10 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
       else { $sentinelOp = $false }
     }
     switch ($req.op) {
+      "stop" {
+        if ($req.clear) { [AgatePresence]::ClearStop(); $res = @{ ok = $true; stopped = $false } }
+        else { [AgatePresence]::RequestStop("cli"); $res = @{ ok = $true; stopped = $true; holdsMs = 10000 } }
+      }
       "clipboard" {
         $cAct = if ($req.action) { [string]$req.action } else { "get" }
         if ($cAct -eq "set") {
@@ -2889,6 +3107,8 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
               $tHwnd = [IntPtr]::Zero
               try { $tHwnd = [UniversalNativeInput]::RootOf([IntPtr]$target.Current.NativeWindowHandle) } catch {}
               $tPid = [UniversalNativeInput]::PidOf($tHwnd)
+              $busyW = Wait-UserIdle
+              if ($busyW) { throw ([string]$busyW.error) }
               $cursor = New-Object UniversalNativeInput+POINT
               $swapPrev = [UniversalNativeInput]::BeginForegroundSwap($tHwnd, [ref]$cursor)
               try {
@@ -3015,7 +3235,9 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
           $sop = [string]$step.op
           $sres = $null
           $stepSw = [System.Diagnostics.Stopwatch]::StartNew()
-          if ($sop -eq "clickRef") {
+          if ([AgatePresence]::StopActive()) {
+            $sres = @{ ok = $false; code = "STOPPED_BY_USER"; error = $script:stoppedError }
+          } elseif ($sop -eq "clickRef") {
             $sres = Invoke-TargetAction ([string]$step.ref) ([string]$step.app) "click" "" $delivery $true
           } elseif ($sop -eq "fillRef") {
             [UniversalDesktopOverlay]::Show("Typing")
@@ -3146,7 +3368,7 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
           $sres.ms = [int]$stepSw.ElapsedMilliseconds
           $batchResults += $sres
           if ($sres.ok -eq $false) {
-            if (-not $sres.retry -and [string]$sres.code -in @("NOT_FOUND", "NO_TARGET_WINDOW", "STALE_REF", "NOT_ENABLED", "NOT_FOCUSABLE", "BACKGROUND_UNAVAILABLE", "WAIT_TIMEOUT", "NOT_SCROLLABLE", "FOCUS_REFUSED")) { $sres.retry = "safe" }
+            if (-not $sres.retry -and [string]$sres.code -in @("NOT_FOUND", "NO_TARGET_WINDOW", "STALE_REF", "NOT_ENABLED", "NOT_FOCUSABLE", "BACKGROUND_UNAVAILABLE", "WAIT_TIMEOUT", "NOT_SCROLLABLE", "FOCUS_REFUSED", "USER_ACTIVE")) { $sres.retry = "safe" }
             $failedStep = $stepIndex; break
           }
         }
@@ -3157,7 +3379,7 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
         $res = @{ ok = ($null -eq $failedStep); count = $batchResults.Count; total = @($req.steps).Count; results = $batchResults }
         if ($null -ne $failedStep) {
           $res.failedStep = $failedStep
-          $done = if ($failedStep -gt 1) { " (steps 1-$($failedStep - 1) were done; don't repeat them)" } else { "" }
+          $done = if ($failedStep -gt 1 -and [string]$batchResults[-1].code -ne "STOPPED_BY_USER") { " (steps 1-$($failedStep - 1) were done; don't repeat them)" } else { "" }
           $res.error = "Step $failedStep failed: " + [string]$batchResults[-1].error + $done
           $res.code = $batchResults[-1].code
           # "Nothing was changed" holds for the whole batch only when its first step failed.
@@ -3508,7 +3730,7 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
     # Retry disposition (as in agent-desktop/cua): "safe" when nothing reached the app, so an agent
     # can retry without double-clicking or double-typing.
     if ($res -is [hashtable] -and $res.ok -eq $false -and -not $res.retry -and $res.code) {
-      if ([string]$res.code -in @("NOT_FOUND", "NO_TARGET_WINDOW", "STALE_REF", "NOT_ENABLED", "NOT_FOCUSABLE", "BACKGROUND_UNAVAILABLE", "WAIT_TIMEOUT", "NOT_SCROLLABLE", "WINDOW_NOT_FOUND", "FOCUS_REFUSED")) { $res.retry = "safe" }
+      if ([string]$res.code -in @("NOT_FOUND", "NO_TARGET_WINDOW", "STALE_REF", "NOT_ENABLED", "NOT_FOCUSABLE", "BACKGROUND_UNAVAILABLE", "WAIT_TIMEOUT", "NOT_SCROLLABLE", "WINDOW_NOT_FOUND", "FOCUS_REFUSED", "USER_ACTIVE")) { $res.retry = "safe" }
       elseif ([string]$res.code -eq "NOT_APPLIED") { $res.retry = "check-first" }
     }
     if ($sentinelOp) {

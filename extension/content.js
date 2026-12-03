@@ -128,7 +128,6 @@
   let targetRingEl = null;
   let pillEl = null;
   let pillLabel = null;
-  let pauseBtn = null;
   let highlightHost = null;
   let blockInput = false;
   let takeoverActive = false;
@@ -1043,19 +1042,14 @@
 
     const actionsSlot = document.createElement("div");
     actionsSlot.className = "pill-actions";
-    pauseBtn = document.createElement("button");
-    pauseBtn.className = "icon-btn pause";
-    pauseBtn.type = "button";
-    pauseBtn.title = "Pause";
-    pauseBtn.setAttribute("aria-label", "Pause");
-    pauseBtn.appendChild(makeIcon("pause"));
+    // The pill is an emergency brake: Stop only. Pause/resume (with guidance) lives in the side panel.
     const stopBtn = document.createElement("button");
     stopBtn.className = "icon-btn stop";
     stopBtn.type = "button";
     stopBtn.title = "Stop (Esc)";
     stopBtn.setAttribute("aria-label", "Stop");
     stopBtn.appendChild(makeIcon("stop"));
-    actionsSlot.append(pauseBtn, stopBtn);
+    actionsSlot.append(stopBtn);
 
     pillEl.append(leftSlot, pillLabel, actionsSlot);
     pillEl._makeIcon = makeIcon;
@@ -1067,26 +1061,6 @@
         e.stopPropagation();
       });
     }
-
-    const triggerPause = (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      e.stopImmediatePropagation();
-      const willPause = pillEl?.dataset.state !== "paused";
-      updateOverlayState(willPause ? "paused" : "working", willPause ? "Paused" : "Agate is taking over");
-      try {
-        chrome.runtime.sendMessage({ type: "OVERLAY_TOGGLE_PAUSE" }, (resp) => {
-          if (chrome.runtime.lastError) return;
-          if (resp && resp.active === false) {
-            removeOverlay();
-          } else if (resp && typeof resp.paused === "boolean") {
-            updateOverlayState(resp.paused ? "paused" : "working", resp.paused ? "Paused" : "Agate is taking over");
-          }
-        });
-      } catch {
-        /* extension reloaded — keep local visual feedback */
-      }
-    };
 
     const triggerStop = (e) => {
       e.preventDefault();
@@ -1103,7 +1077,6 @@
       }
     };
 
-    pauseBtn.addEventListener("click", triggerPause);
     stopBtn.addEventListener("click", triggerStop);
     (document.documentElement || document.body).appendChild(overlayHost);
     // Keep agent cursor visibly active from overlay mount until pause/done/stop (no 650ms flicker!)
@@ -1198,8 +1171,6 @@
     startMatrix();
     if (message) pillLabel.textContent = message;
     if (state === "paused") {
-      if (pillEl._makeIcon) pauseBtn.replaceChildren(pillEl._makeIcon("play"));
-      pauseBtn.title = "Resume";
       if (cursorEl) cursorEl.hidden = true;
       hideTargetRing();
     } else if (state === "stopped") {
@@ -1212,8 +1183,6 @@
       if (document.hidden) removeOverlay();
       else setTimeout(removeOverlay, 550);
     } else {
-      if (pillEl._makeIcon) pauseBtn.replaceChildren(pillEl._makeIcon("pause"));
-      pauseBtn.title = "Pause";
       if (cursorEl) cursorEl.hidden = false;
     }
   }

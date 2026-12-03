@@ -1,8 +1,36 @@
 import { spawn } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const WORKER_SCRIPT = join(dirname(fileURLToPath(import.meta.url)), "win32-uia-worker.ps1");
+
+/**
+ * Build the desktop worker's native DLL in the background if this version's DLL isn't there yet
+ * (first run after an install or update), so the first real desktop command doesn't pay ~10 s.
+ * No window; exits as soon as the DLL is written.
+ */
+export function prewarmDesktopWorker() {
+  if (process.platform !== "win32") return false;
+  try {
+    const head = readFileSync(WORKER_SCRIPT, "utf8").slice(0, 4000);
+    const m = /universal-cua-native-v(\d+)\.dll/.exec(head);
+    if (!m) return false;
+    const dll = join(process.env.TEMP || tmpdir(), `universal-cua-native-v${m[1]}.dll`);
+    if (existsSync(dll)) return false;
+    const child = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", WORKER_SCRIPT], {
+      env: { ...process.env, AGATE_WARM_ONLY: "1" },
+      stdio: "ignore",
+      windowsHide: true,
+      detached: true,
+    });
+    child.unref();
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 const NAMED_VK = {
   Enter: 0x0d,
@@ -279,6 +307,16 @@ export function createComputerUseTools({
         handler: async ({ app = "", maxScrolls = 80, dy = 700, x, y } = {}) => {
           ensureWindows();
           return worker.call("scrollCollect", { app, maxScrolls, dy, ...(x ? { x } : {}), ...(y ? { y } : {}) }, 90000);
+        },
+      },
+      {
+        name: "os.stop",
+        description: "Stop every Agate desktop agent for 10 s (same as Ctrl+Alt+Esc or the pill's Stop). clear:true resumes.",
+        permission: "os",
+        input: { type: "object", properties: { clear: { type: "boolean" } } },
+        handler: async ({ clear = false }) => {
+          ensureWindows();
+          return worker.call("stop", { clear: Boolean(clear) });
         },
       },
       {

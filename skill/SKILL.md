@@ -43,6 +43,8 @@ No MCP: `agate ext open <url>`, `agate ext read`, `agate ext click "Label"`.
 - `NO_AGENT_TAB`: `browser_open` the page first.
 - `FOCUS_REFUSED`: Windows kept the app behind; it is still the target, so keep going in the background.
 - `OCCLUDED`, `NOT_ENABLED`, `BACKGROUND_UNAVAILABLE`, `HANDOFF REQUIRED`, `RELAY_DOWN`: stop and tell the user.
+- `USER_ACTIVE`: the user is typing or moving the mouse; nothing was sent. Wait a few seconds, retry once.
+- `STOPPED_BY_USER`: the user pressed Stop (Ctrl+Alt+Esc or the pill). Do nothing more; tell them and wait.
 
 Everything runs in the background: Agate's browser window and apps it opens stay minimized or behind the user's window. Don't focus or restore windows yourself.
 Parallel calls only for independent reads (several pages, several apps); real clicks take turns anyway.

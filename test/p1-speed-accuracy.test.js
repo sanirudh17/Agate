@@ -335,7 +335,7 @@ test("Never take over the screen: minimized agent window, quiet launch, foregrou
   // Screenshots of it: restored natively underneath every window, without focus, then minimized again.
   assert.match(server, /withBrowserWindowUnderneath\(info\.windowTitle, shoot\)/);
   assert.match(peek, /SetWindowPos\(\$found, \[IntPtr\]1, 0, 0, 0, 0, 0x13\)/);
-  assert.match(peek, /ShowWindow\(\$found, 7\)/);
+  assert.match(peek, /ShowWindow\(\[IntPtr\]\[long\]\$arg, 7\)/);
   // Desktop apps start minimized and inactive (SW_SHOWMINNOACTIVE), as cua-driver does.
   assert.match(worker, /public static int LaunchQuiet\(string exe, string args\)/);
   assert.match(worker, /si\.show = 7/);
@@ -351,4 +351,45 @@ test("Never take over the screen: minimized agent window, quiet launch, foregrou
   assert.match(worker, /public static bool PostKeyToEdit\(IntPtr edit, ushort vk\)/);
   // A failed batch past step 1 is never "safe, nothing was changed".
   assert.match(worker, /\$res\.retry = if \(\$failedStep -eq 1\)/);
+});
+
+test("User first: presence check, shared Stop, Stop-only pills, faster helpers", () => {
+  const worker = readFileSync(new URL("../src/os/win32-uia-worker.ps1", import.meta.url), "utf8");
+  const content = readFileSync(new URL("../extension/content.js", import.meta.url), "utf8");
+  const cu = readFileSync(new URL("../src/os/computer-use.js", import.meta.url), "utf8");
+  const bridge = readFileSync(new URL("../src/daemon/acp-bridge.js", import.meta.url), "utf8");
+  const peek = readFileSync(new URL("../src/os/window-peek.js", import.meta.url), "utf8");
+  const cli = readFileSync(new URL("../src/cli.js", import.meta.url), "utf8");
+  // Agate's own input is stamped in a shared block, so only the human's input counts as activity.
+  assert.match(worker, /public static class AgatePresence/);
+  assert.match(worker, /MemoryMappedFile\.CreateOrOpen\("Local\\\\AgateInjectTick", 16\)/);
+  assert.match(worker, /function Wait-UserIdle/);
+  assert.match(worker, /code = "USER_ACTIVE"/);
+  // Stop: Ctrl+Alt+Esc, the pill, or `agate os stop`; shared by every worker, holds 10 s.
+  assert.match(worker, /GetAsyncKeyState\(0x11\)[\s\S]{0,120}GetAsyncKeyState\(0x12\)[\s\S]{0,120}GetAsyncKeyState\(0x1B\)/);
+  assert.match(worker, /view\.Write\(4, t\)/);
+  assert.match(worker, /code = "STOPPED_BY_USER"/);
+  assert.match(cli, /payload\.sub = "stop"/);
+  // The sentinel and the end-of-command hand-back step aside once the user clicks.
+  assert.match(worker, /AgatePresence\.SinceUserClickMs\(\) < 700\) \{ sentinelUntil = DateTime\.MinValue; return; \}/);
+  assert.match(worker, /\[AgatePresence\]::SinceUserClickMs\(\) -lt 1500\) \{ return \}/);
+  // Desktop pill: Stop button (hit-testable, never activates), bottom of the window, cached base layer.
+  assert.match(worker, /cp\.ExStyle \|= 0x08080088/);
+  assert.match(worker, /AgatePresence\.RequestStop\("pill"\)/);
+  assert.match(worker, /m\.Result = new IntPtr\(3\); return; \} \/\/ MA_NOACTIVATE/);
+  assert.match(worker, /this\.pill\.Place\(area\.Left \+ area\.Width \/ 2, area\.Bottom/);
+  assert.match(worker, /private void BuildBase\(\)/);
+  assert.match(worker, /public static void ClearPoint\(int x, int y\)/);
+  // Browser pill: Stop only (pause lives in the side panel).
+  assert.doesNotMatch(content, /pauseBtn/);
+  assert.match(content, /actionsSlot\.append\(stopBtn\)/);
+  // Explorer navigation without a real Enter; minimized-born windows get a sane place on restore.
+  assert.match(worker, /mode = "shell-navigate"/);
+  assert.match(worker, /restores as a sliver at -32000/);
+  // Faster: persistent screenshot helper, DLL built ahead of time, quicker waits.
+  assert.match(peek, /let helper = null;/);
+  assert.match(cu, /export function prewarmDesktopWorker\(\)/);
+  assert.match(bridge, /if \(port !== 0\) prewarmDesktopWorker\(\);/);
+  assert.match(worker, /if \(\$env:AGATE_WARM_ONLY\) \{ exit 0 \}/);
+  assert.match(worker, /Start-Sleep -Milliseconds \$\(if \(\$sw\.ElapsedMilliseconds -lt 800\) \{ 40 \} else \{ 100 \}\)/);
 });

@@ -2,10 +2,12 @@
 // again. Chromium draws nothing for a minimized window, and restoring it through the extension API
 // activates it (it ignores focused:false on restore). Natively, SW_SHOWNOACTIVATE plus HWND_BOTTOM
 // restores it without focus and behind every other window, so the user never sees it.
+//
+// One small PowerShell helper stays loaded (types compiled once) and is reused, so a capture costs
+// ~100 ms here instead of ~1-2 s of PowerShell start-up. It exits after 5 idle minutes.
 import { spawn } from "node:child_process";
 
 const PS = String.raw`
-param([string]$prefix)
 Add-Type -Name P -Namespace AgatePeek -MemberDefinition @'
 public delegate bool EP(System.IntPtr h, System.IntPtr l);
 [DllImport("user32.dll")] public static extern bool EnumWindows(EP f, System.IntPtr l);
@@ -16,61 +18,118 @@ public delegate bool EP(System.IntPtr h, System.IntPtr l);
 [DllImport("user32.dll")] public static extern bool ShowWindow(System.IntPtr h, int c);
 [DllImport("user32.dll")] public static extern bool SetWindowPos(System.IntPtr h, System.IntPtr a, int x, int y, int cx, int cy, uint f);
 '@
-$hit = @{ h = [IntPtr]::Zero }
-[void][AgatePeek.P]::EnumWindows({ param($h, $l)
-  if (-not [AgatePeek.P]::IsWindowVisible($h) -or -not [AgatePeek.P]::IsIconic($h)) { return $true }
-  $c = New-Object System.Text.StringBuilder 64; [void][AgatePeek.P]::GetClassName($h, $c, 64)
-  if ($c.ToString() -ne "Chrome_WidgetWin_1") { return $true }
-  $t = New-Object System.Text.StringBuilder 512; [void][AgatePeek.P]::GetWindowText($h, $t, 512)
-  if ($t.ToString().StartsWith($prefix)) { $hit.h = $h; return $false }
-  return $true
-}, [IntPtr]::Zero)
-$found = $hit.h
-if ($found -eq [IntPtr]::Zero) { [Console]::Out.WriteLine("NOTFOUND"); exit 0 }
-# 0x13 = SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE; HWND_BOTTOM = 1.
-[void][AgatePeek.P]::SetWindowPos($found, [IntPtr]1, 0, 0, 0, 0, 0x13)
-[void][AgatePeek.P]::ShowWindow($found, 4)
-[void][AgatePeek.P]::SetWindowPos($found, [IntPtr]1, 0, 0, 0, 0, 0x13)
-[Console]::Out.WriteLine("READY " + [long]$found)
-$task = [Console]::In.ReadLineAsync()
-[void]$task.Wait(12000)
-[void][AgatePeek.P]::ShowWindow($found, 7)
-[Console]::Out.WriteLine("DONE")
+[Console]::Out.WriteLine("UP"); [Console]::Out.Flush()
+while (($line = [Console]::In.ReadLine()) -ne $null) {
+  $cmd, $arg = $line.Split(" ", 2)
+  if ($cmd -eq "PEEK") {
+    $prefix = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($arg))
+    $hit = @{ h = [IntPtr]::Zero }
+    [void][AgatePeek.P]::EnumWindows({ param($h, $l)
+      if (-not [AgatePeek.P]::IsWindowVisible($h) -or -not [AgatePeek.P]::IsIconic($h)) { return $true }
+      $c = New-Object System.Text.StringBuilder 64; [void][AgatePeek.P]::GetClassName($h, $c, 64)
+      if ($c.ToString() -ne "Chrome_WidgetWin_1") { return $true }
+      $t = New-Object System.Text.StringBuilder 512; [void][AgatePeek.P]::GetWindowText($h, $t, 512)
+      if ($t.ToString().StartsWith($prefix)) { $hit.h = $h; return $false }
+      return $true
+    }, [IntPtr]::Zero)
+    $found = $hit.h
+    if ($found -eq [IntPtr]::Zero) { [Console]::Out.WriteLine("NOTFOUND") }
+    else {
+      # 0x13 = SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE; HWND_BOTTOM = 1; 4 = SW_SHOWNOACTIVATE.
+      [void][AgatePeek.P]::SetWindowPos($found, [IntPtr]1, 0, 0, 0, 0, 0x13)
+      [void][AgatePeek.P]::ShowWindow($found, 4)
+      [void][AgatePeek.P]::SetWindowPos($found, [IntPtr]1, 0, 0, 0, 0, 0x13)
+      [Console]::Out.WriteLine("READY " + [long]$found)
+    }
+  } elseif ($cmd -eq "MIN") {
+    [void][AgatePeek.P]::ShowWindow([IntPtr][long]$arg, 7) # SW_SHOWMINNOACTIVE
+    [Console]::Out.WriteLine("OK")
+  }
+  [Console]::Out.Flush()
+}
 `;
 
-const ENCODED = (prefix) =>
-  Buffer.from(`& {${PS}} -prefix '${String(prefix).replace(/'/g, "''")}'`, "utf16le").toString("base64");
+let helper = null;
+let queue = Promise.resolve();
+let idleTimer = null;
+
+function startHelper() {
+  const child = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", Buffer.from(PS, "utf16le").toString("base64")], {
+    stdio: ["pipe", "pipe", "ignore"],
+    windowsHide: true,
+  });
+  const h = { child, buf: "", waiters: [], up: null };
+  h.up = new Promise((resolve) => h.waiters.push((line) => resolve(line === "UP")));
+  child.stdout.on("data", (d) => {
+    h.buf += d.toString();
+    let i;
+    while ((i = h.buf.indexOf("\n")) >= 0) {
+      const line = h.buf.slice(0, i).trim();
+      h.buf = h.buf.slice(i + 1);
+      if (!line) continue;
+      const w = h.waiters.shift();
+      if (w) w(line);
+    }
+  });
+  const fail = () => {
+    if (helper === h) helper = null;
+    for (const w of h.waiters.splice(0)) w("");
+  };
+  child.on("exit", fail);
+  child.on("error", fail);
+  // Never keep the MCP server or CLI alive just for this helper.
+  child.unref();
+  child.stdout.unref?.();
+  child.stdin.unref?.();
+  return h;
+}
+
+function ask(h, line, timeoutMs) {
+  return new Promise((resolve) => {
+    const t = setTimeout(() => resolve(""), timeoutMs);
+    h.waiters.push((reply) => { clearTimeout(t); resolve(reply); });
+    try { h.child.stdin.write(line + "\n"); } catch { clearTimeout(t); resolve(""); }
+  });
+}
+
+function touchIdle() {
+  clearTimeout(idleTimer);
+  idleTimer = setTimeout(() => {
+    try { helper?.child.stdin.end(); } catch {}
+    helper = null;
+  }, 5 * 60 * 1000);
+  idleTimer.unref?.();
+}
 
 /**
  * Run fn() while the minimized browser window whose title starts with titlePrefix is restored
  * underneath the user's apps. Returns fn's result, or null when it could not be done (not Windows,
  * no such window).
  */
-export async function withBrowserWindowUnderneath(titlePrefix, fn) {
-  if (process.platform !== "win32" || !String(titlePrefix || "").trim()) return null;
-  const child = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", ENCODED(titlePrefix)], {
-    stdio: ["pipe", "pipe", "ignore"],
-    windowsHide: true,
-  });
-  let out = "";
-  const ready = await new Promise((resolve) => {
-    const timer = setTimeout(() => resolve(false), 8000);
-    child.stdout.on("data", (d) => {
-      out += d.toString();
-      if (/READY \d+/.test(out)) { clearTimeout(timer); resolve(true); }
-      else if (/NOTFOUND/.test(out)) { clearTimeout(timer); resolve(false); }
-    });
-    child.on("exit", () => { clearTimeout(timer); resolve(/READY/.test(out)); });
-  });
-  if (!ready) {
-    child.kill();
-    return null;
-  }
-  try {
-    return await fn();
-  } finally {
-    // Minimize it again (SW_SHOWMINNOACTIVE) and let the helper exit.
-    try { child.stdin.write("done\n"); child.stdin.end(); } catch {}
-    await new Promise((r) => { const t = setTimeout(r, 1500); child.on("exit", () => { clearTimeout(t); r(); }); });
-  }
+export function withBrowserWindowUnderneath(titlePrefix, fn) {
+  if (process.platform !== "win32" || !String(titlePrefix || "").trim()) return Promise.resolve(null);
+  const run = async () => {
+    if (!helper) helper = startHelper();
+    const h = helper;
+    if (!(await Promise.race([h.up, new Promise((r) => setTimeout(() => r(false), 10000))]))) return null;
+    touchIdle();
+    const reply = await ask(h, `PEEK ${Buffer.from(String(titlePrefix), "utf8").toString("base64")}`, 4000);
+    const m = /^READY (\d+)/.exec(reply);
+    if (!m) return null;
+    try {
+      return await fn();
+    } finally {
+      await ask(h, `MIN ${m[1]}`, 2000);
+    }
+  };
+  const p = queue.then(run, run);
+  queue = p.catch(() => {});
+  return p;
+}
+
+/** Start the helper ahead of time (cheap; it idles out after 5 minutes). */
+export function prewarmWindowPeek() {
+  if (process.platform !== "win32" || helper) return;
+  helper = startHelper();
+  touchIdle();
 }

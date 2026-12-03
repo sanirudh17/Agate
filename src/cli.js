@@ -79,6 +79,7 @@ Desktop OS Computer-Use Mode (Windows UI Automation + SendInput, requires --allo
   node src/cli.js os focus <title> --allow-os-input
   node src/cli.js os clipboard [get|set <text>|clear] --allow-os-input
   node src/cli.js os screenshot [--out <f>] --allow-os-input
+  node src/cli.js os stop [--clear] --allow-os-input   Stop every desktop agent (also Ctrl+Alt+Esc / the pill)
 
 Skill:
   node src/cli.js skill                  Print the bundled SKILL.md guide for AI coding agents
@@ -623,6 +624,9 @@ async function commandDaemon(command, args) {
       payload.closePanel = !args["keep-open"];
       if (args.timeout) payload.timeoutMs = Number(args.timeout);
       if (args.screenshot) payload.screenshotPath = args.screenshot;
+    } else if (sub === "stop") {
+      payload.sub = "stop";
+      if (args.clear) payload.clear = true;
     } else if (sub === "scroll-to" || sub === "scrollTo") {
       payload.sub = "scroll-to";
       payload.target = args._.slice(2).join(" ");

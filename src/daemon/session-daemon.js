@@ -344,6 +344,7 @@ export async function startDaemonServer({
           ...(payload.screenshotPath ? { screenshotPath: String(payload.screenshotPath) } : {}),
         });
       }
+      if (sub === "stop") return osRegistry.execute("os.stop", { clear: Boolean(payload.clear) });
       if (sub === "scroll-to" || sub === "scrollTo") {
         return withOptionalSnapshot(await osRegistry.execute("os.scrollTo", { target: payload.target, ...(payload.app ? { app: payload.app } : {}) }));
       }
