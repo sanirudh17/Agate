@@ -501,5 +501,5 @@ test("Side-panel model can be chosen from outside and the open panel follows it"
   assert.match(bg, /if \(command === "settings\.model"\) \{/);
   assert.match(bg, /effortDefaultV2: true/);
   assert.match(sp, /chrome\.storage\.onChanged\.addListener\(\(changes, area\) => \{/);
-  assert.match(sp, /requestModelEfforts\(state\.provider, state\.model\);\n    \}\);/);
+  assert.match(sp, /requestModelEfforts\(state\.provider, state\.model\);\r?\n    \}\);/);
 });
