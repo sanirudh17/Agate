@@ -43,7 +43,7 @@ No MCP: `agate ext open <url>`, `agate ext read`, `agate ext click "Label"`.
 - `STALE_REF` / `NOT_FOUND` / `NOT_APPLIED`: one `snapshot --query`, retry once with the real name.
 - `NO_AGENT_TAB`: `browser_open` the page first.
 - `FOCUS_REFUSED`: Windows kept the app behind; it is still the target, so keep going in the background.
-- `OCCLUDED`, `NOT_ENABLED`, `BACKGROUND_UNAVAILABLE`, `HANDOFF REQUIRED`, `RELAY_DOWN`: stop and tell the user.
+- `OCCLUDED`, `NOT_ENABLED`, `BACKGROUND_UNAVAILABLE`, `HANDOFF REQUIRED`: stop and tell the user. `RELAY_DOWN` comes only after Agate already tried starting the browser itself (minimized, in the background): then tell the user.
 - `USER_ACTIVE`: the user is typing or moving the mouse; nothing was sent. Wait a few seconds, retry once.
 - `STOPPED_BY_USER`: the user pressed Stop (Ctrl+Alt+Esc or the pill). Do nothing more; tell them and wait.
 

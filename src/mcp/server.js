@@ -144,24 +144,45 @@ async function ensureRelayBridgeAvailable(base) {
 }
 
 /**
- * PowerShell that launches a browser minimized and keeps the user's window in front: it notes the
- * foreground window, starts the browser, then for up to 4 s hands focus back whenever the browser
- * (and only the browser) has taken it.
+ * PowerShell that starts a browser in the background: it notes the foreground window and the
+ * browser's existing windows, starts the browser, then for up to 6 s minimizes (without activating)
+ * every new window of that browser and hands focus back if the browser took it. Chromium ignores
+ * the minimized start for restored session windows, hence the explicit minimize.
  */
 export function launchKeepFocusScript(exe, args = []) {
   const q = (v) => `'${String(v).replace(/'/g, "''")}'`;
   const procName = String(exe).split(/[\\/]/).pop().replace(/\.exe$/i, "");
+  const cs = [
+    "using System; using System.Collections.Generic; using System.Runtime.InteropServices;",
+    "public static class AgateLaunchW {",
+    "  public delegate bool EP(IntPtr h, IntPtr l);",
+    "  [DllImport(\"user32.dll\")] public static extern bool EnumWindows(EP f, IntPtr l);",
+    "  [DllImport(\"user32.dll\")] public static extern bool IsWindowVisible(IntPtr h);",
+    "  [DllImport(\"user32.dll\")] public static extern bool IsIconic(IntPtr h);",
+    "  [DllImport(\"user32.dll\")] public static extern IntPtr GetWindow(IntPtr h, uint c);",
+    "  [DllImport(\"user32.dll\")] public static extern bool ShowWindow(IntPtr h, int c);",
+    "  [DllImport(\"user32.dll\")] public static extern IntPtr GetForegroundWindow();",
+    "  [DllImport(\"user32.dll\")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint p);",
+    "  [DllImport(\"user32.dll\")] public static extern void SwitchToThisWindow(IntPtr h, bool a);",
+    "  public static List<long> Windows(HashSet<uint> pids) { var l = new List<long>(); EnumWindows((h, x) => { uint p; GetWindowThreadProcessId(h, out p); if (pids.Contains(p) && IsWindowVisible(h) && GetWindow(h, 4) == IntPtr.Zero) l.Add((long)h); return true; }, IntPtr.Zero); return l; }",
+    "}",
+  ].join("\n");
   const ps = [
-    "Add-Type -Name F -Namespace AgateLaunch -MemberDefinition '[DllImport(\"user32.dll\")] public static extern System.IntPtr GetForegroundWindow(); [DllImport(\"user32.dll\")] public static extern uint GetWindowThreadProcessId(System.IntPtr h, out uint p); [DllImport(\"user32.dll\")] public static extern void SwitchToThisWindow(System.IntPtr h, bool a);'",
-    "$prev = [AgateLaunch.F]::GetForegroundWindow()",
+    `Add-Type -TypeDefinition @'\n${cs}\n'@`,
+    `$name = ${q(procName)}`,
+    "function Get-Pids { $s = New-Object 'System.Collections.Generic.HashSet[uint32]'; foreach ($p in (Get-Process -Name $name -ErrorAction SilentlyContinue)) { [void]$s.Add([uint32]$p.Id) }; ,$s }",
+    "$prev = [AgateLaunchW]::GetForegroundWindow()",
+    "$before = @{}; foreach ($w in [AgateLaunchW]::Windows((Get-Pids))) { $before[$w] = 1 }",
     `$argList = @(${args.map(q).join(",")})`,
     `if ($argList.Count) { Start-Process -FilePath ${q(exe)} -ArgumentList $argList -WindowStyle Minimized } else { Start-Process -FilePath ${q(exe)} -WindowStyle Minimized }`,
-    "for ($i = 0; $i -lt 40; $i++) {",
+    "for ($i = 0; $i -lt 60; $i++) {",
     "  Start-Sleep -Milliseconds 100",
-    "  $fg = [AgateLaunch.F]::GetForegroundWindow()",
+    "  $pids = Get-Pids",
+    "  foreach ($w in [AgateLaunchW]::Windows($pids)) { if (-not $before.ContainsKey($w) -and -not [AgateLaunchW]::IsIconic([IntPtr]$w)) { [void][AgateLaunchW]::ShowWindow([IntPtr]$w, 7) } }",
+    "  $fg = [AgateLaunchW]::GetForegroundWindow()",
     "  if ($fg -eq $prev -or $prev -eq [IntPtr]::Zero) { continue }",
-    "  $fpid = 0; [void][AgateLaunch.F]::GetWindowThreadProcessId($fg, [ref]$fpid)",
-    `  $p = Get-Process -Id $fpid -ErrorAction SilentlyContinue; if ($p -and $p.ProcessName -ieq ${q(procName)}) { [AgateLaunch.F]::SwitchToThisWindow($prev, $true) }`,
+    "  $fpid = [uint32]0; [void][AgateLaunchW]::GetWindowThreadProcessId($fg, [ref]$fpid)",
+    "  if ($pids.Contains($fpid)) { [AgateLaunchW]::SwitchToThisWindow($prev, $true) }",
     "}",
   ].join("\n");
   return Buffer.from(ps, "utf16le").toString("base64");
@@ -181,7 +202,7 @@ function tryAutoLaunchBrowser(browser = "chrome", initialUrl = "") {
     const child =
       process.platform === "win32"
         ? spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", launchKeepFocusScript(exe, args)], {
-            detached: true,
+            // Not detached: a detached PowerShell gets no console and silently does nothing.
             stdio: "ignore",
             windowsHide: true,
           })
@@ -246,7 +267,7 @@ export async function callExtensionRelay(
     // Wake the browser that actually has the extension (the one that last connected), not a guess.
     const launchTarget = browserExplicit ? targetBrowser : normalizeBrowserName(resp.data?.lastBrowser || preferredAgateBrowser(targetBrowser));
     const launched = tryAutoLaunchBrowser(launchTarget);
-    resp = await sendOnce(launched ? 9000 : 3000);
+    resp = await sendOnce(launched ? 15000 : 3000); // a cold browser on a busy machine can take 10 s+
   }
 
   // Step-level failures (batch) carry their own diagnostics: hand them back instead of a bare error.

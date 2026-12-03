@@ -503,3 +503,16 @@ test("Side-panel model can be chosen from outside and the open panel follows it"
   assert.match(sp, /chrome\.storage\.onChanged\.addListener\(\(changes, area\) => \{/);
   assert.match(sp, /requestModelEfforts\(state\.provider, state\.model\);\r?\n    \}\);/);
 });
+
+test("Agate starts the browser itself: minimized, focus kept, not as a detached (console-less) PowerShell", async () => {
+  const { launchKeepFocusScript } = await import("../src/mcp/server.js");
+  const script = Buffer.from(launchKeepFocusScript("C:\\Program Files\\Edge\\msedge.exe", ["about:blank"]), "base64").toString("utf16le");
+  assert.match(script, /Start-Process -FilePath 'C:\\Program Files\\Edge\\msedge\.exe' -ArgumentList \$argList -WindowStyle Minimized/);
+  assert.match(script, /\$name = 'msedge'/);
+  // New browser windows (session restore ignores the minimized start) are minimized without activation.
+  assert.match(script, /ShowWindow\(\[IntPtr\]\$w, 7\)/);
+  assert.match(script, /SwitchToThisWindow\(\$prev, \$true\)/);
+  const server = readFileSync(new URL("../src/mcp/server.js", import.meta.url), "utf8");
+  assert.match(server, /Not detached: a detached PowerShell gets no console and silently does nothing\./);
+  assert.match(server, /sendOnce\(launched \? 15000 : 3000\)/);
+});
