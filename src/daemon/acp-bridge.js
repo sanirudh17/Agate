@@ -552,7 +552,8 @@ export async function startAcpBridge({
     const nextEffort = requestedEffort || activeEffort;
 
     let brain = brainPool.get(nextProvider) || null;
-    const needsRecreate = !brain || (brain.isReady === false && brain.sessionId === null);
+    // A brain whose agent process has exited is rebuilt now, not after a request times out on it.
+    const needsRecreate = !brain || Boolean(brain.transport?.closed) || (brain.isReady === false && brain.sessionId === null);
 
     if (needsRecreate) {
       if (brain) await brain.close?.().catch(() => {});

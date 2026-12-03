@@ -55,13 +55,19 @@ export function spawnAcpTransport({
     stderr = (stderr + chunk).slice(-8000);
   });
 
+  // Once the process is gone, writes to its stdin fail only asynchronously ("write after end"), so a
+  // request sent then would wait out its whole timeout. Remember it and fail such sends at once.
+  let closed = false;
+  child.stdin.on("error", () => { closed = true; });
   child.on("exit", (code, signal) => {
+    closed = true;
     for (const listener of closeListeners) {
       listener(new Error(`ACP process exited (code ${code}, signal ${signal ?? "none"})`));
     }
   });
 
   child.on("error", (error) => {
+    closed = true;
     for (const listener of closeListeners) listener(error);
   });
 
@@ -70,7 +76,11 @@ export function spawnAcpTransport({
       return stderr;
     },
     child,
+    get closed() {
+      return closed || child.stdin.destroyed || child.stdin.writableEnded;
+    },
     send(message) {
+      if (closed || child.stdin.destroyed || child.stdin.writableEnded) throw new Error("ACP process exited (transport closed)");
       child.stdin.write(`${JSON.stringify(message)}\n`);
     },
     onMessage(listener) {
@@ -82,6 +92,7 @@ export function spawnAcpTransport({
       return () => closeListeners.delete(listener);
     },
     close() {
+      closed = true;
       try {
         child.stdin.end();
       } catch {
@@ -368,7 +379,7 @@ export class AcpBrain {
   }
 
   get isReady() {
-    return this.#started && Boolean(this.#sessionId);
+    return this.#started && Boolean(this.#sessionId) && !this.transport?.closed;
   }
 
   get isFreshSession() {
