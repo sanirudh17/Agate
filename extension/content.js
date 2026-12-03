@@ -1386,6 +1386,10 @@
     if (tool === "page.press") {
       const target = document.activeElement || document.body;
       const key = String(args.key || "Enter");
+      // Same rule as page.type: no characters into password fields, not even one key at a time.
+      if (key.length === 1 && target instanceof HTMLInputElement && target.type === "password") {
+        return { ok: false, code: "PRIVATE_FIELD", error: "Refused typing into a password field — user input required." };
+      }
       if (pillLabel) pillLabel.textContent = `Pressing ${key}`;
       const codes = { Enter: 13, Escape: 27, Tab: 9, ArrowDown: 40, ArrowUp: 38, ArrowLeft: 37, ArrowRight: 39, Backspace: 8, " ": 32 };
       const init = { key, code: key === " " ? "Space" : key, keyCode: codes[key] || 0, which: codes[key] || 0, bubbles: true, cancelable: true };
@@ -1508,6 +1512,7 @@
     const cy = r.top + r.height / 2;
 
     if (tool === "page.click") {
+      startChangeWatch(el);
       const hit = document.hidden ? null : document.elementFromPoint(cx, cy);
       const intercepted = Boolean(hit && hit !== el && !el.contains(hit) && !hit.contains(el) && !hit.closest?.("#__ua_ext_overlay"));
       const beforeChecked = typeof el.checked === "boolean" ? el.checked : null;
@@ -1672,6 +1677,40 @@
     }
 
     return { ok: false, error: `Unsupported action ${tool}` };
+  }
+
+  // What a click changed on the page: text that appeared (a "Load more" list, an error message, a
+  // dialog). Reported with the action so the model knows the click worked even when the change is
+  // off-screen, instead of calling it a no-op and clicking again.
+  let changeWatch = null;
+  function startChangeWatch(clicked) {
+    try { changeWatch?.observer.disconnect(); } catch { /* ignore */ }
+    const w = { added: [], chars: 0, nodes: 0, observer: null, clicked };
+    const skip = (n) => n.closest?.("#__ua_ext_overlay, script, style, noscript, template");
+    w.observer = new MutationObserver((records) => {
+      for (const r of records) {
+        for (const n of r.addedNodes) {
+          const host = n.nodeType === 1 ? n : n.parentElement;
+          if (!host || skip(host)) continue;
+          w.nodes++;
+          const t = String(n.nodeType === 1 ? n.innerText || n.textContent || "" : n.textContent || "").replace(/\s+/g, " ").trim();
+          if (t && w.chars < 1200 && !w.added.includes(t)) {
+            w.added.push(t.slice(0, 300));
+            w.chars += Math.min(300, t.length);
+          }
+        }
+      }
+    });
+    w.observer.observe(document.body || document.documentElement, { childList: true, subtree: true });
+    changeWatch = w;
+    setTimeout(() => { if (changeWatch === w) { try { w.observer.disconnect(); } catch { /* ignore */ } } }, 6000);
+  }
+  function takeChanges() {
+    const w = changeWatch;
+    if (!w) return { ok: true, watched: false };
+    try { w.observer.disconnect(); } catch { /* ignore */ }
+    changeWatch = null;
+    return { ok: true, watched: true, addedNodes: w.nodes, added: w.added.join(" | ").slice(0, 1200) };
   }
 
   async function locateElement(rawId) {
@@ -2197,6 +2236,10 @@
       const maxTimer = setTimeout(() => finish(false), timeoutMs);
       if (!wantText && !wantSelector) quietTimer = setTimeout(() => finish(true), quietMs + 150);
       return true;
+    }
+    if (message?.type === "UA_TAKE_CHANGES") {
+      sendResponse(takeChanges());
+      return false;
     }
     if (message?.type === "UA_WAIT_SETTLE") {
       // Never block on background-throttled renderer timers when tab is hidden;

@@ -1877,9 +1877,18 @@ async function runExtensionTask({
       const observeMs = Math.round(performance.now() - tObs);
 
       const fingerprint = `${computeObsFingerprint(obs)}::${run.desktop.snapshot}`;
-      if (prevFingerprint !== null && fingerprint === prevFingerprint && history.length > 0) {
+      const lastEntry = history[history.length - 1];
+      // Same visible page as before the last action. Not a no-op when the action reported new text
+      // (added off-screen, e.g. below a long table) or failed with its own reason: keep that verdict.
+      if (
+        prevFingerprint !== null &&
+        fingerprint === prevFingerprint &&
+        lastEntry &&
+        /^confirmed/.test(String(lastEntry.verdict || "")) &&
+        !/page changed/.test(String(lastEntry.verdict || ""))
+      ) {
         consecutiveNoops += 1;
-        history[history.length - 1].verdict = `suspected_noop(x${consecutiveNoops})`;
+        lastEntry.verdict = `suspected_noop(x${consecutiveNoops})${String(lastEntry.verdict).replace(/^confirmed/, "")}`;
       } else {
         consecutiveNoops = 0;
       }
@@ -2014,7 +2023,14 @@ async function runExtensionTask({
         }
         if (run.stopped) throw new Error("__STOPPED__");
         const actionMs = Math.round(performance.now() - tAct);
-        history.push({ step, tool: action.tool, args: action.args, verdict: result.verdict || "error" });
+        // The model must see WHY an action failed (a refused field, a stale element...), not just "error":
+        // otherwise it retries the same thing.
+        history.push({
+          step,
+          tool: action.tool,
+          args: action.args,
+          verdict: result.ok ? result.verdict || "confirmed" : `${result.code || result.verdict || "error"}${result.error ? `: ${String(result.error).slice(0, 220)}` : ""}`,
+        });
         emitRunEvent({
           type: "action",
           step,
@@ -2025,6 +2041,17 @@ async function runExtensionTask({
           verdict: result.verdict,
           detail: `Tool: ${action.tool}\nArgs: ${JSON.stringify(action.args || {}, null, 2)}\nResult: ${JSON.stringify(result, null, 2)}`,
         });
+        if (result.code === "PRIVATE_FIELD" && !run.stopped) {
+          // Agate never types passwords or card numbers: the user does, then the run carries on.
+          history[history.length - 1].verdict =
+            "PRIVATE_FIELD: the user was asked to fill this password/payment field themselves. Never type into it again; after they resume it is filled, so continue with the next step (e.g. press the Log in button).";
+          run.paused = true;
+          run.statusMessage = "Your turn: type it yourself, then press Resume";
+          post({ type: "state", state: "paused", message: "Agate never types passwords or card numbers. Type it in the field yourself, then press Resume." });
+          await chrome.tabs.sendMessage(run.tabId, { type: "UA_OVERLAY_STATE", state: "paused", message: "Your turn: type it yourself" }).catch(() => {});
+          await checkpoint();
+          break;
+        }
         if (!result.ok) break;
         if (action.tool === "page.click" || action.tool === "page.press" || action.args?.submit || isNavTool) {
           const beforeUrl = obs?.url || "";
@@ -2040,6 +2067,17 @@ async function runExtensionTask({
           }
           if (run.stopped) throw new Error("__STOPPED__");
           const afterTab = await chrome.tabs.get(run.tabId).catch(() => null);
+          if (action.tool === "page.click" && (!afterTab?.url || afterTab.url === beforeUrl)) {
+            // Tell the model what the click changed (text that appeared, even off-screen), so a working
+            // "Load more" or an inline error is never mistaken for a no-op.
+            const ch = await sendTabMessage(run.tabId, { type: "UA_TAKE_CHANGES" }, 800).catch(() => null);
+            if (ch?.watched) {
+              const last = history[history.length - 1];
+              last.verdict = ch.added
+                ? `${last.verdict}; page changed, new text: "${ch.added.slice(0, 600)}"`
+                : `${last.verdict}; no new text appeared`;
+            }
+          }
           // Always stop the current batch on submit or navigation so a trailing batched click
           // (e.g. clicking Search right after page.type({ submit: true })) never double-submits an empty form!
           if (action.args?.submit || isNavTool || (afterTab?.url && beforeUrl && afterTab.url !== beforeUrl)) {
