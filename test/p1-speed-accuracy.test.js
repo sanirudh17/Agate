@@ -290,3 +290,25 @@ test("Desktop: Explorer, Electron apps and scroll-to (Explorer/GOAT field tests)
   assert.match(daemon, /op: "scrollTo", target: rest/);
   assert.match(cli, /sub === "scroll-to"/);
 });
+
+test("Desktop: improvisation round (Seek, faster launch, safe wheel, verified hand-back)", () => {
+  const worker = readFileSync(new URL("../src/os/win32-uia-worker.ps1", import.meta.url), "utf8");
+  const cli = readFileSync(new URL("../src/cli.js", import.meta.url), "utf8");
+  // Known apps that aren't open skip the slow window-name walk; launch doesn't block on a guard loop.
+  assert.match(worker, /if \(-not \[string\]::IsNullOrWhiteSpace\(\$expectedProc\)\) \{ return \$null \}/);
+  assert.match(worker, /\[UniversalNativeInput\]::GuardForeground\(\$prevFg, \$tp, 2000\)/);
+  // Apps by exe path or Start Menu name.
+  assert.match(worker, /function Find-InstalledApp/);
+  // UIA value that the app never took is typed for real; GPUI fields get a real click first.
+  assert.match(worker, /\$retype = \$true/);
+  assert.match(worker, /Toolkits that ignore UIA SetFocus/);
+  // Hand-back after real input is verified, and the wheel never scrolls a covering app.
+  assert.match(worker, /BringToFront\(prev\);\s*\n\s*if \(wasMin\)/);
+  assert.match(worker, /\$mode = "wheel-blocked"/);
+  // Batch steps report their own time; DataItem rows are controls; covered web-app shots are flagged.
+  assert.match(worker, /\$sres\.ms = \[int\]\$stepSw\.ElapsedMilliseconds/);
+  assert.match(worker, /"TreeItem","DataItem","Slider"/);
+  assert.match(worker, /COVERED_WEB_APP/);
+  // CLI uses the browser that has the extension unless one is named.
+  assert.match(cli, /browserExplicit: Boolean\(args\.browser\)/);
+});

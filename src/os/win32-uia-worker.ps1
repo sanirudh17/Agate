@@ -5,7 +5,7 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 
-$nativeDll = Join-Path $env:TEMP "universal-cua-native-v48.dll"
+$nativeDll = Join-Path $env:TEMP "universal-cua-native-v51.dll"
 $nativeCs = @"
 using System;
 using System.Collections.Generic;
@@ -554,7 +554,9 @@ public class UniversalNativeInput {
     SetCursorPos(cursor.X, cursor.Y);
     if (prev != IntPtr.Zero && IsWindow(prev) && RootOf(GetForegroundWindow()) != RootOf(prev)) {
       bool wasMin = IsIconic(prev);
-      FocusHwnd(prev);
+      // Verified hand-back (retries past the foreground lock); a bare SetForegroundWindow can be
+      // refused and leave the desktop or another app in front.
+      BringToFront(prev);
       if (wasMin) ShowWindow(prev, 6); // keep it minimized if it was
     }
   }
@@ -1325,8 +1327,43 @@ function Resolve-KnownExecutable([string]$name) {
     "^(vs ?code|code)$" { return @("code", "Visual Studio Code", "Code") }
     "^(file )?explorer$" { return @("explorer.exe", "File Explorer", "explorer") }
     "^(terminal|wt)$" { return @("wt.exe", "Terminal", "WindowsTerminal") }
-    default { return @($name, $name, "") }
+    default {
+      # An exe path: its windows are found by process ("seek.exe" -> process seek).
+      if ($name -match '\.exe$' -and $name -match '[\\/]') {
+        $pn = [IO.Path]::GetFileNameWithoutExtension($name)
+        return @($name, $pn, $pn)
+      }
+      # An installed app by its Start Menu name ("Seek", "Obsidian", "Todoist").
+      $inst = Find-InstalledApp $name
+      if ($null -ne $inst) { return $inst }
+      return @($name, $name, "")
+    }
   }
+}
+
+# Start Menu shortcuts, indexed once per worker (a directory listing, ~20 ms). Exact name only, so a
+# window title ("Fix Tray Restore Flash") never turns into an app launch.
+$script:startMenuIndex = $null
+function Find-InstalledApp([string]$name) {
+  $k = $name.Trim().ToLowerInvariant()
+  if (-not $k -or $k.StartsWith("@")) { return $null }
+  if ($null -eq $script:startMenuIndex) {
+    $script:startMenuIndex = @{}
+    foreach ($root in @("$env:APPDATA\Microsoft\Windows\Start Menu\Programs", "$env:ProgramData\Microsoft\Windows\Start Menu\Programs")) {
+      try {
+        foreach ($f in [IO.Directory]::EnumerateFiles($root, "*.lnk", [IO.SearchOption]::AllDirectories)) {
+          $bn = [IO.Path]::GetFileNameWithoutExtension($f).ToLowerInvariant()
+          if (-not $script:startMenuIndex.ContainsKey($bn)) { $script:startMenuIndex[$bn] = $f }
+        }
+      } catch {}
+    }
+  }
+  $lnk = $script:startMenuIndex[$k]
+  if (-not $lnk) { return $null }
+  $target = ""
+  try { $target = [string](New-Object -ComObject WScript.Shell).CreateShortcut($lnk).TargetPath } catch {}
+  if (-not $target -or $target -notmatch '\.exe$' -or $target -match '\\(explorer|cmd|powershell|pwsh|rundll32)\.exe$') { return $null }
+  return @($target, [IO.Path]::GetFileNameWithoutExtension($lnk), [IO.Path]::GetFileNameWithoutExtension($target))
 }
 
 function Get-UiaTargetWindow([string]$appFilter) {
@@ -1361,6 +1398,9 @@ function Get-UiaTargetWindow([string]$appFilter) {
     }
     try { return [System.Windows.Automation.AutomationElement]::FromHandle($hwnd) } catch {}
   }
+  # A known app (calc, explorer, notepad...) is found by process above; if it isn't there, it isn't
+  # open: skip the slow name walk over every top-level window.
+  if (-not [string]::IsNullOrWhiteSpace($expectedProc)) { return $null }
   # Fallback: normalized UIA root walk
   $normFilter = [UniversalNativeInput]::NormalizeText($appFilter)
   $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
@@ -1514,7 +1554,7 @@ function Take-UiaSnapshot([string]$appFilter, [int]$maxDepth, [int]$maxNodes, [s
           } catch {}
         }
 
-        $isInteractive = ($patterns.Count -gt 0) -or ($role -in @("Button","Edit","CheckBox","RadioButton","ComboBox","MenuItem","TabItem","Hyperlink","ListItem","TreeItem","Slider"))
+        $isInteractive = ($patterns.Count -gt 0) -or ($role -in @("Button","Edit","CheckBox","RadioButton","ComboBox","MenuItem","TabItem","Hyperlink","ListItem","TreeItem","DataItem","Slider"))
         $isWebContainer = $isChromiumWin -and ($role -in @("Group","Custom","Pane","Document","Section"))
         if ($isWebContainer -and $isInteractive) {
           # Chromium reports a Value pattern on plain wrapper divs; only real actions make them controls.
@@ -2027,6 +2067,7 @@ function Invoke-RefFill([string]$ref, [string]$text, [string]$delivery = "auto")
   if (-not $t.ok) { return $t }
   $el = $t.el
   $text = [string]$text
+  $retype = $false
   try {
     $role = ($el.Current.ControlType.ProgrammaticName -replace '^ControlType\.', '')
     if ($role -eq "ComboBox") {
@@ -2045,7 +2086,12 @@ function Invoke-RefFill([string]$ref, [string]$text, [string]$delivery = "auto")
       $back = ""
       try { $back = [string]$p.Current.Value } catch {}
       $verdict = if ($back -eq $text) { "confirmed" } elseif ($back.Replace("`r", "") -eq $text.Replace("`r", "")) { "confirmed" } else { "unverified" }
-      return @{ ok = $true; ref = $t.ref; typed = $text.Length; mode = "uia-value"; verdict = $verdict; restored = $t.restored }
+      # Some toolkits (GPUI/Zed apps such as Seek, some custom editors) accept the UIA value but their
+      # own input model never sees it: no readback means the app didn't take it. Type it for real.
+      if ($verdict -eq "confirmed" -or $delivery -eq "background") {
+        return @{ ok = $true; ref = $t.ref; typed = $text.Length; mode = "uia-value"; verdict = $verdict; restored = $t.restored }
+      }
+      $retype = $true
     }
     $nh = [IntPtr]$el.Current.NativeWindowHandle
     if ($nh -ne [IntPtr]::Zero) {
@@ -2065,8 +2111,23 @@ function Invoke-RefFill([string]$ref, [string]$text, [string]$delivery = "auto")
   return Invoke-Physical $t $delivery {
     try { $el.SetFocus() } catch {}
     Start-Sleep -Milliseconds 25
+    if ($retype) { [UniversalNativeInput]::KeyChord([uint16[]]@(0x11), [uint16]0x41); Start-Sleep -Milliseconds 20 } # Ctrl+A: replace, don't append
     $hasFocus = $false
     try { $hasFocus = [bool]$el.Current.HasKeyboardFocus } catch {}
+    if (-not $hasFocus) {
+      # Toolkits that ignore UIA SetFocus (GPUI/Zed apps, some games and custom UIs): click the field
+      # itself, only where the point provably belongs to the target app.
+      try {
+        $br = $el.Current.BoundingRectangle
+        $fx = [int]($br.Left + [Math]::Min($br.Width / 2, 40)); $fy = [int]($br.Top + $br.Height / 2)
+        if ($br.Width -gt 0 -and [UniversalNativeInput]::PointHitsProcess($fx, $fy, [uint32]$t.pid)) {
+          [UniversalNativeInput]::Click($fx, $fy, 0x0002, 0x0004, 1)
+          Start-Sleep -Milliseconds 40
+          $hasFocus = $true
+          if ($retype) { [UniversalNativeInput]::KeyChord([uint16[]]@(0x11), [uint16]0x41); Start-Sleep -Milliseconds 20 }
+        }
+      } catch {}
+    }
     if (-not $hasFocus -and [UniversalNativeInput]::ForegroundPid() -ne [uint32]$t.pid) {
       return @{ ok = $false; ref = $t.ref; code = "NOT_FOCUSABLE"; error = "NOT_FOCUSABLE: could not focus $($t.ref); nothing was typed" }
     }
@@ -2090,6 +2151,7 @@ function Invoke-RefFill([string]$ref, [string]$text, [string]$delivery = "auto")
         return @{ ok = $false; ref = $t.ref; code = "NOT_APPLIED"; error = "NOT_APPLIED: typed into $($t.ref) but its text did not change"; mode = "sendinput" }
       }
     }
+    $script:lastFill = @{ el = $el; text = $text; at = [DateTime]::UtcNow; win = [long][UniversalNativeInput]::RootOf([IntPtr][long]$t.hwnd) }
     return @{ ok = $true; ref = $t.ref; typed = $text.Length; mode = "sendinput"; verdict = $verdict; restored = $t.restored }
   }
 }
@@ -2176,7 +2238,8 @@ function Start-AppInBackground([string]$app, [string]$title, [bool]$allowLaunch 
     # with a folder it opens a real window. Minimized, so it can't take the user's focus.
     Start-Process -FilePath "explorer.exe" -ArgumentList "shell:MyComputerFolder" -WindowStyle Minimized
   } else {
-    Start-Process -FilePath ([string]$pair[0])
+    $launchedProc = $null
+    try { $launchedProc = Start-Process -FilePath ([string]$pair[0]) -PassThru } catch { throw }
   }
   $deadline = [DateTime]::UtcNow.AddMilliseconds(8000)
   while ([DateTime]::UtcNow -lt $deadline) {
@@ -2184,30 +2247,26 @@ function Start-AppInBackground([string]$app, [string]$title, [bool]$allowLaunch 
     if ($h -ne [IntPtr]::Zero) { break }
     Start-Sleep -Milliseconds 50
   }
-  if ($h -eq [IntPtr]::Zero) { return @{ hwnd = 0; launched = $true; title = $needle } }
+  if ($h -eq [IntPtr]::Zero) {
+    # No window we recognise yet, but the app may still pop up in front: guard the user's window.
+    if ($prevFg -ne [IntPtr]::Zero -and $null -ne $launchedProc) { [UniversalNativeInput]::GuardForeground($prevFg, [uint32]$launchedProc.Id, 3000) }
+    return @{ hwnd = 0; launched = $true; title = $needle }
+  }
   $script:lastTargetHwnd = [long]$h
   [UniversalDesktopOverlay]::SetTarget([long]$h)
   $r = @{ hwnd = [long]$h; launched = $true; title = $needle }
   # New apps activate themselves a moment after their window appears (UWP apps from a different
-  # process than their frame). Watch briefly and hand the foreground back only when the new app took it.
+  # process than their frame). Hand the foreground back right away if it already happened, then let
+  # the background guard keep watching for 2 s instead of blocking the agent here.
   if ($prevFg -ne [IntPtr]::Zero) {
-    $exeName = [IO.Path]::GetFileNameWithoutExtension([string]$pair[0])
-    $procRx = if ($expectedProc) { "^($expectedProc)$" } else { "^" + [regex]::Escape($exeName) + "$" }
-    $framePid = [uint32][UniversalNativeInput]::PidOf($h)
-    $guardEnd = [DateTime]::UtcNow.AddMilliseconds(1500)
-    $settleEnd = $null
-    while ([DateTime]::UtcNow -lt $guardEnd) {
+    $tp = [uint32][UniversalNativeInput]::PidOf($h)
+    if (-not [UniversalNativeInput]::IsForeground($prevFg)) {
       $now = [UniversalNativeInput]::GetForegroundWindow()
-      if ($now -ne [IntPtr]::Zero -and -not [UniversalNativeInput]::IsForeground($prevFg)) {
-        $np = [uint32][UniversalNativeInput]::PidOf($now)
-        $pn = ""; try { $pn = [System.Diagnostics.Process]::GetProcessById([int]$np).ProcessName } catch {}
-        if ($np -eq $framePid -or $pn -match $procRx) {
-          if ([UniversalNativeInput]::RestoreForegroundIfStolen($prevFg, 0)) { $r.foregroundRestored = $true; $settleEnd = [DateTime]::UtcNow.AddMilliseconds(350) }
-        }
+      if ([UniversalNativeInput]::PidOf($now) -eq $tp -or [UniversalNativeInput]::GetClassNameSafe($now) -eq "Windows.UI.Core.CoreWindow") {
+        if ([UniversalNativeInput]::RestoreForegroundIfStolen($prevFg, 0)) { $r.foregroundRestored = $true }
       }
-      if ($null -ne $settleEnd -and [DateTime]::UtcNow -gt $settleEnd) { break }
-      Start-Sleep -Milliseconds 40
     }
+    [UniversalNativeInput]::GuardForeground($prevFg, $tp, 2000)
   }
   return $r
 }
@@ -2573,6 +2632,7 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
               (New-Object System.Windows.Automation.PropertyCondition($ctProp, [System.Windows.Automation.ControlType]::DataItem)),
               (New-Object System.Windows.Automation.PropertyCondition($ctProp, [System.Windows.Automation.ControlType]::TreeItem))
             )
+            $expandBtnCond = New-Object System.Windows.Automation.PropertyCondition($ctProp, [System.Windows.Automation.ControlType]::Button)
             $rowCache = New-Object System.Windows.Automation.CacheRequest
             $rowCache.Add([System.Windows.Automation.AutomationElement]::NameProperty)
             $typePropCond = New-Object System.Windows.Automation.PropertyCondition(
@@ -2593,6 +2653,14 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
                       $typeNode = $row.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $typePropCond)
                       $tvp = $null
                       if ($null -ne $typeNode -and $typeNode.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$tvp)) { $itemType = [string]$tvp.Current.Value }
+                    } catch {}
+                  } else {
+                    # Tree-style file lists (Seek and other file managers): a folder row carries an
+                    # "Expand <name>" button or can expand itself.
+                    try {
+                      $xb = $row.FindFirst([System.Windows.Automation.TreeScope]::Children, $expandBtnCond)
+                      if (($null -ne $xb -and ([string]$xb.Current.Name).StartsWith("Expand", [StringComparison]::OrdinalIgnoreCase)) -or
+                          [bool]$row.GetCurrentPropertyValue([System.Windows.Automation.AutomationElement]::IsExpandCollapsePatternAvailableProperty)) { $itemType = "folder" }
                     } catch {}
                   }
                   $seen[$nm] = @{ name = $nm; type = $itemType }
@@ -2629,23 +2697,40 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
               & $collect
               try { $scroller.SetScrollPercent([System.Windows.Automation.ScrollPattern]::NoScroll, 0) } catch {}
             } else {
-              # 3. Last resort: the mouse wheel over the list (this moves the cursor).
+              # 3. Last resort: the real mouse wheel over the list. Wheel events go to whatever window is
+              # under the point, so the target is brought in front for the scroll (one brief swap), and
+              # the user's window and cursor are put back afterwards. Never wheel into a covering app.
               $mode = "wheel"
               $wr = $target.Current.BoundingRectangle
               $sx = if ($req.x) { [int]$req.x } else { [int][Math]::Round($wr.Left + $wr.Width * 0.55) }
               $sy = if ($req.y) { [int]$req.y } else { [int][Math]::Round($wr.Top + $wr.Height * 0.55) }
               $dy = if ($req.dy) { [int]$req.dy } else { 700 }
-              $staleRounds = 0
-              for ($iter = 0; $iter -le $maxScrolls; $iter++) {
-                $beforeCount = $seen.Count
-                & $collect
-                if ($iter -gt 0 -and $seen.Count -eq $beforeCount) { $staleRounds += 1; if ($staleRounds -ge 2) { break } } else { $staleRounds = 0 }
-                if ($iter -lt $maxScrolls) {
-                  $scrollCount += 1
-                  [UniversalDesktopOverlay]::GlideTo($sx, $sy, $false)
-                  [UniversalNativeInput]::Wheel($sx, $sy, [int](-1 * $dy))
-                  Start-Sleep -Milliseconds 110
+              $tHwnd = [IntPtr]::Zero
+              try { $tHwnd = [UniversalNativeInput]::RootOf([IntPtr]$target.Current.NativeWindowHandle) } catch {}
+              $tPid = [UniversalNativeInput]::PidOf($tHwnd)
+              $cursor = New-Object UniversalNativeInput+POINT
+              $swapPrev = [UniversalNativeInput]::BeginForegroundSwap($tHwnd, [ref]$cursor)
+              try {
+                Start-Sleep -Milliseconds 60
+                if (-not [UniversalNativeInput]::PointHitsProcess($sx, $sy, $tPid)) {
+                  & $collect
+                  $mode = "wheel-blocked"
+                } else {
+                  $staleRounds = 0
+                  for ($iter = 0; $iter -le $maxScrolls; $iter++) {
+                    $beforeCount = $seen.Count
+                    & $collect
+                    if ($iter -gt 0 -and $seen.Count -eq $beforeCount) { $staleRounds += 1; if ($staleRounds -ge 2) { $reachedEnd = $true; break } } else { $staleRounds = 0 }
+                    if ($iter -lt $maxScrolls) {
+                      if (-not [UniversalNativeInput]::PointHitsProcess($sx, $sy, $tPid)) { break } # something covered it mid-scroll
+                      $scrollCount += 1
+                      [UniversalNativeInput]::Wheel($sx, $sy, [int](-1 * $dy))
+                      Start-Sleep -Milliseconds 90
+                    }
+                  }
                 }
+              } finally {
+                [UniversalNativeInput]::EndForegroundSwap($swapPrev, $cursor)
               }
             }
           }
@@ -2748,6 +2833,7 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
           $stepIndex += 1
           $sop = [string]$step.op
           $sres = $null
+          $stepSw = [System.Diagnostics.Stopwatch]::StartNew()
           if ($sop -eq "clickRef") {
             $sres = Invoke-TargetAction ([string]$step.ref) ([string]$step.app) "click" "" $delivery $true
           } elseif ($sop -eq "fillRef") {
@@ -2874,6 +2960,7 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
           }
           if ($sres.ok -and ($sop -eq "launch" -or $sop -eq "focus") -and $sres.hwnd) { $script:lastTargetHwnd = [long][UniversalNativeInput]::RootOf([IntPtr][long]$sres.hwnd); [UniversalDesktopOverlay]::SetTarget($script:lastTargetHwnd) }
           $sres.step = $stepIndex
+          $sres.ms = [int]$stepSw.ElapsedMilliseconds
           $batchResults += $sres
           if ($sres.ok -eq $false) { $failedStep = $stepIndex; break }
         }
@@ -3170,6 +3257,7 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
       }
       "screenshot" {
         $bmp = $null
+        $shotWarning = $null
         $scope = "virtual-screen"
         if ($req.app) {
           $hWnd = [UniversalNativeInput]::FindWindowByTitle([string]$req.app)
@@ -3186,6 +3274,14 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
           if (-not $okPw) { $g.CopyFromScreen($r.Left, $r.Top, 0, 0, $bmp.Size) }
           $g.Dispose()
           $scope = "window:$($req.app)"
+          # Chromium/Electron stop drawing while fully covered, so the picture can be an older frame.
+          $shotWarning = $null
+          if ([UniversalNativeInput]::GetClassNameSafe($hWnd) -match '^Chrome_WidgetWin' -and -not [UniversalNativeInput]::IsForeground($hWnd)) {
+            $cx = [int](($r.Left + $r.Right) / 2); $cy = [int](($r.Top + $r.Bottom) / 2)
+            if (-not [UniversalNativeInput]::PointHitsProcess($cx, $cy, [UniversalNativeInput]::PidOf($hWnd))) {
+              $shotWarning = "COVERED_WEB_APP: this app is behind another window and may show an older frame; os snapshot is always current"
+            }
+          }
         } else {
           $bounds = [System.Windows.Forms.SystemInformation]::VirtualScreen
           $bmp = New-Object System.Drawing.Bitmap($bounds.Width, $bounds.Height)
@@ -3197,12 +3293,14 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
         if ($req.path) {
           $bmp.Save([string]$req.path, [System.Drawing.Imaging.ImageFormat]::Png)
           $res = @{ ok = $true; path = [string]$req.path; size = $sz; scope = $scope }
+          if ($shotWarning) { $res.warning = $shotWarning }
         } else {
           $ms = New-Object System.IO.MemoryStream
           $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
           $b64 = [Convert]::ToBase64String($ms.ToArray())
           $ms.Dispose()
           $res = @{ ok = $true; format = "png"; data = $b64; size = $sz; scope = $scope }
+          if ($shotWarning) { $res.warning = $shotWarning }
         }
         $bmp.Dispose()
       }

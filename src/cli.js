@@ -596,7 +596,7 @@ async function commandDaemon(command, args) {
         timeoutMs: Number(args.timeout ?? 10000),
       };
     } else if (sub === "click") {
-      const targets = args._.slice(2);
+      const targets = args._.slice(2).filter((t) => String(t).trim() !== "");
       if (targets.length > 1) {
         payload.sub = "batch";
         payload.steps = [...(args.app ? [["app", args.app]] : []), ...targets.map((r) => ["click", r])];
@@ -770,7 +770,8 @@ async function commandExt(args) {
   const bridgeUrl = args["bridge-url"] || `http://127.0.0.1:${args.port ?? DEFAULT_ACP_BRIDGE_PORT}`;
   const sub = String(args._[1] || "tabs").toLowerCase();
   const tabId = args.tab ? Number(args.tab) : undefined;
-  const opts = { bridgeUrl, browser: args.browser || "chrome" };
+  // No --browser: use whichever browser has the extension (the one that last connected), like MCP.
+  const opts = { bridgeUrl, browser: args.browser || "chrome", browserExplicit: Boolean(args.browser) };
 
   const stripAt = (v) => String(v ?? "").trim().replace(/^@/, "");
   let res;
