@@ -88,20 +88,44 @@ function classifyIntent(task, tabUrl = "") {
 // Windows-app tasks ("open Calculator and work out 17*23", "rename report.txt in File Explorer"):
 // the agent drives the app with desktop.* tools. The page is only observed when the task also
 // mentions it (copying page text into Notepad, ...).
-const DESKTOP_APP_RE =
-  /\b(calculator|calc|notepad|paint|mspaint|file explorer|explorer|settings app|windows settings|control panel|task manager|wordpad|snipping tool|sticky notes|character map|clock app|alarms|microsoft word|ms word|word app|microsoft excel|excel app|powerpoint|outlook app|onenote|windows terminal|command prompt|powershell window|photos app|media player|sound recorder)\b/i;
+// [pattern, app to open]. Only names that mean the Windows app: "paint" alone is a web search for
+// paint as often as it is the app, so it needs "MS Paint", "Paint app", "open Paint"...
+const DESKTOP_APPS = [
+  [/\b(?:calculator|calc)(?: app)?\b/i, "calc"],
+  [/\bnotepad\b/i, "notepad"],
+  [/\b(?:ms ?paint|microsoft paint|paint app|(?:open|in|launch|start|using) paint)\b/i, "mspaint"],
+  [/\bfile explorer\b|\bwindows explorer\b/i, "File Explorer"],
+  [/\b(?:windows settings|settings app|pc settings)\b/i, "Settings"],
+  [/\bcontrol panel\b/i, "Control Panel"],
+  [/\btask manager\b/i, "Task Manager"],
+  [/\bwordpad\b/i, "wordpad"],
+  [/\bsnipping tool\b/i, "Snipping Tool"],
+  [/\bsticky notes\b/i, "Sticky Notes"],
+  [/\bcharacter map\b/i, "Character Map"],
+  [/\b(?:clock app|alarms (?:&|and) clock)\b/i, "Clock"],
+  [/\b(?:microsoft word|ms word|word app)\b/i, "Word"],
+  [/\b(?:microsoft excel|ms excel|excel app)\b/i, "Excel"],
+  [/\b(?:microsoft powerpoint|powerpoint app)\b/i, "PowerPoint"],
+  [/\b(?:outlook app|new outlook)\b/i, "Outlook"],
+  [/\bonenote\b/i, "OneNote"],
+  [/\b(?:windows terminal|command prompt)\b/i, "Terminal"],
+  [/\b(?:photos app|media player|sound recorder)\b/i, ""],
+];
 const DESKTOP_HINT_RE = /\b(on my (?:computer|pc|laptop|desktop)|desktop app|windows app|in windows|my (?:documents|downloads|desktop) folder|this pc)\b/i;
 const PAGE_HINT_RE = /\b(?:this|the current|the open) (?:page|tab|site|website|article|video|email)\b|\bfrom (?:the )?(?:page|browser|website|web)\b|https?:\/\/|\bwww\./i;
+// A web task that merely mentions an app's name ("use an online calculator", "search Amazon for
+// paint brushes"): the browser is the place, unless the task explicitly says app/Windows.
+const WEB_HINT_RE = /\b(?:online|website|web ?site|web ?page|in (?:the )?browser|search (?:the )?web|google|bing|amazon|youtube|wikipedia|reddit|[a-z0-9-]+\.(?:com|org|net|io|dev|ai|co|edu|gov|app)\b)/i;
+const EXPLICIT_APP_RE = /\b(?:app|application|windows|desktop|on my (?:computer|pc|laptop))\b/i;
 
 function detectDesktopTask(task) {
   const t = String(task || "");
-  const m = DESKTOP_APP_RE.exec(t);
-  if (!m && !DESKTOP_HINT_RE.test(t)) return null;
-  let app = m ? m[1] : "";
-  if (/^(explorer|file explorer)$/i.test(app)) app = "File Explorer";
-  else if (/settings/i.test(app)) app = "Settings";
-  else if (/^calc/i.test(app)) app = "calc";
-  return { app, pageNeeded: PAGE_HINT_RE.test(t) };
+  const hit = DESKTOP_APPS.find(([re]) => re.test(t));
+  if (!hit && !DESKTOP_HINT_RE.test(t)) return null;
+  // A web task, or one about the open page ("the mortgage calculator on this page"), unless it says
+  // app/Windows explicitly. (The desktop tools stay available to the model either way.)
+  if ((WEB_HINT_RE.test(t) || PAGE_HINT_RE.test(t)) && !EXPLICIT_APP_RE.test(t)) return null;
+  return { app: hit ? hit[1] : "", pageNeeded: PAGE_HINT_RE.test(t) };
 }
 
 function isDesktopTool(tool) {

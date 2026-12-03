@@ -3143,6 +3143,8 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
       }
       "snapshot" {
         $appLabel = if ($req.app) { [string]$req.app } else { "screen" }
+        # "@last" is an internal name: show the app's own title on the pill.
+        if ($appLabel -eq "@last") { $lt = [UniversalNativeInput]::GetTitleSafe([IntPtr][long]$script:lastTargetHwnd); $appLabel = if ($lt) { $lt } else { "app" } }
         [UniversalDesktopOverlay]::Show("Reading $appLabel")
         $depth = if ($req.maxDepth) { [int]$req.maxDepth } else { 5 }
         $nodes = if ($req.maxNodes) { [int]$req.maxNodes } else { 120 }

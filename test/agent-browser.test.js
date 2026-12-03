@@ -43,3 +43,29 @@ test("same-origin frames are part of the page: walked, positioned in page coordi
   assert.match(content, /const r = rectOf\(el\);/);
   assert.match(content, /document\.hidden \|\| el\.ownerDocument !== document \? null : document\.elementFromPoint\(cx, cy\)/);
 });
+
+test("app-task detection: Windows apps by explicit name; web tasks that mention an app's name stay web tasks", () => {
+  const bg = src("extension/background.js");
+  const start = bg.indexOf("const DESKTOP_APPS = [");
+  const end = bg.indexOf("function isDesktopTool(tool) {");
+  const detect = new Function(`${bg.slice(start, end)}\nreturn detectDesktopTask;`)();
+  const app = (t) => detect(t)?.app ?? null;
+  // Windows apps
+  assert.equal(app("Open Calculator and work out 17 times 23"), "calc");
+  assert.equal(app("Use the Calculator app to find the square root of 144"), "calc");
+  assert.equal(app("Open Windows Settings, go to System > About and tell me the Windows edition."), "Settings");
+  assert.equal(app("Check in Windows Settings whether Bluetooth is on or off."), "Settings");
+  assert.equal(app("Open Character Map and tell me which font is selected."), "Character Map");
+  assert.equal(app("Open MS Paint"), "mspaint");
+  assert.equal(app("Rename report.txt in File Explorer"), "File Explorer");
+  assert.equal(detect("How much free space is on my computer?")?.app, "");
+  // Web tasks
+  assert.equal(detect("Search Amazon for paint brushes under $10"), null);
+  assert.equal(detect("Use an online calculator to convert 5 miles to km"), null);
+  assert.equal(detect("Open settings and enable dark mode"), null);
+  assert.equal(detect("Use the mortgage calculator on this page with 300000 at 5%"), null);
+  assert.equal(detect("Paint the fence blue in my to-do list"), null);
+  assert.equal(detect("Fill in the sign-up form"), null);
+  // Explicit app wins over a web mention; page + app means both.
+  assert.deepEqual(detect("Copy the total from this page into the Calculator app"), { app: "calc", pageNeeded: true });
+});
