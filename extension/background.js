@@ -512,7 +512,39 @@ async function waitForTabReady(tabId, timeoutMs = 8000, expectedUrl = "") {
   return { restricted: isRestrictedUrl(tab.url), tab };
 }
 
+// Like waitForTabReady, but done as soon as the page is usable: ad- and tracker-heavy pages can stay
+// "loading" for 10+ s after their content is on screen. Usable = the content script answers on the
+// expected page, the DOM is parsed, and the body text has stopped changing for one check.
+async function waitForTabUsable(tabId, timeoutMs = 12000, expectedUrl = "") {
+  let done = false;
+  const full = waitForTabReady(tabId, timeoutMs, expectedUrl).catch(() => {}).then(() => { done = true; });
+  const early = (async () => {
+    await new Promise((r) => setTimeout(r, 700));
+    let lastLen = -1;
+    while (!done) {
+      const tab = await chrome.tabs.get(tabId).catch(() => null);
+      if (!tab) return;
+      if (!tab.pendingUrl && !isRestrictedUrl(tab.url)) {
+        const pong = await sendTabMessage(tabId, { type: "UA_PING" }, 600).catch(() => null);
+        if (pong?.ok && pong.readyState !== "loading" && pong.textLen > 0) {
+          // Settled: live counters and rotating ads keep nudging the text, so "unchanged" means within 2%.
+          if (lastLen > 0 && Math.abs(pong.textLen - lastLen) <= Math.max(40, lastLen * 0.02)) return;
+          lastLen = pong.textLen;
+        }
+      }
+      await new Promise((r) => setTimeout(r, 350));
+    }
+  })();
+  await Promise.race([full, early]);
+}
+
 async function ensureContentScript(tabId, expectedUrl = "") {
+  // Already answering on a parsed page: don't wait for the last ad or tracker to finish loading.
+  const quick = await chrome.tabs.get(tabId).catch(() => null);
+  if (quick && !quick.pendingUrl && !isRestrictedUrl(quick.url)) {
+    const pong = await sendTabMessage(tabId, { type: "UA_PING" }, 500).catch(() => null);
+    if (pong?.ok && pong.readyState && pong.readyState !== "loading") return { restricted: false, tab: quick };
+  }
   const ready = await waitForTabReady(tabId, 8000, expectedUrl);
   if (ready.restricted) return { restricted: true, tab: ready.tab };
   try {
@@ -2499,9 +2531,20 @@ async function handleRelayCommand(command, args = {}) {
     if (!created?.id) return { ok: false, error: "Failed to open new tab" };
     if (!inAgentWindow) await ensureAgateTabGroup(created.id).catch(() => {});
     rememberRelayTab(created.id);
-    await waitForTabReady(created.id, 12000, targetUrl).catch(() => {});
+    await waitForTabUsable(created.id, 12000, targetUrl).catch(() => {});
     const tab = await chrome.tabs.get(created.id).catch(() => created);
     const out = { ok: true, tabId: created.id, title: tab?.title || "", url: tab?.url || targetUrl };
+    // A window that has only ever been minimized gives its pages a 0x0 viewport: sites then render
+    // their phone layout (menus behind a hamburger, max-width queries true). The MCP server can show
+    // the window once underneath the user's apps to give it a real size; it reads after that.
+    if (inAgentWindow) {
+      const pong = await sendTabMessage(created.id, { type: "UA_PING" }, 800).catch(() => null);
+      if (pong?.ok && (pong.vw < 120 || pong.vh < 120)) {
+        const win = await chrome.windows.get(tab.windowId).catch(() => null);
+        out.needsViewport = { windowId: tab.windowId, windowTitle: tab?.title || "", state: win?.state || "" };
+        if (args.deferRead !== false) return out;
+      }
+    }
     if (args.snapshot || args.read) {
       const ready = await ensureContentScript(created.id, targetUrl).catch(() => ({ restricted: true }));
       if (!ready.restricted) {
@@ -2548,7 +2591,7 @@ async function handleRelayCommand(command, args = {}) {
           const created = await createTabInAgentWindow(u, false).catch(() => null);
           if (!created?.id) return null;
           openedTempIds.push(created.id);
-          await waitForTabReady(created.id, 12000, u).catch(() => {});
+          await waitForTabUsable(created.id, 12000, u).catch(() => {});
           return { tabId: created.id, expectedUrl: u };
         }),
       );
@@ -2609,7 +2652,7 @@ async function handleRelayCommand(command, args = {}) {
     const targetUrl = normalizeUrl(args.url);
     if (!targetUrl) return { ok: false, error: `Invalid URL: ${args.url}` };
     await chrome.tabs.update(tabId, { url: targetUrl });
-    await waitForTabReady(tabId, 12000, targetUrl).catch(() => {});
+    await waitForTabUsable(tabId, 12000, targetUrl).catch(() => {});
     const ready = await ensureContentScript(tabId, targetUrl).catch(() => ({ restricted: true }));
     if (!ready.restricted && args.showVisuals !== false) bumpRelayOverlay(tabId, args.agent);
     const tab = await chrome.tabs.get(tabId).catch(() => null);
@@ -2721,8 +2764,13 @@ async function handleRelayCommand(command, args = {}) {
     return { ok: true, tabId, observation: res?.observation || null };
   }
 
+  if (command === "page.viewport") {
+    const pong = await sendTabMessage(tabId, { type: "UA_PING" }, 800).catch(() => null);
+    return { ok: Boolean(pong?.ok), tabId, width: pong?.vw ?? 0, height: pong?.vh ?? 0 };
+  }
+
   if (command === "page.read") {
-    const res = await sendTabMessageWatched(tabId, { type: "UA_READ_PAGE" }, 8000);
+    const res = await sendTabMessageWatched(tabId, { type: "UA_READ_PAGE", offset: Number(args.offset) || 0, maxChars: Number(args.maxChars) || 0 }, 8000);
     return { ok: true, tabId, page: res?.page || null };
   }
 

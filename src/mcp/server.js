@@ -334,7 +334,7 @@ export const AGATE_MCP_TOOLS = [
     description: "Interactive elements as @eN refs plus page text. Repeat calls return only what changed unless full:true.",
     inputSchema: { type: "object", properties: { tabId: TAB, full: { type: "boolean" }, browser: BROWSER_PROP } },
   },
-  { name: "browser_read", description: "Clean page text: use this to answer questions about a page.", inputSchema: { type: "object", properties: { tabId: TAB, browser: BROWSER_PROP } } },
+  { name: "browser_read", description: "Clean page text: use this to answer questions about a page. Long pages come in parts: pass offset to continue.", inputSchema: { type: "object", properties: { tabId: TAB, offset: { type: "integer", description: "Character offset to continue a long page from (the previous read says where)." }, browser: BROWSER_PROP } } },
   {
     name: "browser_read_batch",
     description: "Read up to 8 tabs or URLs in parallel.",
@@ -424,6 +424,12 @@ export const AGATE_MCP_TOOLS = [
 export const AGATE_BROWSER_MCP_TOOLS = AGATE_MCP_TOOLS;
 
 /** Transcript for YouTube pages, fetched server-side so it works for background tabs too. */
+// A long page is read in parts; say so, so the agent never mistakes the cut for the end of the page.
+function truncNote(page, tabId) {
+  if (!page?.truncated) return "";
+  return `\n\n[Page continues: this is characters ${page.offset || 0}-${page.nextOffset} only. browser_read({ tabId: ${tabId}, offset: ${page.nextOffset} }) for the next part.]`;
+}
+
 async function youTubeBlock(url, maxChars = 14000) {
   if (!extractYouTubeVideoId(url)) return "";
   const yt = await fetchYouTubeTranscript(url, { maxChars }).catch(() => null);
@@ -885,9 +891,29 @@ export function createAgateMcpHandler({
         { url: args.url, show: args.show === true || args.active === true, snapshot: Boolean(args.snapshot), read: Boolean(args.read) },
         relayOpts,
       );
+      if (res.needsViewport) {
+        // Show Agate's window once, underneath the user's apps and never activated, so its pages get a
+        // real desktop-size viewport; then read or snapshot the page as asked.
+        await withBrowserWindowUnderneath(res.needsViewport.windowTitle, async () => {
+          // Stay shown until the page itself reports the new size (the resize reaches it a moment later).
+          for (let i = 0; i < 12; i++) {
+            await new Promise((r) => setTimeout(r, 120));
+            const v = await relayCaller("page.viewport", { tabId: res.tabId }, relayOpts).catch(() => null);
+            if (v?.width >= 120 && v?.height >= 120) return;
+          }
+        }).catch(() => null);
+        if (args.read) {
+          const r = await relayCaller("page.read", { tabId: res.tabId }, relayOpts).catch(() => null);
+          if (r?.page) res.page = r.page;
+        } else if (args.snapshot) {
+          const r = await relayCaller("page.observe", { tabId: res.tabId }, relayOpts).catch(() => null);
+          if (r?.observation) res.observation = r.observation;
+        }
+        delete res.needsViewport;
+      }
       if (res.page) {
         const yt = await youTubeBlock(res.page.url);
-        return { content: [{ type: "text", text: fenceUntrustedContent(`Opened tab #${res.tabId}: ${res.page.title}\n${res.page.url}\n\n${res.page.text || ""}${yt}`, "read") }] };
+        return { content: [{ type: "text", text: fenceUntrustedContent(`Opened tab #${res.tabId}: ${res.page.title}\n${res.page.url}\n\n${res.page.text || ""}${truncNote(res.page, res.tabId)}${yt}`, "read") }] };
       }
       if (res.observation) {
         return { content: [{ type: "text", text: formatDiffOrFullSnapshot(res.tabId, res.observation, true) }] };
@@ -910,7 +936,7 @@ export function createAgateMcpHandler({
       );
       if (res.page) {
         const yt = await youTubeBlock(res.page.url);
-        return { content: [{ type: "text", text: fenceUntrustedContent(`Navigated tab #${res.tabId}: ${res.page.title}\n${res.page.url}\n\n${res.page.text || ""}${yt}`, "read") }] };
+        return { content: [{ type: "text", text: fenceUntrustedContent(`Navigated tab #${res.tabId}: ${res.page.title}\n${res.page.url}\n\n${res.page.text || ""}${truncNote(res.page, res.tabId)}${yt}`, "read") }] };
       }
       if (res.observation) {
         return { content: [{ type: "text", text: formatDiffOrFullSnapshot(res.tabId, res.observation, true) }] };
@@ -922,7 +948,7 @@ export function createAgateMcpHandler({
       return { content: [{ type: "text", text: formatDiffOrFullSnapshot(res.tabId, res.observation, Boolean(args.full)) }] };
     }
     if (name === "browser_read") {
-      const res = await relayCaller("page.read", { tabId: args.tabId }, relayOpts);
+      const res = await relayCaller("page.read", { tabId: args.tabId, ...(args.offset ? { offset: Number(args.offset) } : {}) }, relayOpts);
       const page = res.page || {};
       let bodyText = page.text || "";
       let pdfHeader = "";
@@ -946,7 +972,7 @@ export function createAgateMcpHandler({
         }
       }
       const ytBlock = await youTubeBlock(page.url);
-      const out = [`Title: ${page.title || ""}`, `URL: ${page.url || ""}`, ...(pdfHeader ? [pdfHeader] : []), "", bodyText + ytBlock].join("\n");
+      const out = [`Title: ${page.title || ""}`, `URL: ${page.url || ""}`, ...(pdfHeader ? [pdfHeader] : []), "", bodyText + (bodyText === (page.text || "") ? truncNote(page, res.tabId ?? args.tabId) : "") + ytBlock].join("\n");
       return { content: [{ type: "text", text: fenceUntrustedContent(out, "read") }] };
     }
     if (name === "browser_read_batch") {

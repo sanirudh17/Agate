@@ -422,7 +422,7 @@
     return el;
   }
 
-  function observePage() {
+  function observePage(opts = {}) {
     elementMap = new Map();
     elementMetaMap = new Map();
     observedUrl = location.href;
@@ -432,6 +432,9 @@
 
     const vw = window.innerWidth || 1280;
     const vh = window.innerHeight || 720;
+    // Agate's own window is minimized: the page then has a 0x0 (or sliver) viewport, layout squeezes
+    // and controls land at negative x. "On screen" means nothing there, so don't prune by viewport.
+    const degenerateViewport = (window.innerWidth || 0) < 120 || (window.innerHeight || 0) < 120;
 
     for (const el of nodes) {
       if (idx >= 180) break;
@@ -464,7 +467,7 @@
 
       // Viewport pruning: skip off-screen non-form clutter (keeps multi-field forms, issue templates, checkboxes, file inputs & submit buttons!)
       const inViewport = r.bottom >= -120 && r.top <= vh + 120 && r.right >= -20 && r.left <= vw + 20;
-      if (!inViewport && !isField) continue;
+      if (!inViewport && !isField && !degenerateViewport && !opts.includeOffscreen) continue;
 
       const isTextControl = (tag === "input" && !isBtnInput) || tag === "textarea" || tag === "select" || el.isContentEditable;
       const text = isTextControl ? "" : rawBtnText;
@@ -582,6 +585,47 @@
     return null;
   }
 
+  // Page furniture that is never the content: menus, sidebars, footers, table-of-contents and language
+  // toggles, cookie/newsletter boxes, "was this helpful" widgets. Their text blocks are cut out of the
+  // region's innerText (which keeps line breaks and table columns), as whole lines only.
+  const BOILERPLATE_SELECTOR = [
+    "nav", "aside", "footer", "[role='navigation']", "[role='complementary']", "[role='contentinfo']", "[role='search']",
+    "body > header", "[role='banner']", "[aria-label*='breadcrumb' i]",
+    ".mw-editsection", ".mw-jump-link", "#toc", ".toc", ".vector-toc", ".vector-page-toolbar", ".vector-menu", "#p-lang-btn", ".vector-page-titlebar-toc",
+    "[class*='cookie' i]", "[id*='cookie' i]", "[id*='consent' i]", "[class*='newsletter' i]", "[class*='social-share' i]", "[class*='share-buttons' i]",
+    "[class*='feedback' i]", "[class*='skip-link' i]", ".sr-only", ".visually-hidden",
+  ].join(", ");
+  function stripBoilerplate(region, text) {
+    if (!text || !region?.querySelectorAll) return text;
+    let out = text;
+    let blocks = [];
+    try { blocks = Array.from(region.querySelectorAll(BOILERPLATE_SELECTOR)); } catch { return text; }
+    const total = text.length;
+    for (const el of blocks) {
+      // Outermost matches only, and never something that holds most of the region (a page-wide layout wrapper).
+      if (el.parentElement?.closest?.(BOILERPLATE_SELECTOR) && region.contains(el.parentElement.closest(BOILERPLATE_SELECTOR))) continue;
+      let blk = "";
+      try { blk = String(el.innerText || "").trim(); } catch { continue; }
+      if (!blk || blk.length > total * 0.5) continue;
+      let from = 0;
+      while (from <= out.length) {
+        const i = out.indexOf(blk, from);
+        if (i < 0) break;
+        const before = i === 0 || out[i - 1] === "\n";
+        const after = i + blk.length === out.length || out[i + blk.length] === "\n";
+        if (before && after) { out = out.slice(0, i) + out.slice(i + blk.length); break; }
+        from = i + 1;
+      }
+    }
+    // Lines that are only a control's label ("Copy", "Was this page helpful? Yes No") carry no content.
+    out = out
+      .split("\n")
+      .filter((line) => !CHROME_LINE.test(line.trim()))
+      .join("\n");
+    return out.replace(/\n{3,}/g, "\n\n");
+  }
+  const CHROME_LINE = /^(copy|copy to clipboard|copied!?|share|print|edit|edit this page|skip to (main )?content|toggle (the )?table of contents|was this (page|article|answer) helpful( to you)?\??( yes no)?|yes no|filter sidebar( clear filter input)?)$/i;
+
   function extractFullUnrestrictedText(maxChars = 16000) {
     // Unrestricted page text extraction: reads visible DOM + open Shadow DOM + same-origin <iframe>
     // content directly from the node tree, unaffected by CSS `user-select: none`, `oncopy`, or `contextmenu` blockers.
@@ -591,7 +635,8 @@
 
     const pushChunk = (raw) => {
       if (total >= maxChars) return;
-      const t = String(raw || "").replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+      // Lines of only (non-breaking / zero-width) spaces are layout, not text.
+      const t = String(raw || "").replace(/[ \t ​  ]+\n/g, "\n").replace(/\n[ \t ​  ]+(?=\n)/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
       if (!t) return;
       parts.push(t);
       total += t.length + 2;
@@ -602,11 +647,23 @@
       seenRoots.add(root);
 
       const primary = root.querySelector?.("main, article, [role='main']") || root.body || root;
-      if (primary && primary.id !== "__ua_ext_overlay" && primary.id !== "__ua_ext_highlights") {
+      const isShadow = typeof ShadowRoot !== "undefined" && primary instanceof ShadowRoot;
+      if (isShadow) {
+        // A shadow root has no innerText of its own: read each rendered child (innerText keeps line
+        // breaks; closed dialogs and hidden panels are skipped), with the same cleanup as the page.
+        for (const child of primary.children || []) {
+          if (total >= maxChars) break;
+          if (["STYLE", "SCRIPT", "TEMPLATE", "SLOT", "LINK"].includes(child.tagName)) continue;
+          if (child.checkVisibility && !child.checkVisibility()) continue;
+          let t = "";
+          try { t = stripBoilerplate(child, String(child.innerText || "")).trim(); } catch { t = ""; }
+          if (t && !parts.some((p) => p.includes(t))) pushChunk(t);
+        }
+      } else if (primary && primary.id !== "__ua_ext_overlay" && primary.id !== "__ua_ext_highlights") {
         // Clone-free text read: innerText respects visibility; fallback to TreeWalker textContent if CSS hides innerText
         let txt = "";
         try {
-          txt = String(primary.innerText || "").trim();
+          txt = stripBoilerplate(primary, String(primary.innerText || "")).trim();
         } catch {
           txt = "";
         }
@@ -625,9 +682,11 @@
         if (txt) pushChunk(txt);
       }
 
-      // Walk open Shadow DOMs and readable same-origin iframes
+      // Walk open Shadow DOMs and readable same-origin iframes. When the page marks its main content,
+      // only components inside it count: shadow-DOM sidebars and feedback widgets elsewhere are furniture.
+      const scope = primary && primary !== root.body && primary !== root ? primary : root;
       let all = [];
-      try { all = root.querySelectorAll?.("*") || []; } catch { /* ignore */ }
+      try { all = scope.querySelectorAll?.("*") || []; } catch { /* ignore */ }
       for (const el of all) {
         if (total >= maxChars) break;
         if (el.id === "__ua_ext_overlay" || el.id === "__ua_ext_highlights") continue;
@@ -664,7 +723,7 @@
     return { isPdf: false, pdfUrl: "" };
   }
 
-  function readPageContent() {
+  function readPageContent(offset = 0, limit = 12000) {
     const selection = clean(window.getSelection?.()?.toString() || "").slice(0, 1500);
     const headings = Array.from(document.querySelectorAll("h1, h2, h3"))
       .map((h) => ({ level: h.tagName.toLowerCase(), text: clean(h.innerText).slice(0, 140) }))
@@ -677,7 +736,12 @@
       .slice(0, 24);
     const obs = observePage();
     const pdf = detectPdfOnPage();
-    const fullText = extractFullUnrestrictedText(12000) || clean(main?.innerText || obs.text).slice(0, 12000);
+    const start = Math.max(0, Number(offset) || 0);
+    const size = Math.max(1000, Math.min(30000, Number(limit) || 12000));
+    // Read one character past the window so we know whether more remains.
+    const all = extractFullUnrestrictedText(start + size + 1) || clean(main?.innerText || obs.text);
+    const fullText = all.slice(start, start + size);
+    const truncated = all.length > start + size;
     return {
       url: obs.url,
       title: obs.title,
@@ -692,6 +756,8 @@
         .map((e) => `${e.ref} ${e.role || e.tag} "${e.label || e.text || e.placeholder || ""}"`)
         .filter((s) => !s.endsWith('""')),
       text: fullText,
+      offset: start,
+      ...(truncated ? { truncated: true, nextOffset: start + size } : {}),
     };
   }
 
@@ -1212,7 +1278,7 @@
     pillEl = null;
   }
 
-  function resolveEl(rawId, semanticTarget = "") {
+  function resolveEl(rawId, semanticTarget = "", prefer = "") {
     const raw = String(rawId || "").trim();
     const id = raw.replace(/^@/, "");
     let rebindNeedle = "";
@@ -1235,7 +1301,9 @@
     // without requiring a separate snapshot round-trip first!
     const needle = clean(semanticTarget || rebindNeedle || (!/^e\d+$/i.test(id) ? raw : "")).toLowerCase();
     if (!needle) return null;
-    const obs = observePage();
+    // A named target may be scrolled out of view ("Go to second page" below a long form): the
+    // snapshot hides off-screen clutter, but resolving a name must see the whole page.
+    const obs = observePage({ includeOffscreen: true });
     let bestEl = null;
     let bestScore = 0;
     for (const item of obs.elements) {
@@ -1249,6 +1317,14 @@
         if (f === needle) score = Math.max(score, 100);
         else if (f.startsWith(needle)) score = Math.max(score, 85);
         else if (f.includes(needle)) score = Math.max(score, 65);
+      }
+      // Same name on a field and a button ("Search" box + "Search" button): clicking means the button,
+      // typing or selecting means the field.
+      if (score && prefer) {
+        const tag = el.tagName.toLowerCase();
+        const typ = clean(el.getAttribute("type")).toLowerCase();
+        const isEntry = el.isContentEditable || tag === "textarea" || tag === "select" || (tag === "input" && !["submit", "button", "reset", "checkbox", "radio", "image"].includes(typ));
+        if (prefer === "field" ? isEntry : !isEntry) score += 5;
       }
       if (score > bestScore) {
         bestScore = score;
@@ -1420,7 +1496,7 @@
       };
     }
 
-    const el = resolveEl(args.elementId, args.target || args.label || "");
+    const el = resolveEl(args.elementId, args.target || args.label || "", tool === "page.click" ? "action" : "field");
     if (!el) return { ok: false, code: "STALE_REF", error: `STALE_REF: Element ${args.elementId || args.target} not found` };
 
     el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
@@ -1908,7 +1984,11 @@
       return false;
     }
     if (message?.type === "UA_PING") {
-      sendResponse({ ok: true });
+      // readyState and text size let the background tell when a still-"loading" page (ads, trackers)
+      // is already readable.
+      let textLen = 0;
+      try { textLen = (document.body?.innerText || "").length; } catch { /* ignore */ }
+      sendResponse({ ok: true, readyState: document.readyState, textLen, url: location.href, vw: window.innerWidth, vh: window.innerHeight });
       return false;
     }
     if (message?.type === "UA_OBSERVE") {
@@ -1916,7 +1996,7 @@
       return false;
     }
     if (message?.type === "UA_READ_PAGE") {
-      sendResponse({ ok: true, page: readPageContent() });
+      sendResponse({ ok: true, page: readPageContent(message.offset, message.maxChars) });
       return false;
     }
     if (message?.type === "UA_HIGHLIGHT") {

@@ -31,6 +31,7 @@ Each word is one control: quote multi-word names (`"Multiply by"`), or a lone `b
 | Task | Call |
 |---|---|
 | Read pages | `browser_open({ url, read: true })` / `browser_read_batch({ urls })` |
+| Long page ("Page continues…") | `browser_read({ tabId, offset })` with the offset it gives |
 | Click / type | `browser_click({ target })`, `browser_type({ target, text })` |
 | Form or 2+ steps | ONE `browser_batch({ steps, read: true })` |
 
