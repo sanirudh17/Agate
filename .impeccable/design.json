@@ -1,0 +1,116 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-03T13:30:00.000Z",
+  "title": "Design System: Agate",
+  "extensions": {
+    "colorMeta": {
+      "smoked-amethyst": { "role": "primary", "displayName": "Smoked Amethyst", "canonical": "#9277b0", "tonalRamp": ["#241c2e", "#3a2e4a", "#4c3766", "#6b538a", "#9277b0", "#b9a3d2", "#d6cae4", "#f0ebf6"] },
+      "amethyst-light": { "role": "primary", "displayName": "Amethyst Light", "canonical": "#b9a3d2" },
+      "obsidian-window": { "role": "neutral", "displayName": "Obsidian Window", "canonical": "#0e0e11", "tonalRamp": ["#0b0b0e", "#0e0e11", "#141418", "#1a1a20", "#212128", "#272730", "#3a3a44", "#52525b"] },
+      "ink": { "role": "neutral", "displayName": "Ink", "canonical": "#ededef" },
+      "bone-primary": { "role": "neutral", "displayName": "Bone", "canonical": "#ececee" },
+      "paper-window": { "role": "neutral", "displayName": "Paper", "canonical": "#fafafa" }
+    },
+    "typographyMeta": {
+      "headline": { "displayName": "Headline", "purpose": "The empty-state question only." },
+      "body": { "displayName": "Body", "purpose": "Agent answers and prose, max 68ch." },
+      "title": { "displayName": "Title", "purpose": "Suggestions, user messages, setting names." },
+      "label": { "displayName": "Label", "purpose": "Step rows, chips, footers, buttons; minimum size for words." },
+      "telemetry": { "displayName": "Telemetry", "purpose": "Changing numbers only (timings, elapsed seconds)." }
+    },
+    "shadows": [
+      { "name": "small", "value": "0 1px 2px rgba(0, 0, 0, 0.36)", "purpose": "Composer, so it reads as an input." },
+      { "name": "medium", "value": "0 10px 28px -6px rgba(0, 0, 0, 0.56), 0 2px 6px rgba(0, 0, 0, 0.34)", "purpose": "Empty-state logo tile." },
+      { "name": "float", "value": "0 20px 48px -10px rgba(0, 0, 0, 0.68), 0 4px 12px rgba(0, 0, 0, 0.42)", "purpose": "Popovers above the thread." }
+    ],
+    "motion": [
+      { "name": "ease", "value": "cubic-bezier(0.16, 1, 0.3, 1)", "purpose": "Standard exponential ease-out for state changes." },
+      { "name": "duration", "value": "150ms", "purpose": "Default transition length." },
+      { "name": "reduced-motion", "value": "fade only; loops stop; entrances land on final frame", "purpose": "Keeps state visible without movement." }
+    ],
+    "breakpoints": [
+      { "name": "side-panel", "value": "360-480px single column" }
+    ]
+  },
+  "components": [
+    {
+      "name": "Send Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "Monochrome primary action in the composer.",
+      "html": "<button class=\"ds-send\" aria-label=\"Send prompt\"><svg width=\"14\" height=\"14\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M12 19V5M6 11l6-6 6 6\"/></svg></button>",
+      "css": ".ds-send { width: 28px; height: 28px; border: 0; border-radius: 8px; background: #ececee; color: #0b0b0d; display: grid; place-items: center; cursor: pointer; transition: background-color 150ms cubic-bezier(0.16,1,0.3,1); } .ds-send:hover { background: #ffffff; } .ds-send:focus-visible { outline: 2px solid rgba(185,163,210,0.38); outline-offset: 2px; }"
+    },
+    {
+      "name": "Ghost Icon Button",
+      "kind": "button",
+      "refersTo": "button-ghost",
+      "description": "Attach, show elements, copy. Pressed state uses the amethyst wash.",
+      "html": "<button class=\"ds-ghost\" aria-label=\"Show what Agate can click on this page\" aria-pressed=\"false\"><svg width=\"14\" height=\"14\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M4 8V6a2 2 0 0 1 2-2h2M16 4h2a2 2 0 0 1 2 2v2M20 16v2a2 2 0 0 1-2 2h-2M8 20H6a2 2 0 0 1-2-2v-2\"/><rect x=\"9\" y=\"9\" width=\"6\" height=\"6\" rx=\"1.5\"/></svg></button>",
+      "css": ".ds-ghost { width: 26px; height: 26px; border: 0; border-radius: 6px; background: transparent; color: rgba(237,237,239,0.52); display: grid; place-items: center; cursor: pointer; transition: background-color 150ms, color 150ms; } .ds-ghost:hover { background: #212128; color: #ededef; } .ds-ghost[aria-pressed=\"true\"] { background: rgba(146,119,176,0.16); color: #b9a3d2; } .ds-ghost:focus-visible { outline: 2px solid rgba(185,163,210,0.38); outline-offset: 2px; }"
+    },
+    {
+      "name": "Suggestion Card",
+      "kind": "card",
+      "refersTo": "suggestion-card",
+      "description": "Empty-state starter prompt.",
+      "html": "<button class=\"ds-suggestion\"><span>Summarize this page simply</span><svg width=\"13\" height=\"13\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.75\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M9 6l6 6-6 6\"/></svg></button>",
+      "css": ".ds-suggestion { display: flex; align-items: center; justify-content: space-between; gap: 10px; width: 100%; padding: 11px 13px; border-radius: 12px; border: 1px solid rgba(255,255,255,0.085); background: #141418; color: rgba(237,237,239,0.68); font: 450 13px Geist, system-ui, sans-serif; text-align: left; cursor: pointer; transition: border-color 150ms, color 150ms, background-color 150ms; } .ds-suggestion:hover { border-color: rgba(255,255,255,0.16); color: #ededef; background: #1a1a20; } .ds-suggestion:focus-visible { outline: 2px solid rgba(185,163,210,0.38); outline-offset: 2px; }"
+    },
+    {
+      "name": "Composer",
+      "kind": "input",
+      "refersTo": "composer",
+      "description": "Single field with tools on the left and Send on the right.",
+      "html": "<div class=\"ds-composer\"><input class=\"ds-composer-input\" aria-label=\"Prompt\" placeholder=\"Ask anything or describe a workflow…\"/></div>",
+      "css": ".ds-composer { display: flex; align-items: center; min-height: 36px; padding: 3px 5px 3px 10px; border-radius: 12px; border: 1px solid rgba(255,255,255,0.085); background: #141418; box-shadow: 0 1px 2px rgba(0,0,0,0.36); } .ds-composer:focus-within { border-color: rgba(185,163,210,0.34); background: #1a1a20; } .ds-composer-input { flex: 1; border: 0; outline: 0; background: transparent; color: #ededef; font: 13px Geist, system-ui, sans-serif; } .ds-composer-input::placeholder { color: rgba(237,237,239,0.52); }"
+    },
+    {
+      "name": "Step Row",
+      "kind": "custom",
+      "refersTo": "button-ghost",
+      "description": "One action in the run's step list: icon, sentence, mono timing.",
+      "html": "<button class=\"ds-step\"><span class=\"ds-step-label\">Typed into “Where to?”</span><span class=\"ds-step-meta\">140ms</span></button>",
+      "css": ".ds-step { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 26px; padding: 3px 7px; border: 0; border-radius: 6px; background: transparent; color: rgba(237,237,239,0.52); font: 12px Geist, system-ui, sans-serif; text-align: left; cursor: pointer; } .ds-step:hover { background: #1a1a20; color: rgba(237,237,239,0.68); } .ds-step-label { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } .ds-step-meta { font: 11px 'Geist Mono', ui-monospace, monospace; font-variant-numeric: tabular-nums; }"
+    },
+    {
+      "name": "Stop Control",
+      "kind": "button",
+      "refersTo": "run-control",
+      "description": "Live-run Stop; also present on the browser and desktop pills.",
+      "html": "<button class=\"ds-stop\" aria-label=\"Stop agent\"><span></span></button>",
+      "css": ".ds-stop { width: 26px; height: 26px; border-radius: 6px; border: 1px solid rgba(240,110,117,0.34); background: rgba(240,110,117,0.15); display: grid; place-items: center; cursor: pointer; } .ds-stop span { width: 9px; height: 9px; border-radius: 2px; background: #f06e75; } .ds-stop:hover { background: rgba(240,110,117,0.26); } .ds-stop:focus-visible { outline: 2px solid rgba(185,163,210,0.38); outline-offset: 2px; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Quiet Operator",
+    "overview": "Agate is a precise tool that does its work out of the way. Its surfaces are dark obsidian layers separated by hairlines, its type is small, exact and calm, and it carries a single smoked-amethyst accent that appears only where Agate is acting, selected or live. Nothing on screen is decorative: every mark either tells the person what is happening or lets them act.",
+    "keyCharacteristics": [
+      "Obsidian tonal layers with hairline borders; no gradients on panel surfaces.",
+      "One accent (smoked amethyst) used for selection, focus and live state only.",
+      "Monochrome primary action (bone on obsidian, ink on paper).",
+      "Mono telemetry, sans everything else.",
+      "Honest state labels: Working, Paused, Failed after, Stopped after."
+    ],
+    "rules": [
+      { "name": "The One Accent Rule", "body": "Smoked amethyst marks only what is selected, focused or live. If nothing is happening, the panel is monochrome.", "section": "colors" },
+      { "name": "The Readable Floor Rule", "body": "No text sits below Ink Muted in either theme; anything fainter is a divider, not text.", "section": "colors" },
+      { "name": "The Mono Is For Numbers Rule", "body": "Geist Mono sets numbers that change. Words never go in mono.", "section": "typography" },
+      { "name": "The Flat-By-Default Rule", "body": "Panel surfaces never cast coloured shadows. A shadow means \"this floats\"; a glow means \"an agent is acting here\" and lives only in the on-page overlay.", "section": "elevation" }
+    ],
+    "dos": [
+      "Do keep the panel monochrome unless something is selected, focused or live.",
+      "Do keep words at 12px or larger and text at Ink Muted or stronger.",
+      "Do give every icon-only control an accessible name and a 24px+ target.",
+      "Do say exactly what happened in state labels (Paused, Failed after 3.1s, no change).",
+      "Do keep Stop reachable everywhere: panel, browser pill, desktop pill."
+    ],
+    "donts": [
+      "Don't put coloured glows or shadows on panel surfaces; glow belongs only to the on-page presence overlay.",
+      "Don't set words in Geist Mono.",
+      "Don't add a second accent colour or gradients to panel surfaces.",
+      "Don't repeat information on every row (for example a protocol badge that is the same everywhere).",
+      "Don't remove state feedback for reduced motion; remove movement, keep the change."
+    ]
+  }
+}
