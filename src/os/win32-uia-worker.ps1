@@ -5,7 +5,7 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 
-$nativeDll = Join-Path $env:TEMP "universal-cua-native-v42.dll"
+$nativeDll = Join-Path $env:TEMP "universal-cua-native-v48.dll"
 $nativeCs = @"
 using System;
 using System.Collections.Generic;
@@ -370,6 +370,11 @@ public class UniversalNativeInput {
       if (hasProcConstraint) {
         proc = GetProcessNameCached(hWnd, procCache);
         if (!MatchesExpectedProc(proc, expectedProcs)) return true;
+        // explorer.exe also owns the taskbar, Task Switching, the desktop and tray popups:
+        // "File Explorer" means a folder window (CabinetWClass) only.
+        if (string.Equals(proc, "explorer", StringComparison.OrdinalIgnoreCase) &&
+            (!string.Equals(GetClassNameSafe(hWnd), "CabinetWClass", StringComparison.Ordinal) ||
+             !IsWindowVisible(hWnd))) return true; // Windows keeps a hidden, empty folder window pre-made
         // ApplicationFrameHost hosts multiple Win11 UWP apps (Calculator, Settings, Photos):
         // require exact title match when matched through ApplicationFrameHost.
         if (string.Equals(proc, "ApplicationFrameHost", StringComparison.OrdinalIgnoreCase) && !exact) return true;
@@ -461,6 +466,7 @@ public class UniversalNativeInput {
 
   public static long FocusWindow(string needle, string expectedProcs) {
     IntPtr hWnd = FindWindowByTitle(needle, expectedProcs);
+    if (hWnd != IntPtr.Zero) CancelGuard();
     return FocusHwnd(hWnd);
   }
 
@@ -536,6 +542,7 @@ public class UniversalNativeInput {
   // Briefly bring a window forward for input that has no background path, then hand the
   // foreground (and the user's cursor) back. Returns the previous foreground window.
   public static IntPtr BeginForegroundSwap(IntPtr target, out POINT cursor) {
+    CancelGuard(); // the agent is deliberately bringing its target forward for real input
     AgateInputLease.Take();
     GetCursorPos(out cursor);
     IntPtr prev = GetForegroundWindow();
@@ -578,6 +585,32 @@ public class UniversalNativeInput {
 
   public static bool IsForeground(IntPtr h) { return h != IntPtr.Zero && RootOf(GetForegroundWindow()) == RootOf(h); }
 
+  // Apps often raise themselves a moment AFTER a background action returns (Explorer after its
+  // address box is set, UWP apps after an invoke). Keep watching for a short while on a background
+  // thread, even when no further command arrives, and hand the user's window back if the target
+  // (or a UWP CoreWindow) took the foreground. A newer guard or an explicit focus cancels it.
+  private static int guardGen = 0;
+  public static void GuardForeground(IntPtr prev, uint pid, int ms) {
+    int gen = Interlocked.Increment(ref guardGen);
+    if (prev == IntPtr.Zero || pid == 0) return;
+    var t = new Thread(() => {
+      DateTime end = DateTime.UtcNow.AddMilliseconds(ms);
+      while (DateTime.UtcNow < end && gen == guardGen) {
+        try {
+          IntPtr now = GetForegroundWindow();
+          if (now != IntPtr.Zero && RootOf(now) != RootOf(prev) &&
+              (PidOf(now) == pid || GetClassNameSafe(now) == "Windows.UI.Core.CoreWindow")) {
+            RestoreForegroundIfStolen(prev, 0);
+          }
+        } catch {}
+        Thread.Sleep(30);
+      }
+    });
+    t.IsBackground = true;
+    t.Start();
+  }
+  public static void CancelGuard() { Interlocked.Increment(ref guardGen); }
+
   // An explicit "bring this window forward". Returns true only when Windows really put it in front:
   // SetForegroundWindow can be refused silently (foreground lock), so every step is checked.
   private static bool WaitForeground(IntPtr h, int ms) {
@@ -587,6 +620,7 @@ public class UniversalNativeInput {
   public static bool BringToFront(IntPtr hWnd) {
     IntPtr h = RootOf(hWnd);
     if (h == IntPtr.Zero || !IsWindow(h)) return false;
+    CancelGuard();
     if (IsForeground(h)) return true;
     FocusHwnd(h);
     if (WaitForeground(h, 120)) return true;
@@ -1408,6 +1442,7 @@ function Take-UiaSnapshot([string]$appFilter, [int]$maxDepth, [int]$maxNodes, [s
       $isChromiumWin = ($cls -match 'Chrome_WidgetWin|Electron')
     }
   } catch {}
+  if ($isChromiumWin -and [string]::IsNullOrWhiteSpace($rootRef)) { Sync-WebTree $target }
   $allElements = New-Object System.Collections.ArrayList
   $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
   # SOTA UIA CacheRequest: prefetch all properties & pattern availability flags in batched COM calls
@@ -1480,6 +1515,11 @@ function Take-UiaSnapshot([string]$appFilter, [int]$maxDepth, [int]$maxNodes, [s
         }
 
         $isInteractive = ($patterns.Count -gt 0) -or ($role -in @("Button","Edit","CheckBox","RadioButton","ComboBox","MenuItem","TabItem","Hyperlink","ListItem","TreeItem","Slider"))
+        $isWebContainer = $isChromiumWin -and ($role -in @("Group","Custom","Pane","Document","Section"))
+        if ($isWebContainer -and $isInteractive) {
+          # Chromium reports a Value pattern on plain wrapper divs; only real actions make them controls.
+          $isInteractive = @($patterns | Where-Object { $_ -ne "Value" }).Count -gt 0
+        }
         if ($isInteractive -and -not $c.IsOffscreen) {
           $idx += 1
           $ref = "@d$idx"
@@ -1512,7 +1552,9 @@ function Take-UiaSnapshot([string]$appFilter, [int]$maxDepth, [int]$maxNodes, [s
 
         # agent-desktop Web Wrapper depth-skipping: anonymous Chromium/Electron Group/Custom/Pane containers
         # do not burn logical depth budget (guarded by rawDepth < 24 so deep DOM trees stay fast).
-        $isTransparentWrapper = $isChromiumWin -and (-not $isInteractive) -and ($role -in @("Group","Custom","Pane")) -and [string]::IsNullOrWhiteSpace($c.Name) -and [string]::IsNullOrWhiteSpace($c.AutomationId) -and [string]::IsNullOrWhiteSpace($val)
+        # In web/Electron apps every layout div is a Group: containers (named or not, with generated ids
+        # like "_r_25_") cost no depth, so deep pages (settings panes, dialogs) are reached; maxNodes bounds it.
+        $isTransparentWrapper = $isWebContainer -and (-not $isInteractive)
         $nextDepth = if ($isTransparentWrapper) { $depth } else { $depth + 1 }
         if ($depth -lt $maxDepth -and $rawDepth -lt 24) {
           $children = $node.CachedChildren
@@ -1643,6 +1685,34 @@ function Find-UiaText([string]$appFilter, [string]$needle) {
   return $null
 }
 
+# Chromium/Electron windows that are covered by another window stop producing frames, and their
+# accessibility tree only updates with a frame: after a click the tree keeps showing the old page
+# until the next action. A no-op ScrollIntoView on the page root forces that update (no visible
+# change, no focus change). Called before every read of such a window.
+$script:webDocCache = @{}
+function Sync-WebTree($winEl) {
+  if ($null -eq $winEl) { return }
+  try {
+    $h = [IntPtr]$winEl.Current.NativeWindowHandle
+    if ($h -eq [IntPtr]::Zero) { return }
+    if ([UniversalNativeInput]::GetClassNameSafe($h) -notmatch '^Chrome_WidgetWin') { return }
+    $key = [long]$h
+    $doc = $script:webDocCache[$key]
+    $p = $null
+    $okDoc = $false
+    if ($null -ne $doc) { try { $okDoc = $doc.TryGetCurrentPattern([System.Windows.Automation.ScrollItemPattern]::Pattern, [ref]$p) } catch { $okDoc = $false } }
+    if (-not $okDoc) {
+      $c = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Document)
+      $doc = $winEl.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $c)
+      if ($null -eq $doc) { return }
+      $script:webDocCache[$key] = $doc
+      if (-not $doc.TryGetCurrentPattern([System.Windows.Automation.ScrollItemPattern]::Pattern, [ref]$p)) { return }
+    }
+    $p.ScrollIntoView()
+    Start-Sleep -Milliseconds 40
+  } catch {}
+}
+
 function Wait-UiaCondition([string]$appFilter, [string]$wantText, [string]$wantEnabled, [string]$wantWinTitle, [int]$timeoutMs) {
   $sw = [System.Diagnostics.Stopwatch]::StartNew()
   while ($sw.ElapsedMilliseconds -lt $timeoutMs) {
@@ -1651,6 +1721,7 @@ function Wait-UiaCondition([string]$appFilter, [string]$wantText, [string]$wantE
       if ($wins.Count -gt 0) { return @{ ok = $true; condition = "windowTitle"; windows = $wins; waitedMs = [int]$sw.ElapsedMilliseconds } }
     } else {
       $needle = if (-not [string]::IsNullOrWhiteSpace($wantEnabled)) { $wantEnabled } else { $wantText }
+      Sync-WebTree (Get-UiaTargetWindow $appFilter)
       $hit = Find-UiaText $appFilter $needle
       if ($null -ne $hit -and ([string]::IsNullOrWhiteSpace($wantEnabled) -or $hit.enabled)) {
         return @{ ok = $true; condition = $(if ($wantEnabled) { "enabled" } else { "text" }); matched = $hit; waitedMs = [int]$sw.ElapsedMilliseconds }
@@ -1691,6 +1762,7 @@ function Resolve-TargetRef([string]$target, [string]$appFilter, [string]$purpose
   if ($null -eq $win -or $win -eq [System.Windows.Automation.AutomationElement]::RootElement) {
     return @{ ok = $false; code = "NO_TARGET_WINDOW"; error = "NO_TARGET_WINDOW: no window matches '$filter'" }
   }
+  Sync-WebTree $win
   $clickRoles = @("Button", "SplitButton", "MenuItem", "Hyperlink", "TabItem", "ListItem", "TreeItem", "DataItem", "CheckBox", "RadioButton", "ComboBox")
   $fillRoles = @("Edit", "ComboBox", "Document", "Spinner")
   $preferred = if ($purpose -eq "fill") { $fillRoles } else { $clickRoles }
@@ -1699,6 +1771,9 @@ function Resolve-TargetRef([string]$target, [string]$appFilter, [string]$purpose
   $cr.Add([System.Windows.Automation.AutomationElement]::ControlTypeProperty)
   $cr.Add([System.Windows.Automation.AutomationElement]::IsEnabledProperty)
   $cr.Add([System.Windows.Automation.AutomationElement]::IsOffscreenProperty)
+  $cr.Add([System.Windows.Automation.AutomationElement]::IsInvokePatternAvailableProperty)
+  $cr.Add([System.Windows.Automation.AutomationElement]::IsTogglePatternAvailableProperty)
+  $cr.Add([System.Windows.Automation.AutomationElement]::IsSelectionItemPatternAvailableProperty)
   $scope = $cr.Activate()
   $best = $null; $bestScore = -1; $ties = 0
   try {
@@ -1723,6 +1798,14 @@ function Resolve-TargetRef([string]$target, [string]$appFilter, [string]$purpose
       if ($preferred -contains $r) { $score += 40 } elseif ($r -eq "Text" -or $r -eq "Pane" -or $r -eq "Group") { $score -= 50 }
       if ($e.Cached.IsEnabled) { $score += 10 }
       if (-not $e.Cached.IsOffscreen) { $score += 5 }
+      # Two controls with the same name (a list row and the button inside it): pick the one UIA can
+      # click in the background, so no real mouse input is needed.
+      if ($purpose -ne "fill") {
+        $AEp = [System.Windows.Automation.AutomationElement]
+        if ([bool]$e.GetCachedPropertyValue($AEp::IsInvokePatternAvailableProperty) -or
+            [bool]$e.GetCachedPropertyValue($AEp::IsTogglePatternAvailableProperty)) { $score += 8 }
+        elseif ([bool]$e.GetCachedPropertyValue($AEp::IsSelectionItemPatternAvailableProperty)) { $score += 4 }
+      }
       if ($score -gt $bestScore) { $best = $e; $bestScore = $score; $ties = 0 } elseif ($score -eq $bestScore) { $ties += 1 }
     }
   } catch {} finally { $scope.Dispose() }
@@ -1743,8 +1826,103 @@ function Resolve-TargetRef([string]$target, [string]$appFilter, [string]$purpose
   return $out
 }
 
+# Bring a control into view by name, with no mouse: UIA ScrollItemPattern on the best match (named
+# controls first, then any element with that name). "end"/"bottom" and "top" scroll the main
+# scrollable area. Works on background windows; the user's pointer and focus are untouched.
+function Invoke-ScrollTo([string]$target, [string]$appFilter) {
+  $filter = if ($appFilter) { $appFilter } else { "@last" }
+  $win = Get-UiaTargetWindow $filter
+  if ($null -eq $win -or $win -eq [System.Windows.Automation.AutomationElement]::RootElement) {
+    return @{ ok = $false; code = "NO_TARGET_WINDOW"; error = "NO_TARGET_WINDOW: no window matches '$filter'" }
+  }
+  Sync-WebTree $win
+  try { $wh = [long]$win.Current.NativeWindowHandle; if ($wh -ne 0) { $script:lastTargetHwnd = [long][UniversalNativeInput]::RootOf([IntPtr]$wh); [UniversalDesktopOverlay]::SetTarget($script:lastTargetHwnd) } } catch {}
+  $AE = [System.Windows.Automation.AutomationElement]
+  $name = $target.Trim().Trim('"').Trim("'")
+  if ($name -match '^(end|bottom|top|start)$') {
+    $pct = if ($name -match '^(end|bottom)$') { 100 } else { 0 }
+    # Web/Electron pages: the main content often has no ScrollPattern (only side panels do), so
+    # bring the page's last (or first) element into view, i.e. the bottom of the page as a person sees it.
+    $docCond = New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, [System.Windows.Automation.ControlType]::Document)
+    $doc = $win.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $docCond)
+    if ($null -ne $doc) {
+      # Elements come back in page order: take the last one below the visible area (or the first one
+      # above it, for top) and scroll it into view. Nothing there means the page is already at that end.
+      $vr = $doc.Current.BoundingRectangle
+      $pick = $null
+      foreach ($e in $doc.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)) {
+        try {
+          $r = $e.Current.BoundingRectangle
+          if ($r.IsEmpty -or $r.Height -le 0) { continue }
+          if ($pct -eq 100 -and $r.Top -ge $vr.Bottom - 2) { $pick = $e }
+          elseif ($pct -eq 0 -and $r.Bottom -le $vr.Top + 2) { $pick = $e; break }
+        } catch {}
+      }
+      if ($null -eq $pick) { return @{ ok = $true; scrolledTo = $name; alreadyThere = $true } }
+      $p = $null
+      if ($pick.TryGetCurrentPattern([System.Windows.Automation.ScrollItemPattern]::Pattern, [ref]$p)) {
+        try {
+          $p.ScrollIntoView()
+          Start-Sleep -Milliseconds 150
+          return @{ ok = $true; scrolledTo = $name; item = ([string]$pick.Current.Name) }
+        } catch {}
+      }
+    }
+    $cond = New-Object System.Windows.Automation.PropertyCondition($AE::IsScrollPatternAvailableProperty, $true)
+    $best = $null; $bestArea = 0
+    foreach ($e in $win.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)) {
+      try {
+        $sp = $e.GetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern)
+        if (-not $sp.Current.VerticallyScrollable -or $sp.Current.VerticalViewSize -ge 99.9) { continue }
+        if ($e.Current.IsOffscreen) { continue }
+        $r = $e.Current.BoundingRectangle; $area = $r.Width * $r.Height
+        if ($area -gt $bestArea) { $best = $sp; $bestArea = $area }
+      } catch {}
+    }
+    if ($null -eq $best) { return @{ ok = $false; code = "NOT_SCROLLABLE"; error = "NOT_SCROLLABLE: nothing in this window scrolls" } }
+    $best.SetScrollPercent([System.Windows.Automation.ScrollPattern]::NoScroll, $pct)
+    Start-Sleep -Milliseconds 120
+    return @{ ok = $true; scrolledTo = $name; percent = [Math]::Round($best.Current.VerticalScrollPercent) }
+  }
+  $exact = New-Object System.Windows.Automation.PropertyCondition($AE::NameProperty, $name, [System.Windows.Automation.PropertyConditionFlags]::IgnoreCase)
+  $found = @($win.FindAll([System.Windows.Automation.TreeScope]::Descendants, $exact))
+  if ($found.Count -eq 0) {
+    $found = @($win.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition) |
+      Where-Object { try { ([string]$_.Current.Name).IndexOf($name, [StringComparison]::OrdinalIgnoreCase) -ge 0 } catch { $false } } | Select-Object -First 12)
+  }
+  # A page that is still loading after the previous click: give the name up to 2.5 s to appear.
+  $deadline = [DateTime]::UtcNow.AddMilliseconds(2500)
+  while ($found.Count -eq 0 -and [DateTime]::UtcNow -lt $deadline) {
+    Start-Sleep -Milliseconds 150
+    Sync-WebTree $win
+    $found = @($win.FindAll([System.Windows.Automation.TreeScope]::Descendants, $exact))
+  }
+  if ($found.Count -eq 0) { return @{ ok = $false; code = "NOT_FOUND"; error = "NOT_FOUND: nothing named '$name' in '$([string]$win.Current.Name)'" } }
+  # Controls scroll reliably; static text often reports success without moving.
+  $ordered = @($found | Sort-Object { $r = ($_.Current.ControlType.ProgrammaticName -replace '^ControlType\.', ''); if ($r -in @("Text","Group","Pane","Custom")) { 1 } else { 0 } })
+  foreach ($e in $ordered) {
+    try {
+      if (-not $e.Current.IsOffscreen) { return @{ ok = $true; target = [string]$e.Current.Name; role = ($e.Current.ControlType.ProgrammaticName -replace '^ControlType\.', ''); alreadyVisible = $true } }
+      $p = $null
+      if ($e.TryGetCurrentPattern([System.Windows.Automation.ScrollItemPattern]::Pattern, [ref]$p)) {
+        $p.ScrollIntoView()
+        Start-Sleep -Milliseconds 150
+        if (-not $e.Current.IsOffscreen) { return @{ ok = $true; target = [string]$e.Current.Name; role = ($e.Current.ControlType.ProgrammaticName -replace '^ControlType\.', '') } }
+      }
+    } catch {}
+  }
+  return @{ ok = $false; code = "NOT_SCROLLABLE"; error = "NOT_SCROLLABLE: found '$name' but could not bring it into view" }
+}
+
 function Invoke-TargetAction([string]$target, [string]$appFilter, [string]$purpose, [string]$text, [string]$delivery, [bool]$fast) {
   $r = Resolve-TargetRef $target $appFilter $purpose
+  # Pages and dialogs that are still loading (Electron/web apps rebuild their tree after each
+  # navigation): a name that isn't there yet usually appears within a second or two.
+  $deadline = [DateTime]::UtcNow.AddMilliseconds(2500)
+  while (-not $r.ok -and $r.code -eq "NOT_FOUND" -and [DateTime]::UtcNow -lt $deadline) {
+    Start-Sleep -Milliseconds 150
+    $r = Resolve-TargetRef $target $appFilter $purpose
+  }
   if (-not $r.ok) { return $r }
   $res = if ($purpose -eq "fill") { Invoke-RefFill $r.ref $text $delivery } else { Invoke-RefClick $r.ref $delivery $fast }
   if ($r.name) { $res.target = $r.name; $res.role = $r.role; if ($r.ambiguous) { $res.ambiguous = $r.ambiguous } }
@@ -1804,6 +1982,7 @@ function Invoke-Physical($t, [string]$delivery, [scriptblock]$action) {
 }
 
 function Invoke-RefClick([string]$ref, [string]$delivery = "auto", [bool]$fast = $false) {
+  $script:lastFill = $null # a click moves on from the field
   $t = Get-RefTarget $ref
   if (-not $t.ok) { return $t }
   $el = $t.el
@@ -1862,6 +2041,7 @@ function Invoke-RefFill([string]$ref, [string]$text, [string]$delivery = "auto")
     $p = $null
     if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$p) -and -not $p.Current.IsReadOnly) {
       $p.SetValue($text)
+      $script:lastFill = @{ el = $el; text = $text; at = [DateTime]::UtcNow; win = [long][UniversalNativeInput]::RootOf([IntPtr][long]$t.hwnd) }
       $back = ""
       try { $back = [string]$p.Current.Value } catch {}
       $verdict = if ($back -eq $text) { "confirmed" } elseif ($back.Replace("`r", "") -eq $text.Replace("`r", "")) { "confirmed" } else { "unverified" }
@@ -1914,6 +2094,26 @@ function Invoke-RefFill([string]$ref, [string]$text, [string]$delivery = "auto")
   }
 }
 
+# "fill X, then key Enter": a value set through UI Automation doesn't move keyboard focus, so the
+# key would land elsewhere in the app (Explorer's address bar, search boxes). Right before a key
+# press, put focus back in the field just filled and re-apply its text if focusing reset it.
+function Restore-FillFocus {
+  $lf = $script:lastFill
+  $script:lastFill = $null
+  if ($null -eq $lf -or ([DateTime]::UtcNow - $lf.at).TotalSeconds -gt 20) { return }
+  # Only in the window the key is going to; never pull another app forward.
+  if ($lf.win -ne [long][UniversalNativeInput]::RootOf([IntPtr][long]$script:lastTargetHwnd)) { return }
+  try {
+    $lf.el.SetFocus()
+    Start-Sleep -Milliseconds 50
+    $vp = $null
+    if ($lf.el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp) -and [string]$vp.Current.Value -ne $lf.text) {
+      $vp.SetValue($lf.text)
+      Start-Sleep -Milliseconds 30
+    }
+  } catch {}
+}
+
 function Use-TargetKeyboard([string]$delivery, [scriptblock]$action) {
   # Keyboard input goes to the agent's target window (last snapshot/focus/launch), never to
   # whatever app the user happens to be typing in. Already in front -> send directly.
@@ -1958,6 +2158,7 @@ function Restore-UserForeground([IntPtr]$prevFg, $res) {
   # UWP/WinUI apps can activate themselves a few hundred ms later; keep guarding for 1.5 s and
   # hand the foreground back on the next request (usually the --query/--snap readback).
   $script:pendingForeground = @{ prev = [long]$prevFg; pid = $tp; until = [DateTime]::UtcNow.AddMilliseconds(1500) }
+  [UniversalNativeInput]::GuardForeground($prevFg, $tp, 1500)
 }
 
 # Open (or find) an app WITHOUT taking the user's foreground: start it, wait for its window, and hand
@@ -1970,7 +2171,13 @@ function Start-AppInBackground([string]$app, [string]$title, [bool]$allowLaunch 
   if ($h -ne [IntPtr]::Zero) { return @{ hwnd = [long]$h; launched = $false; title = $needle } }
   if (-not $allowLaunch) { return @{ hwnd = 0; launched = $false; title = $needle } }
   $prevFg = [UniversalNativeInput]::GetForegroundWindow()
-  Start-Process -FilePath ([string]$pair[0])
+  if ([string]$pair[0] -eq "explorer.exe") {
+    # A bare explorer.exe from a background process only pokes the shell and opens nothing;
+    # with a folder it opens a real window. Minimized, so it can't take the user's focus.
+    Start-Process -FilePath "explorer.exe" -ArgumentList "shell:MyComputerFolder" -WindowStyle Minimized
+  } else {
+    Start-Process -FilePath ([string]$pair[0])
+  }
   $deadline = [DateTime]::UtcNow.AddMilliseconds(8000)
   while ([DateTime]::UtcNow -lt $deadline) {
     $h = [UniversalNativeInput]::FindWindowByTitle($needle, $expectedProc)
@@ -2130,6 +2337,7 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
         if ($req.modifiers) { $mods = @($req.modifiers | ForEach-Object { [uint16]$_ }) }
         $kDelivery = if ($req.delivery) { [string]$req.delivery } else { "auto" }
         $res = Use-TargetKeyboard $kDelivery {
+          Restore-FillFocus
           [UniversalNativeInput]::KeyChord([uint16[]]$mods, [uint16]$req.vk)
           Start-Sleep -Milliseconds 60
           $qs = Get-QuickWindowState
@@ -2496,6 +2704,13 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
           if ([UniversalNativeInput]::RestoreForegroundIfStolen($scPrevFg, [uint32][UniversalNativeInput]::PidOf([IntPtr][long]$target.Current.NativeWindowHandle))) { $res.foregroundRestored = $true }
         }
       }
+      "scrollTo" {
+        [UniversalDesktopOverlay]::Show("Scrolling to $($req.target)")
+        $prevFg = [UniversalNativeInput]::GetForegroundWindow()
+        $res = Invoke-ScrollTo ([string]$req.target) ([string]$req.app)
+        # Chromium can activate its window while scrolling an element into view: hand focus back.
+        if ($res.ok) { Restore-UserForeground $prevFg $res }
+      }
       "clickRef" {
         [UniversalDesktopOverlay]::Show("Clicking")
         $delivery = if ($req.delivery) { [string]$req.delivery } else { "auto" }
@@ -2606,7 +2821,7 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
             [UniversalDesktopOverlay]::Show("Pressing $($step.key)")
             $kMods = @()
             if ($step.modifiers) { $kMods = @($step.modifiers | ForEach-Object { [uint16]$_ }) }
-            $sres = Use-TargetKeyboard $delivery { [UniversalNativeInput]::KeyChord([uint16[]]$kMods, [uint16]$step.vk); @{ ok = $true; key = $step.key; mode = "sendinput" } }
+            $sres = Use-TargetKeyboard $delivery { Restore-FillFocus; [UniversalNativeInput]::KeyChord([uint16[]]$kMods, [uint16]$step.vk); @{ ok = $true; key = $step.key; mode = "sendinput" } }
           } elseif ($sop -eq "type") {
             $tp = [string]$step.text
             $tpShort = if ($tp.Length -gt 24) { $tp.Substring(0, 24) + "..." } else { $tp }
@@ -2619,6 +2834,9 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
             [System.Windows.Forms.Clipboard]::SetText([string]$step.text)
             $sres = Use-TargetKeyboard $delivery { [UniversalNativeInput]::KeyChord([uint16[]]@(0x11), [uint16]0x56); Start-Sleep -Milliseconds 60; @{ ok = $true; pasted = ([string]$step.text).Length; mode = "clipboard-paste" } }
             try { if ($hadText) { [System.Windows.Forms.Clipboard]::SetText($prevText) } else { [System.Windows.Forms.Clipboard]::Clear() } } catch {}
+          } elseif ($sop -eq "scrollTo") {
+            [UniversalDesktopOverlay]::Show("Scrolling to $($step.target)")
+            $sres = Invoke-ScrollTo ([string]$step.target) ([string]$step.app)
           } elseif ($sop -eq "scroll") {
             $sx = if ($step.x) { [int]$step.x } else { 640 }
             $sy = if ($step.y) { [int]$step.y } else { 450 }

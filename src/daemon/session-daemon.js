@@ -344,6 +344,9 @@ export async function startDaemonServer({
           ...(payload.screenshotPath ? { screenshotPath: String(payload.screenshotPath) } : {}),
         });
       }
+      if (sub === "scroll-to" || sub === "scrollTo") {
+        return withOptionalSnapshot(await osRegistry.execute("os.scrollTo", { target: payload.target, ...(payload.app ? { app: payload.app } : {}) }));
+      }
       if (sub === "scroll") {
         return osRegistry.execute("os.scroll", {
           x: Number(payload.x ?? 640),
@@ -384,6 +387,7 @@ export async function startDaemonServer({
           if (op === "key") return { op: "key", key: a };
           if (op === "type") return { op: "type", text: rest };
           if (op === "paste") return { op: "paste", text: rest };
+          if (op === "scroll-to" || op === "scrollTo") return { op: "scrollTo", target: rest };
           if (op === "scroll") return { op: "scroll", dy: Number(a ?? 300), x: Number(b ?? 640), y: Number(c ?? 450) };
           if (op === "click") {
             const coords = String(a ?? "").match(/^(-?\d+),(-?\d+)$/);

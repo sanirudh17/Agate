@@ -623,6 +623,10 @@ async function commandDaemon(command, args) {
       payload.closePanel = !args["keep-open"];
       if (args.timeout) payload.timeoutMs = Number(args.timeout);
       if (args.screenshot) payload.screenshotPath = args.screenshot;
+    } else if (sub === "scroll-to" || sub === "scrollTo") {
+      payload.sub = "scroll-to";
+      payload.target = args._.slice(2).join(" ");
+      if (args.app) payload.app = args.app;
     } else if (sub === "scroll") {
       payload.dy = args._[2] ?? args.dy ?? 300;
       payload.x = args.x ?? 640;

@@ -282,6 +282,21 @@ export function createComputerUseTools({
         },
       },
       {
+        name: "os.scrollTo",
+        description:
+          "Bring a control into view by name in the background (UIA ScrollIntoView, no mouse). target 'end'/'bottom'/'top' scrolls the main scrollable area.",
+        permission: "os",
+        input: {
+          type: "object",
+          properties: { target: { type: "string", minLength: 1 }, app: { type: "string" } },
+          required: ["target"],
+        },
+        handler: async ({ target, app = "" }) => {
+          ensureWindows();
+          return worker.call("scrollTo", { target, app });
+        },
+      },
+      {
         name: "os.clickRef",
         description:
           "Invoke/toggle/select/expand a desktop UI Automation element by @dN ref in the background. Restores minimized owners, returns STALE_REF for dead refs, and only uses real input (delivery auto = brief focus swap, handed back) when the point provably belongs to the target app.",

@@ -266,3 +266,27 @@ test("Desktop: keystroke typing is read back, drags always release the button", 
   assert.match(worker, /IsPassword/);
   assert.match(worker, /Never leave the user's left button held down/);
 });
+
+test("Desktop: Explorer, Electron apps and scroll-to (Explorer/GOAT field tests)", () => {
+  const worker = readFileSync(new URL("../src/os/win32-uia-worker.ps1", import.meta.url), "utf8");
+  const daemon = readFileSync(new URL("../src/daemon/session-daemon.js", import.meta.url), "utf8");
+  const cli = readFileSync(new URL("../src/cli.js", import.meta.url), "utf8");
+  // File Explorer means a visible folder window, opened with a folder so it really appears.
+  assert.match(worker, /"CabinetWClass"/);
+  assert.match(worker, /-ArgumentList "shell:MyComputerFolder" -WindowStyle Minimized/);
+  // Late self-activation is handed back even when no further command arrives.
+  assert.match(worker, /public static void GuardForeground\(IntPtr prev, uint pid, int ms\)/);
+  // fill then key Enter: the key goes to the filled field.
+  assert.match(worker, /function Restore-FillFocus/);
+  // Covered Chromium/Electron windows: force the accessibility tree to catch up before reads.
+  assert.match(worker, /function Sync-WebTree/);
+  // Wrapper divs don't hide deep pages; names that are still loading get a short wait.
+  assert.match(worker, /\$isWebContainer -and \(-not \$isInteractive\)/);
+  assert.match(worker, /AddMilliseconds\(2500\)/);
+  // Same-named list row vs button: prefer the one UIA can click in the background.
+  assert.match(worker, /IsInvokePatternAvailableProperty\) -or/);
+  // scroll-to by name / end / top, CLI + batch.
+  assert.match(worker, /function Invoke-ScrollTo/);
+  assert.match(daemon, /op: "scrollTo", target: rest/);
+  assert.match(cli, /sub === "scroll-to"/);
+});

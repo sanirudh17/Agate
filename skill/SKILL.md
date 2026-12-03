@@ -18,9 +18,10 @@ CLI: `agate` (or `node <agate-repo>/src/cli.js`).
 |---|---|
 | Click buttons + read the result (opens known apps like calc/notepad if closed) | `agate os click Seven Plus Two Equals --app calc --query Display` |
 | Fill a field | `agate os fill "First name" Ada --app "Title"` |
-| Several steps + verify | `agate os batch --file steps.txt` (lines: `app Title`, `click Save`, `fill "Email" a@b.c`, `key Enter`, `expect Saved`) |
+| Several steps + verify | `agate os batch --file steps.txt` (lines: `app Title`, `click Save`, `fill "Email" a@b.c`, `key Enter`, `scroll-to Name`, `expect Saved`) |
 | Don't know the control names | `agate os snapshot --app "Title" --query "word"`, then click by name or ref (`d12`) |
 | Every item in a long list | `agate os scroll-collect --app "Title"` |
+| Reach a section further down (no mouse) | `agate os scroll-to "Computer use" --app GOAT --query Computer` (also `scroll-to end` / `top`) |
 
 Each word is one control: quote multi-word names (`"Multiply by"`), or a lone `by` can match "Divide by".
 
