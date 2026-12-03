@@ -2501,6 +2501,16 @@ async function handleRelayCommandSafe(command, args = {}) {
 }
 
 async function handleRelayCommand(command, args = {}) {
+  // Choose the side panel's model from outside (CLI / agent): saved like the panel's own picker.
+  if (command === "settings.model") {
+    const provider = String(args.provider || "").trim();
+    const model = String(args.model || "").trim();
+    if (!provider || !model) return { ok: false, error: "settings.model needs provider and model" };
+    const next = { provider, model, ...(args.effort ? { effort: String(args.effort), effortDefaultV2: true } : {}) };
+    await chrome.storage.local.set(next);
+    return { ok: true, ...next };
+  }
+
   if (command === "ext.reload") {
     // Dev convenience: pick up an edited unpacked build without touching edge://extensions.
     setTimeout(() => chrome.runtime.reload(), 150);

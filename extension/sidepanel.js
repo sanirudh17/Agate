@@ -438,6 +438,22 @@
       });
   }
 
+  // The model can also be chosen from outside the panel (settings.model): follow it live.
+  if (hasChrome && chrome.storage?.onChanged) {
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area !== "local") return;
+      const prov = changes.provider?.newValue;
+      const mod = changes.model?.newValue;
+      const eff = changes.effort?.newValue;
+      if ((!prov || prov === state.provider) && (!mod || mod === state.model) && (!eff || eff === state.effort)) return;
+      if (prov) { state.provider = prov; state.pickerProvider = prov; }
+      if (mod) state.model = mod;
+      if (eff) state.effort = eff;
+      updateEngineLabel();
+      requestModelEfforts(state.provider, state.model);
+    });
+  }
+
   function applyEffort(effortId) {
     const levels = state.effortLevels;
     if (!levels.length) {

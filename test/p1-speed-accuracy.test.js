@@ -494,3 +494,12 @@ test("Side-panel agent can be run end to end on one of Agate's own tabs", () => 
   assert.match(bg, /const tab = forcedTabId \? await chrome\.tabs\.get\(forcedTabId\)/);
   assert.match(bg, /try \{ runEventTap\?\.\(event\); \} catch/);
 });
+
+test("Side-panel model can be chosen from outside and the open panel follows it", () => {
+  const bg = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
+  const sp = readFileSync(new URL("../extension/sidepanel.js", import.meta.url), "utf8");
+  assert.match(bg, /if \(command === "settings\.model"\) \{/);
+  assert.match(bg, /effortDefaultV2: true/);
+  assert.match(sp, /chrome\.storage\.onChanged\.addListener\(\(changes, area\) => \{/);
+  assert.match(sp, /requestModelEfforts\(state\.provider, state\.model\);\n    \}\);/);
+});
