@@ -3,6 +3,7 @@ import http from "node:http";
 import { fileURLToPath } from "node:url";
 import { AcpBrain, normalizeEffortOptions, resolveSupportedEffort } from "../brains/acp.js";
 import { CliAgentBrain } from "../brains/cli-agent.js";
+import { prepareBrainSandbox } from "../brains/sandbox.js";
 import { extractSearchQuery, tryReflexDecision } from "../browser/reflex.js";
 import { normalizeRef } from "../browser/snapshot.js";
 import { extractDocumentText, extractPdfText, isRichDocumentFile } from "../core/doc-extract.js";
@@ -505,6 +506,20 @@ export async function startAcpBridge({
     return cachedProviders.find((p) => p.id === providerId) ?? getProviderSpec(providerId);
   }
 
+  // Models run in an empty folder where their own tools are off, never in the project (see sandbox.js).
+  let brainCwd = null;
+  const sandboxCwd = () => {
+    if (!brainCwd) {
+      try {
+        brainCwd = prepareBrainSandbox();
+      } catch (error) {
+        logger.warn?.(`Could not prepare the model's sandbox folder: ${error.message}`);
+        brainCwd = cwd;
+      }
+    }
+    return brainCwd;
+  };
+
   const createBrain = (providerId, selectedModel, selectedEffort) => {
     const info = findProviderInfo(providerId);
     const spec = getProviderSpec(providerId);
@@ -525,7 +540,7 @@ export async function startAcpBridge({
         args: spec.acpArgs ?? ["acp"],
         model: selectedModel,
         effort: selectedEffort,
-        cwd,
+        cwd: sandboxCwd(),
         product: "agate",
         batch: true,
         vision: false,
@@ -538,7 +553,7 @@ export async function startAcpBridge({
       command: info.command ?? spec.binaries[0],
       model: selectedModel,
       effort: selectedEffort,
-      cwd,
+      cwd: sandboxCwd(),
       product: "agate",
       batch: true,
       logger,
