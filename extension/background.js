@@ -499,6 +499,7 @@ async function decideWithBridge({
     effort: data.effort || effort,
     prunedElements: data.prunedElements,
     totalElements: data.totalElements,
+    turn: data.turn || null,
   };
 }
 
@@ -1953,7 +1954,7 @@ async function runExtensionTask({
         : task;
 
       await checkpoint();
-      const { decideMs, decision, provider: usedProvider, model: usedModel, effort: usedEffort, prunedElements, totalElements } =
+      const { decideMs, decision, provider: usedProvider, model: usedModel, effort: usedEffort, prunedElements, totalElements, turn } =
         await decideWithBridge({
           bridgeUrl,
           provider,
@@ -1995,6 +1996,7 @@ async function runExtensionTask({
         type: "decision",
         step,
         decideMs,
+        ...(turn ? { turn } : {}),
         thought: decision.thought || (decision.done ? "Completed task" : "Planned next step"),
         detail: decisionDetail,
       });

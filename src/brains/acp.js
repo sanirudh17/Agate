@@ -598,6 +598,13 @@ export class AcpBrain {
     if (response?.stopReason === "refusal") {
       throw new BrainError("The ACP agent refused the turn");
     }
+    // How the turn was spent, so slow decisions can be told apart: thinking or reading.
+    const usage = response?.usage || {};
+    this.lastTurn = {
+      thinkChars: this.#thoughts.join("").length,
+      inputTokens: usage.inputTokens ?? null,
+      outputTokens: usage.outputTokens ?? null,
+    };
     return {
       text: this.#chunks.join(""),
       reasoning: this.#thoughts.join(""),

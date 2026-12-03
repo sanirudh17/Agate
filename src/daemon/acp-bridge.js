@@ -904,6 +904,7 @@ export async function startAcpBridge({
             model: activeModel,
             effort: activeEffort,
             decideMs,
+            ...(b.lastTurn ? { turn: b.lastTurn } : {}),
             totalElements,
             prunedElements: Array.isArray(prunedObs?.elements) ? prunedObs.elements.length : 0,
             decision: normalized,
