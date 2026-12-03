@@ -169,3 +169,9 @@ test("worker: a store app Windows suspended in the background is resumed before 
   assert.match(ps, /if \(content == IntPtr\.Zero \|\| !Unresponsive\(content, 80\)\) return false;/);
   assert.match(ps, /function Get-UiaWindowElement\(\[IntPtr\]\$h\) \{\r?\n  \[void\]\[UniversalNativeInput\]::ResumeIfSuspended\(\$h\)/);
 });
+
+test("worker: drop-down lists report their current choice (Selection pattern, then a child text)", () => {
+  const ps = src("src/os/win32-uia-worker.ps1");
+  assert.match(ps, /if \(\[string\]::IsNullOrEmpty\(\$val\) -and \$role -eq "ComboBox" -and -not \$c\.IsOffscreen\) \{/);
+  assert.match(ps, /\$sel = @\(\$sp\.Current\.GetSelection\(\)\)/);
+});

@@ -1943,6 +1943,28 @@ function Take-UiaSnapshot([string]$appFilter, [int]$maxDepth, [int]$maxNodes, [s
             if ($rawVal -ne [System.Windows.Automation.AutomationElement]::NotSupported) { $val = [string]$rawVal }
           } catch {}
         }
+        if ([string]::IsNullOrEmpty($val) -and $role -eq "ComboBox" -and -not $c.IsOffscreen) {
+          # Drop-down lists (Settings' display resolution, Character Map's font) expose their current
+          # choice only through the Selection pattern: without it the agent cannot tell what is set.
+          $sp = $null
+          try {
+            if ($node.TryGetCurrentPattern([System.Windows.Automation.SelectionPattern]::Pattern, [ref]$sp)) {
+              $sel = @($sp.Current.GetSelection())
+              if ($sel.Count -gt 0) { $val = [string]$sel[0].Current.Name }
+            }
+          } catch {}
+          if ([string]::IsNullOrEmpty($val)) {
+            # Some list boxes keep it in a child text or edit control instead.
+            try {
+              $kid = [System.Windows.Automation.TreeWalker]::ControlViewWalker.GetFirstChild($node)
+              for ($k = 0; $null -ne $kid -and $k -lt 3 -and [string]::IsNullOrEmpty($val); $k++) {
+                $kr = $kid.Current.ControlType.ProgrammaticName
+                if ($kr -match 'Text|Edit') { $val = [string]$kid.Current.Name }
+                $kid = [System.Windows.Automation.TreeWalker]::ControlViewWalker.GetNextSibling($kid)
+              }
+            } catch {}
+          }
+        }
         if ([string]::IsNullOrEmpty($val) -and $role -eq "Edit") {
           $tp = $null
           if ($node.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$tp)) {
