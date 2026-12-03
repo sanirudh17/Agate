@@ -116,3 +116,12 @@ test("background-window screenshots are time-boxed, and text pages without contr
   assert.equal((bg.match(/withTimeout\(chrome\.tabs\.captureVisibleTab\(/g) || []).length, 2);
   assert.match(bg, /\(!obs\?\.elements\?\.length && String\(obs\?\.text \|\| ""\)\.trim\(\)\.length < 200\)/);
 });
+
+test("click waits up to 2.5 s for a disabled button to turn on (background-window timers run once a second)", () => {
+  assert.match(src("extension/content.js"), /async function stillDisabled\(el\) \{\r?\n\s*const until = Date\.now\(\) \+ 2500;/);
+});
+
+test("agent detection: a slow `where` is retried, only 'not found' (exit 1) means not installed", () => {
+  const reg = src("src/daemon/provider-registry.js");
+  assert.match(reg, /if \(err\?\.code === 1\) throw err;\s*return execFileAsync\(locator, \[name\], \{ timeout: 10000/);
+});

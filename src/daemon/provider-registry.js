@@ -106,9 +106,20 @@ export function getProviderSpec(providerId) {
 async function resolveBinary(names) {
   const isWin = process.platform === "win32";
   const locator = isWin ? "where.exe" : "which";
+  // `where`/`which` exit 1 when the name is not found. A timeout (a busy machine, a slow PATH drive)
+  // says nothing: try once more with longer, so an installed agent is never reported missing and the
+  // bridge never silently switches to another provider.
+  const locate = async (name) => {
+    try {
+      return await execFileAsync(locator, [name], { timeout: 2500, windowsHide: true });
+    } catch (err) {
+      if (err?.code === 1) throw err;
+      return execFileAsync(locator, [name], { timeout: 10000, windowsHide: true });
+    }
+  };
   for (const name of names) {
     try {
-      const { stdout } = await execFileAsync(locator, [name], { timeout: 2500, windowsHide: true });
+      const { stdout } = await locate(name);
       const lines = stdout
         .split(/\r?\n/)
         .map((s) => s.trim())

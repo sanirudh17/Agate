@@ -494,9 +494,10 @@
     }
     return { x, y, cover };
   }
-  // A form often turns on its next button a moment after the step before: give it about a second.
+  // A form often turns on its next button a moment after the step before. In Agate's background
+  // window the page's own timers run at most once a second, so give it 2.5 s.
   async function stillDisabled(el) {
-    const until = Date.now() + 1000;
+    const until = Date.now() + 2500;
     while (el.matches?.(":disabled") && Date.now() < until) await sleep(100);
     return Boolean(el.matches?.(":disabled"));
   }
