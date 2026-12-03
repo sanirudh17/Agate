@@ -692,6 +692,8 @@
 
   function renderProviderPicker() {
     els.providerStrip.innerHTML = "";
+    const pickerName = (state.providers.find((x) => x.id === state.pickerProvider) || state.providers[0])?.name;
+    if (pickerName) els.modelSearchInput.placeholder = `Search ${pickerName} models or paste an ID…`;
     for (const p of state.providers) {
       const btn = document.createElement("button");
       btn.type = "button";
@@ -700,13 +702,15 @@
       btn.setAttribute("role", "tab");
       btn.setAttribute("aria-selected", String(p.id === state.pickerProvider));
 
+      // Icon only: the logo is enough, and the model list gets the width. The name is in the tooltip,
+      // the search placeholder and the footer.
       const glyph = document.createElement("span");
       glyph.className = "provider-glyph";
       glyph.innerHTML = PROVIDER_GLYPHS[p.id] || PROVIDER_GLYPHS.opencode;
-      const name = document.createElement("span");
-      name.className = "provider-row-name";
-      name.textContent = p.name;
-      btn.append(glyph, name);
+      btn.append(glyph);
+      const tip = isUninstalled ? `${p.name} (not installed)` : p.name;
+      btn.title = tip;
+      btn.setAttribute("aria-label", tip);
 
       btn.addEventListener("click", (e) => {
         e.stopPropagation();
@@ -906,6 +910,7 @@ ${m.id}` : m.id;
     els.composerPill.dataset.mode = mode;
 
     els.attachBtn.hidden = state.running;
+    els.highlightBtn.hidden = state.running;
     els.liveDot.hidden = !state.running;
     els.workingSurface.hidden = !state.running;
     els.sendBtn.hidden = state.running;
@@ -1472,7 +1477,9 @@ ${m.id}` : m.id;
     scrollToBottom();
   }
 
-  function describeAction(tool, label) {
+  function describeAction(tool, rawLabel) {
+    // Quote what was acted on, so 'Typed into "Where to?"' reads as a sentence.
+    const label = rawLabel ? `“${String(rawLabel).replace(/^["“]|["”]$/g, "")}”` : "";
     if (tool === "page.type") return `Typed into ${label || "field"}`;
     if (tool === "page.typeAt") return "Typed at coordinates";
     if (tool === "page.click") return `Clicked ${label || "element"}`;
@@ -1481,19 +1488,19 @@ ${m.id}` : m.id;
     if (tool === "desktop.fillRef") return `Filled ${label || "UI control"}`;
     if (tool === "page.select") return `Selected option in ${label || "dropdown"}`;
     if (tool === "page.scroll") return "Scrolled page";
-    if (tool === "page.press") return `Pressed ${label || "key"}`;
-    if (tool === "page.navigate") return `Navigated to ${label || "URL"}`;
-    if (tool === "tabs.open") return `Opened new tab ${label || ""}`.trim();
-    if (tool === "tabs.switch") return `Switched to tab ${label || ""}`.trim();
+    if (tool === "page.press") return `Pressed ${rawLabel || "a key"}`;
+    if (tool === "page.navigate") return `Opened ${rawLabel || "a page"}`;
+    if (tool === "tabs.open") return `Opened a new tab ${rawLabel || ""}`.trim();
+    if (tool === "tabs.switch") return `Switched to tab ${rawLabel || ""}`.trim();
     if (tool === "tabs.back") return "Switched back to previous tab";
     if (tool === "tabs.list") return "Listed open tabs";
-    if (tool === "page.copyAll") return `Copied page text to memory (${label || "copied"})`;
+    if (tool === "page.copyAll") return `Copied page text to memory${rawLabel ? ` (${rawLabel})` : ""}`;
     if (tool === "page.pasteMemory") return `Pasted saved text into ${label || "field"}`;
     if (tool === "page.waitResponse") return "Waited for streaming response";
     if (tool === "page.googleLens") return "Solved region with Google Lens";
-    if (tool === "memory.save") return `Saved to memory (${label || "notes"})`;
+    if (tool === "memory.save") return `Saved to memory${rawLabel ? ` (${rawLabel})` : ""}`;
     if (tool === "page.wait") return "Waited for page update";
-    return `${tool} ${label || ""}`.trim();
+    return `${tool} ${rawLabel || ""}`.trim();
   }
 
   function handleAgentEvent(event) {
@@ -1822,6 +1829,7 @@ ${m.id}` : m.id;
   els.highlightBtn.addEventListener("click", () => {
     state.highlightsActive = !state.highlightsActive;
     els.highlightBtn.setAttribute("aria-pressed", String(state.highlightsActive));
+    els.highlightBtn.title = state.highlightsActive ? "Hide element labels" : "Show what Agate can click on this page";
     postToWorker({ type: state.highlightsActive ? "HIGHLIGHT_PAGE" : "CLEAR_HIGHLIGHTS" });
   });
 

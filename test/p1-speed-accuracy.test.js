@@ -408,3 +408,16 @@ test("Side panel: paused reads as paused, honest run headers, readable model lis
   assert.match(sp, /els\.pauseBtn\.addEventListener\("click"/);
   assert.match(sp, /els\.stopBtn\.addEventListener\("click"/);
 });
+
+test("Side panel polish: icon-only provider rail, highlight inside the composer, neutral suggestions", () => {
+  const sp = readFileSync(new URL("../extension/sidepanel.js", import.meta.url), "utf8");
+  const html = readFileSync(new URL("../extension/sidepanel.html", import.meta.url), "utf8");
+  const css = readFileSync(new URL("../extension/sidepanel.css", import.meta.url), "utf8");
+  assert.doesNotMatch(sp, /provider-row-name/);
+  assert.match(sp, /btn\.title = tip;/);
+  assert.match(css, /grid-template-columns: 42px 1fr;/);
+  assert.doesNotMatch(html, /class="circle-btn"\s+id="highlightBtn"/);
+  assert.match(html, /class="attach-btn"\s+id="highlightBtn"/);
+  assert.doesNotMatch(html, /ChatGPT|chatgpt\.com/);
+  assert.match(sp, /Typed into \$\{label/);
+});

@@ -79,8 +79,8 @@
                   <path d="M9 6l6 6-6 6" />
                 </svg>
               </button>
-              <button class="suggestion" type="button" data-prompt="Copy all questions, ask chatgpt.com in a new tab, then return and fill the answers without submitting">
-                <span class="suggestion-text">Solve across tabs with ChatGPT</span>
+              <button class="suggestion" type="button" data-prompt="Copy the questions on this page, look them up in a new tab, then come back and fill in the answers without submitting">
+                <span class="suggestion-text">Look it up in a new tab, then fill in</span>
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
                   <path d="M9 6l6 6-6 6" />
                 </svg>
@@ -153,19 +153,6 @@
           <div class="queue-tray" id="queueTray" hidden></div>
 
           <form class="composer-row" id="composerForm">
-            <button
-              class="circle-btn"
-              id="highlightBtn"
-              type="button"
-              title="Highlight elements on screen"
-              aria-label="Highlight elements on screen"
-              aria-pressed="false"
-            >
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1" />
-              </svg>
-            </button>
-
             <div class="composer-pill" id="composerPill" data-mode="idle">
               <span class="live-dot" id="liveDot" hidden></span>
               <span class="sr-only" id="liveStatus">Working…</span>
@@ -181,6 +168,19 @@
                 </svg>
               </button>
               <input id="fileInput" type="file" multiple hidden />
+              <button
+                class="attach-btn"
+                id="highlightBtn"
+                type="button"
+                title="Show what Agate can click on this page"
+                aria-label="Show what Agate can click on this page"
+                aria-pressed="false"
+              >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M4 8V6a2 2 0 0 1 2-2h2M16 4h2a2 2 0 0 1 2 2v2M20 16v2a2 2 0 0 1-2 2h-2M8 20H6a2 2 0 0 1-2-2v-2" />
+                  <rect x="9" y="9" width="6" height="6" rx="1.5" />
+                </svg>
+              </button>
 
               <textarea
                 id="promptInput"

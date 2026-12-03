@@ -850,6 +850,15 @@ body {
   color: var(--ua-text);
 }
 
+.attach-btn[aria-pressed="true"] {
+  background: var(--ua-accent-soft);
+  color: var(--ua-accent-bright);
+}
+
+.attach-btn + .attach-btn {
+  margin-left: -4px;
+}
+
 .composer-pill textarea {
   flex: 1;
   min-height: 22px;
@@ -1247,7 +1256,7 @@ body {
 
 .t3-picker-grid {
   display: grid;
-  grid-template-columns: 116px 1fr;
+  grid-template-columns: 42px 1fr;
   gap: 8px;
   min-height: 224px;
 }
@@ -1261,11 +1270,11 @@ body {
 }
 
 .provider-row-btn {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  padding: 6px 7px;
+  width: 34px;
+  height: 34px;
+  display: grid;
+  place-items: center;
+  padding: 0;
   border: 1px solid transparent;
   border-radius: var(--ua-radius-sm);
   background: transparent;
@@ -1290,7 +1299,18 @@ body {
 }
 
 .provider-row-btn.uninstalled {
-  opacity: 0.45;
+  opacity: 0.4;
+}
+
+.provider-row-btn .provider-glyph {
+  width: 17px;
+  height: 17px;
+}
+
+.provider-row-btn .provider-glyph svg,
+.provider-row-btn .provider-glyph img {
+  width: 17px;
+  height: 17px;
 }
 
 .provider-row-name {
