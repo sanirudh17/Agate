@@ -878,8 +878,10 @@ async function sendDaemonRequest(state, command, payload = {}, timeoutMs = 30000
   });
   const data = await response.json();
   if (!response.ok || data?.ok === false) {
-    const err = new Error(data?.error || `Daemon request failed (${response.status})`);
+    const hint = data?.retry === "safe" ? " [retry: safe, nothing was changed]" : data?.retry === "check-first" ? " [check the field before retrying]" : "";
+    const err = new Error((data?.error || `Daemon request failed (${response.status})`) + hint);
     err.code = data?.code ?? "daemon_error";
+    if (data?.retry) err.retry = data.retry;
     if (data?.remedy) err.remedy = data.remedy;
     throw err;
   }

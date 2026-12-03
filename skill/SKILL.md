@@ -16,7 +16,7 @@ CLI: `agate` (or `node <agate-repo>/src/cli.js`).
 
 | Task | One command |
 |---|---|
-| Click buttons + read the result (opens known apps like calc/notepad if closed) | `agate os click Seven Plus Two Equals --app calc --query Display` |
+| Click buttons + read the result (opens closed apps: calc, explorer, settings, any Start Menu name or .exe path) | `agate os click Seven Plus Two Equals --app calc --query Display` |
 | Fill a field | `agate os fill "First name" Ada --app "Title"` |
 | Several steps + verify | `agate os batch --file steps.txt` (lines: `app Title`, `click Save`, `fill "Email" a@b.c`, `key Enter`, `scroll-to Name`, `expect Saved`) |
 | Don't know the control names | `agate os snapshot --app "Title" --query "word"`, then click by name or ref (`d12`) |
@@ -24,6 +24,7 @@ CLI: `agate` (or `node <agate-repo>/src/cli.js`).
 | Reach a section further down (no mouse) | `agate os scroll-to "Computer use" --app GOAT --query Computer` (also `scroll-to end` / `top`) |
 
 Each word is one control: quote multi-word names (`"Multiply by"`), or a lone `by` can match "Divide by".
+`fill X` then `key Enter` submits that field. Batch results give each step's `ms`.
 
 ## Browser (MCP)
 
@@ -37,6 +38,7 @@ No MCP: `agate ext open <url>`, `agate ext read`, `agate ext click "Label"`.
 
 ## If a result says
 
+- `[retry: safe, nothing was changed]`: fix the name/app and retry. A failed batch says which steps were already done: don't repeat them.
 - `STALE_REF` / `NOT_FOUND` / `NOT_APPLIED`: one `snapshot --query`, retry once with the real name.
 - `NO_AGENT_TAB`: `browser_open` the page first.
 - `FOCUS_REFUSED`: Windows kept the app behind; it is still the target, so keep going in the background.

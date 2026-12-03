@@ -312,3 +312,13 @@ test("Desktop: improvisation round (Seek, faster launch, safe wheel, verified ha
   // CLI uses the browser that has the extension unless one is named.
   assert.match(cli, /browserExplicit: Boolean\(args\.browser\)/);
 });
+
+test("Desktop: suspended apps reopen, Settings is known, failures say if retry is safe", () => {
+  const worker = readFileSync(new URL("../src/os/win32-uia-worker.ps1", import.meta.url), "utf8");
+  const daemon = readFileSync(new URL("../src/daemon/session-daemon.js", import.meta.url), "utf8");
+  assert.match(worker, /public static bool IsUsableWindow\(IntPtr h\)/);
+  assert.match(worker, /"ms-settings:", "Settings"/);
+  assert.match(worker, /\$res\.retry = "safe"/);
+  assert.match(worker, /were done; don't repeat them/);
+  assert.match(daemon, /\[retry: safe, nothing was changed\]/);
+});

@@ -5,7 +5,7 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 
-$nativeDll = Join-Path $env:TEMP "universal-cua-native-v51.dll"
+$nativeDll = Join-Path $env:TEMP "universal-cua-native-v52.dll"
 $nativeCs = @"
 using System;
 using System.Collections.Generic;
@@ -584,6 +584,13 @@ public class UniversalNativeInput {
     return RootOf(GetForegroundWindow()) == RootOf(prev);
   }
   [DllImport("user32.dll")] private static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+
+  // Visible and not cloaked (minimized counts: it is restored silently before use).
+  public static bool IsUsableWindow(IntPtr h) {
+    if (h == IntPtr.Zero || !IsWindow(h)) return false;
+    if (IsIconic(h)) return true;
+    return IsWindowVisible(h) && !IsWindowCloaked(h);
+  }
 
   public static bool IsForeground(IntPtr h) { return h != IntPtr.Zero && RootOf(GetForegroundWindow()) == RootOf(h); }
 
@@ -1327,6 +1334,7 @@ function Resolve-KnownExecutable([string]$name) {
     "^(vs ?code|code)$" { return @("code", "Visual Studio Code", "Code") }
     "^(file )?explorer$" { return @("explorer.exe", "File Explorer", "explorer") }
     "^(terminal|wt)$" { return @("wt.exe", "Terminal", "WindowsTerminal") }
+    "^((windows )?settings)$" { return @("ms-settings:", "Settings", "ApplicationFrameHost|SystemSettings") }
     default {
       # An exe path: its windows are found by process ("seek.exe" -> process seek).
       if ($name -match '\.exe$' -and $name -match '[\\/]') {
@@ -1390,6 +1398,8 @@ function Get-UiaTargetWindow([string]$appFilter) {
   $needle = if (-not [string]::IsNullOrWhiteSpace($expectedProc)) { [string]$resolved[1] } else { $appFilter }
   # Process-aware Win32 lookup so e.g. "Calculator" never matches a terminal tab titled "OC | Agate Calculator"
   $hwnd = [UniversalNativeInput]::FindWindowByTitle($needle, $expectedProc)
+  # A known app whose only window is hidden or cloaked (suspended) is not really open.
+  if ($hwnd -ne [IntPtr]::Zero -and $expectedProc -and -not [UniversalNativeInput]::IsUsableWindow($hwnd)) { $hwnd = [IntPtr]::Zero }
   if ($hwnd -ne [IntPtr]::Zero) {
     # Minimized windows cannot expose live UIA trees until woken; restore silently BEHIND the user's
     # active app (SW_SHOWNOACTIVATE + HWND_BOTTOM) so background agents drive minimized apps with zero focus stealing!
@@ -2230,6 +2240,9 @@ function Start-AppInBackground([string]$app, [string]$title, [bool]$allowLaunch 
   $needle = if ($title) { $title } else { [string]$pair[1] }
   $expectedProc = if ($title) { "" } elseif ($pair.Count -ge 3) { [string]$pair[2] } else { "" }
   $h = [UniversalNativeInput]::FindWindowByTitle($needle, $expectedProc)
+  # A hidden or cloaked window (a suspended UWP app such as Settings after it was closed, Explorer's
+  # pre-made window) has no usable UI: open the app properly instead of driving an empty window.
+  if ($h -ne [IntPtr]::Zero -and -not [UniversalNativeInput]::IsUsableWindow($h)) { $h = [IntPtr]::Zero }
   if ($h -ne [IntPtr]::Zero) { return @{ hwnd = [long]$h; launched = $false; title = $needle } }
   if (-not $allowLaunch) { return @{ hwnd = 0; launched = $false; title = $needle } }
   $prevFg = [UniversalNativeInput]::GetForegroundWindow()
@@ -2239,7 +2252,9 @@ function Start-AppInBackground([string]$app, [string]$title, [bool]$allowLaunch 
     Start-Process -FilePath "explorer.exe" -ArgumentList "shell:MyComputerFolder" -WindowStyle Minimized
   } else {
     $launchedProc = $null
-    try { $launchedProc = Start-Process -FilePath ([string]$pair[0]) -PassThru } catch { throw }
+    # URIs (ms-settings:) have no process to hand back: start them plainly.
+    if ([string]$pair[0] -match '^[a-z][a-z0-9+.-]+:') { Start-Process -FilePath ([string]$pair[0]) }
+    else { $launchedProc = Start-Process -FilePath ([string]$pair[0]) -PassThru }
   }
   $deadline = [DateTime]::UtcNow.AddMilliseconds(8000)
   while ([DateTime]::UtcNow -lt $deadline) {
@@ -2962,7 +2977,10 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
           $sres.step = $stepIndex
           $sres.ms = [int]$stepSw.ElapsedMilliseconds
           $batchResults += $sres
-          if ($sres.ok -eq $false) { $failedStep = $stepIndex; break }
+          if ($sres.ok -eq $false) {
+            if (-not $sres.retry -and [string]$sres.code -in @("NOT_FOUND", "NO_TARGET_WINDOW", "STALE_REF", "NOT_ENABLED", "NOT_FOCUSABLE", "BACKGROUND_UNAVAILABLE", "WAIT_TIMEOUT", "NOT_SCROLLABLE", "FOCUS_REFUSED")) { $sres.retry = "safe" }
+            $failedStep = $stepIndex; break
+          }
         }
         $lastStep = if (@($req.steps).Count -gt 0) { @($req.steps)[-1] } else { $null }
         if ($null -eq $lastStep -or $lastStep.op -ne "overlay") {
@@ -2971,8 +2989,10 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
         $res = @{ ok = ($null -eq $failedStep); count = $batchResults.Count; total = @($req.steps).Count; results = $batchResults }
         if ($null -ne $failedStep) {
           $res.failedStep = $failedStep
-          $res.error = "Step $failedStep failed: " + [string]$batchResults[-1].error
+          $done = if ($failedStep -gt 1) { " (steps 1-$($failedStep - 1) were done; don't repeat them)" } else { "" }
+          $res.error = "Step $failedStep failed: " + [string]$batchResults[-1].error + $done
           $res.code = $batchResults[-1].code
+          if ($batchResults[-1].retry) { $res.retry = $batchResults[-1].retry }
         }
         if (-not $movesFocus -and $delivery -ne "foreground") { Restore-UserForeground $prevFg $res }
       }
@@ -3315,6 +3335,12 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
     } elseif ($req.op -eq "focus" -or $req.op -eq "launch") { $script:pendingForeground = $null }
     if (($req.op -eq "focus" -or $req.op -eq "launch") -and $res -is [hashtable] -and $res.ok -and $res.hwnd) {
       $script:lastTargetHwnd = [long][UniversalNativeInput]::RootOf([IntPtr][long]$res.hwnd)
+    }
+    # Retry disposition (as in agent-desktop/cua): "safe" when nothing reached the app, so an agent
+    # can retry without double-clicking or double-typing.
+    if ($res -is [hashtable] -and $res.ok -eq $false -and -not $res.retry -and $res.code) {
+      if ([string]$res.code -in @("NOT_FOUND", "NO_TARGET_WINDOW", "STALE_REF", "NOT_ENABLED", "NOT_FOCUSABLE", "BACKGROUND_UNAVAILABLE", "WAIT_TIMEOUT", "NOT_SCROLLABLE", "WINDOW_NOT_FOUND", "FOCUS_REFUSED")) { $res.retry = "safe" }
+      elseif ([string]$res.code -eq "NOT_APPLIED") { $res.retry = "check-first" }
     }
     $out = @{ id = $id; ok = $true; result = $res } | ConvertTo-Json -Compress -Depth 6
     [Console]::Out.WriteLine($out)
