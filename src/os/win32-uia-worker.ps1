@@ -1744,6 +1744,8 @@ function Resolve-KnownExecutable([string]$name) {
       foreach ($d in @($env:ProgramFiles, ${env:ProgramFiles(x86)})) { $v = Join-Path $d "VideoLAN\VLC\vlc.exe"; if ($d -and (Test-Path -LiteralPath $v)) { return @($v, "VLC media player", "vlc") } }
       return @("vlc.exe", "VLC media player", "vlc")
     }
+    # A file with no app named: no program; the file opens in its default app.
+    "^default app$" { return @("", "", "") }
     default {
       # An exe path: its windows are found by process ("seek.exe" -> process seek).
       if ($name -match '\.exe$' -and $name -match '[\\/]') {
@@ -1776,7 +1778,16 @@ function Find-InstalledApp([string]$name) {
     }
   }
   $lnk = $script:startMenuIndex[$k]
-  if (-not $lnk) { return $null }
+  if (-not $lnk) {
+    # A Store app ("Media Player", "Sound Recorder"): it has no .lnk; start it by its app ID.
+    if ($null -eq $script:startApps) {
+      $script:startApps = @{}
+      try { foreach ($sa in @(Get-StartApps)) { $sn = ([string]$sa.Name).ToLowerInvariant(); if ($sn -and -not $script:startApps.ContainsKey($sn)) { $script:startApps[$sn] = [string]$sa.AppID } } } catch {}
+    }
+    $aid = $script:startApps[$k]
+    if ($aid -and $aid -match '!') { return @("shell:AppsFolder\$aid", $name.Trim(), "") }
+    return $null
+  }
   $target = ""
   try { $target = [string](New-Object -ComObject WScript.Shell).CreateShortcut($lnk).TargetPath } catch {}
   if (-not $target -or $target -notmatch '\.exe$' -or $target -match '\\(explorer|cmd|powershell|pwsh|rundll32)\.exe$') { return $null }
@@ -1993,6 +2004,14 @@ function Take-UiaSnapshot([string]$appFilter, [int]$maxDepth, [int]$maxNodes, [s
           $tp = $null
           if ($node.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$tp)) {
             try { $val = $tp.DocumentRange.GetText(256).Trim() } catch {}
+          }
+        }
+        # A document body (Word, WordPad, a PDF or mail reader): its text is the content the task is
+        # about. Its name is only "Page 1 content"; read the text itself, the first ~3,000 characters.
+        if ($role -eq "Document" -and -not $c.IsOffscreen) {
+          $tp = $null
+          if ($node.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$tp)) {
+            try { $docText = ($tp.DocumentRange.GetText(3000) -replace '\s+', ' ').Trim(); if ($docText.Length -gt ([string]$val).Length) { $val = $docText } } catch {}
           }
         }
         if ([bool]$node.GetCachedPropertyValue([System.Windows.Automation.AutomationElement]::IsTogglePatternAvailableProperty)) { $patterns += "Toggle" }
@@ -2450,6 +2469,12 @@ function Invoke-ScrollTo([string]$target, [string]$appFilter) {
 }
 
 function Invoke-TargetAction([string]$target, [string]$appFilter, [string]$purpose, [string]$text, [string]$delivery, [bool]$fast) {
+  # An Excel cell by its address ("B6"): Excel's accessibility layer accepts a value and reports it
+  # back without putting it in the workbook, so write and check it through Excel itself.
+  if ($target -match '^\$?[A-Za-z]{1,3}\$?\d{1,7}$' -and $delivery -ne "foreground") {
+    $cellRes = @(Invoke-ExcelCell $target $purpose $text) | Where-Object { $_ -is [hashtable] } | Select-Object -Last 1
+    if ($null -ne $cellRes) { return $cellRes }
+  }
   $r = Resolve-TargetRef $target $appFilter $purpose
   # Pages and dialogs that are still loading (Electron/web apps rebuild their tree after each
   # navigation): a name that isn't there yet usually appears within a second or two.
@@ -2460,6 +2485,11 @@ function Invoke-TargetAction([string]$target, [string]$appFilter, [string]$purpo
   }
   if (-not $r.ok) { $r = Resolve-StaleByName $r $target $appFilter $purpose }
   if (-not $r.ok) { return $r }
+  # An Excel cell picked by its @dN ref: same as by address (its name ends with the address).
+  if ([string]$r.role -eq "DataItem" -and $delivery -ne "foreground") {
+    $cm = [regex]::Match([string]$r.name, '\b([A-Z]{1,3}\d{1,7})\s*$')
+    if ($cm.Success) { $cellRes = @(Invoke-ExcelCell $cm.Groups[1].Value $purpose $text) | Where-Object { $_ -is [hashtable] } | Select-Object -Last 1; if ($null -ne $cellRes) { return $cellRes } }
+  }
   $res = if ($purpose -eq "fill") { Invoke-RefFill $r.ref $text $delivery } else { Invoke-RefClick $r.ref $delivery $fast }
   if (-not $res.ok -and [string]$res.code -eq "STALE_REF") {
     $again = Resolve-StaleByName $res $target $appFilter $purpose
@@ -2751,6 +2781,226 @@ function Send-PostedKey($mods, [uint16]$vk) {
   return @{ ok = $true; mode = "posted" }
 }
 
+# Compiled the first time Office input is needed (not at every worker start).
+function Initialize-OfficeOM {
+  if ("AgateOfficeOM" -as [type]) { return }
+  try {
+    Add-Type -TypeDefinition @"
+using System; using System.Runtime.InteropServices; using System.Text;
+public static class AgateOfficeOM {
+  [DllImport("oleacc.dll")] static extern int AccessibleObjectFromWindow(IntPtr hwnd, uint id, ref Guid iid, [MarshalAs(UnmanagedType.IDispatch)] out object obj);
+  delegate bool EnumProc(IntPtr h, IntPtr l);
+  [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr parent, EnumProc f, IntPtr l);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+  // The Office object model's Window for the document pane (class childClass) inside a top window.
+  public static object WindowObject(IntPtr top, string childClass) {
+    IntPtr found = IntPtr.Zero;
+    EnumChildWindows(top, (h, l) => { var sb = new StringBuilder(64); GetClassName(h, sb, 64); if (sb.ToString() == childClass) { found = h; return false; } return true; }, IntPtr.Zero);
+    if (found == IntPtr.Zero) return null;
+    Guid iid = new Guid("00020400-0000-0000-C000-000000000046");
+    object o;
+    return AccessibleObjectFromWindow(found, 0xFFFFFFF0, ref iid, out o) >= 0 ? o : null;
+  }
+}
+"@
+  } catch {}
+}
+
+# Office keeps keyboard input for the window in front, so in the background typing and keys are
+# refused. Its own automation (COM) works on a background window without touching focus: typing,
+# Enter/Tab/arrows/Home/End and Ctrl+S become calls on the document shown in the TARGET window (matched
+# by its window handle; another Office window, such as the user's own, is never touched).
+# Returns $null when this doesn't apply (not Office, unknown key, no matching document).
+function Invoke-OfficeInput([string]$kind, $mods, [uint16]$vk, [string]$text) {
+  $th = [IntPtr][long]$script:lastTargetHwnd
+  if ($th -eq [IntPtr]::Zero) { return $null }
+  $root = [UniversalNativeInput]::RootOf($th)
+  $cls = [UniversalNativeInput]::GetClassNameSafe($root)
+  $progId = switch ($cls) { "XLMAIN" { "Excel.Application" } "OpusApp" { "Word.Application" } "PPTFrameClass" { "PowerPoint.Application" } default { "" } }
+  if (-not $progId) { return $null }
+  Initialize-OfficeOM
+  $ctrl = @($mods) -contains [uint16]0x11
+  $others = @(@($mods) | Where-Object { [uint16]$_ -ne [uint16]0x11 })
+  if ($others.Count -gt 0) { return $null }
+  # The document pane of THIS window hands out its own Window object (works before Office registers
+  # itself for GetActiveObject, which it only does after its window first loses focus).
+  $win = $null
+  $pane = switch ($progId) { "Excel.Application" { "EXCEL7" } "Word.Application" { "_WwG" } default { "mdiClass" } }
+  try { $win = [AgateOfficeOM]::WindowObject($root, $pane) } catch { $win = $null }
+  if ($null -eq $win) {
+    try {
+      $app = [Runtime.InteropServices.Marshal]::GetActiveObject($progId)
+      if ($progId -eq "Excel.Application") {
+        foreach ($wb in @($app.Workbooks)) { foreach ($w in @($wb.Windows)) { if ([long]$w.Hwnd -eq [long]$root) { $win = $w } } }
+      } else {
+        foreach ($w in @($app.Windows)) { if ([long]$w.Hwnd -eq [long]$root) { $win = $w } }
+      }
+    } catch { $win = $null }
+  }
+  if ($null -eq $win) { return $null }
+  $done = { param($what) @{ ok = $true; mode = "office-automation"; did = $what } }
+  for ($attempt = 0; $attempt -lt 3; $attempt++) {
+    try {
+      if ($progId -eq "Excel.Application") {
+        $cell = $win.ActiveCell
+        if ($kind -eq "type") {
+          if ($text.StartsWith("=")) { $cell.Formula = $text } else { $cell.Value2 = $text }
+          return (& $done "entered '$text' in $($cell.Address($false, $false))")
+        }
+        if ($ctrl -and $vk -eq 0x53) { [void]$win.Parent.Save(); return (& $done "saved $($win.Parent.Name)") }
+        if ($ctrl) { return $null }
+        $off = switch ($vk) { 0x0D { @(1, 0) } 0x28 { @(1, 0) } 0x09 { @(0, 1) } 0x27 { @(0, 1) } 0x26 { @(-1, 0) } 0x25 { @(0, -1) } default { $null } }
+        if ($null -eq $off) { return $null }
+        $next = $cell.Offset($off[0], $off[1])
+        [void]$next.Select()
+        return (& $done "moved to $($next.Address($false, $false))")
+      }
+      if ($progId -eq "Word.Application") {
+        $sel = $win.Selection
+        if ($kind -eq "type") { [void]$sel.TypeText($text); return (& $done "typed $($text.Length) characters") }
+        if ($ctrl -and $vk -eq 0x53) { [void]$win.Document.Save(); return (& $done "saved $($win.Document.Name)") }
+        if ($ctrl -and $vk -eq 0x23) { [void]$sel.EndKey(6); return (& $done "moved to the end of the document") }
+        if ($ctrl -and $vk -eq 0x24) { [void]$sel.HomeKey(6); return (& $done "moved to the start of the document") }
+        if ($ctrl) { return $null }
+        switch ($vk) {
+          0x0D { [void]$sel.TypeParagraph(); return (& $done "new paragraph") }
+          0x08 { [void]$sel.TypeBackspace(); return (& $done "backspace") }
+          0x23 { [void]$sel.EndKey(5); return (& $done "end of line") }
+          0x24 { [void]$sel.HomeKey(5); return (& $done "start of line") }
+          0x25 { [void]$sel.MoveLeft(1, 1); return (& $done "left") }
+          0x27 { [void]$sel.MoveRight(1, 1); return (& $done "right") }
+          0x26 { [void]$sel.MoveUp(5, 1); return (& $done "up") }
+          0x28 { [void]$sel.MoveDown(5, 1); return (& $done "down") }
+        }
+        return $null
+      }
+      if ($ctrl -and $vk -eq 0x53) { [void]$win.Presentation.Save(); return (& $done "saved $($win.Presentation.Name)") }
+      return $null
+    } catch {
+      # Office rejects calls while it is busy (a cell in edit mode, a dialog): retry briefly.
+      if ($attempt -eq 2) { return @{ ok = $false; code = "APP_BUSY"; error = "APP_BUSY: the Office app did not accept the input ($($_.Exception.Message)); a dialog may be open in it" } }
+      Start-Sleep -Milliseconds 250
+    }
+  }
+  return $null
+}
+
+# File Explorer in the background, through the Shell's own window object (the target window only):
+# Ctrl+Shift+N makes "New folder", and typing right after it names it, as in Explorer; F2 then typing
+# renames the selected item; Enter accepts. Returns $null when this doesn't apply.
+$script:explorerRename = $null
+function Invoke-ExplorerInput([string]$kind, $mods, [uint16]$vk, [string]$text) {
+  $th = [IntPtr][long]$script:lastTargetHwnd
+  if ($th -eq [IntPtr]::Zero) { return $null }
+  $root = [UniversalNativeInput]::RootOf($th)
+  if ([UniversalNativeInput]::GetClassNameSafe($root) -ne "CabinetWClass") { return $null }
+  $pending = $script:explorerRename
+  if ($pending -and ($pending.win -ne [long]$root -or ([DateTime]::UtcNow - $pending.at).TotalSeconds -gt 60)) { $pending = $null; $script:explorerRename = $null }
+  if ($kind -eq "type" -and -not $pending) {
+    # Made with a click (New > Folder, New > Text Document): Explorer waits in rename mode for its
+    # name. Take the item of that kind just created in this window's folder.
+    try {
+      foreach ($w in @((New-Object -ComObject Shell.Application).Windows())) {
+        if ($null -eq $w -or [long]$w.HWND -ne [long]$root) { continue }
+        $dir = [string]$w.Document.Folder.Self.Path
+        if (-not (Test-Path -LiteralPath $dir -PathType Container)) { break }
+        $fresh = Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue |
+          Where-Object { $_.Name -match '^New (folder|.+)( \(\d+\))?' -and $_.CreationTimeUtc -gt [DateTime]::UtcNow.AddSeconds(-30) } |
+          Sort-Object CreationTimeUtc -Descending | Select-Object -First 1
+        if ($fresh) { $pending = @{ win = [long]$root; path = $fresh.FullName; at = [DateTime]::UtcNow }; $script:explorerRename = $pending }
+        break
+      }
+    } catch {}
+  }
+  if ($kind -eq "type") {
+    if (-not $pending) { return $null }
+    $name = $text.Trim()
+    if (-not $name -or $name -match '[\\/:*?"<>|]') { return @{ ok = $false; code = "BAD_NAME"; error = "BAD_NAME: '$text' is not a valid file name" } }
+    # Explorer selects only the base name of a file for renaming: typed text keeps the extension.
+    $oldExt = [IO.Path]::GetExtension([string]$pending.path)
+    if ($oldExt -and (Test-Path -LiteralPath $pending.path -PathType Leaf) -and -not [IO.Path]::GetExtension($name)) { $name = $name + $oldExt }
+    $dest = Join-Path ([IO.Path]::GetDirectoryName([string]$pending.path)) $name
+    if ((Test-Path -LiteralPath $dest) -and $dest -ne $pending.path) { return @{ ok = $false; code = "NAME_TAKEN"; error = "NAME_TAKEN: '$name' already exists in this folder" } }
+    try { Rename-Item -LiteralPath $pending.path -NewName $name -ErrorAction Stop } catch { return @{ ok = $false; code = "RENAME_FAILED"; error = "RENAME_FAILED: $($_.Exception.Message)" } }
+    $script:explorerRename = @{ win = $pending.win; path = $dest; at = [DateTime]::UtcNow }
+    return @{ ok = $true; mode = "shell"; did = "named it '$name'" }
+  }
+  $m = @($mods | ForEach-Object { [uint16]$_ })
+  $shellWin = $null
+  try { foreach ($w in @((New-Object -ComObject Shell.Application).Windows())) { if ($null -ne $w -and [long]$w.HWND -eq [long]$root) { $shellWin = $w } } } catch {}
+  if ($null -eq $shellWin) { return $null }
+  if ($vk -eq 0x4E -and $m.Count -eq 2 -and ($m -contains 0x11) -and ($m -contains 0x10)) {
+    $dir = [string]$shellWin.Document.Folder.Self.Path
+    if (-not (Test-Path -LiteralPath $dir -PathType Container)) { return $null }
+    $name = "New folder"; $i = 2
+    while (Test-Path -LiteralPath (Join-Path $dir $name)) { $name = "New folder ($i)"; $i++ }
+    $path = Join-Path $dir $name
+    try { New-Item -ItemType Directory -Path $path -ErrorAction Stop | Out-Null } catch { return @{ ok = $false; code = "CREATE_FAILED"; error = "CREATE_FAILED: $($_.Exception.Message)" } }
+    $script:explorerRename = @{ win = [long]$root; path = $path; at = [DateTime]::UtcNow }
+    return @{ ok = $true; mode = "shell"; did = "created '$name' (type a name now to rename it)" }
+  }
+  if ($vk -eq 0x71 -and $m.Count -eq 0) {
+    $sel = @($shellWin.Document.SelectedItems())
+    if ($sel.Count -ne 1) { return @{ ok = $false; code = "NO_SELECTION"; error = "NO_SELECTION: select exactly one item (click it) before F2" } }
+    $script:explorerRename = @{ win = [long]$root; path = [string]$sel[0].Path; at = [DateTime]::UtcNow }
+    return @{ ok = $true; mode = "shell"; did = "renaming '$($sel[0].Name)' (type the new name)" }
+  }
+  if ($vk -eq 0x0D -and $m.Count -eq 0 -and $pending) { $script:explorerRename = $null; return @{ ok = $true; mode = "shell"; did = "accepted" } }
+  return $null
+}
+
+# Fill or click (select) one cell of the workbook in the TARGET Excel window, and read it back from
+# the workbook. $null when the target is not an Excel window.
+function Invoke-ExcelCell([string]$addr, [string]$purpose, [string]$text) {
+  $th = [IntPtr][long]$script:lastTargetHwnd
+  if ($th -eq [IntPtr]::Zero) { return $null }
+  $root = [UniversalNativeInput]::RootOf($th)
+  if ([UniversalNativeInput]::GetClassNameSafe($root) -ne "XLMAIN") { return $null }
+  Initialize-OfficeOM
+  $win = $null
+  try { $win = [AgateOfficeOM]::WindowObject($root, "EXCEL7") } catch {}
+  if ($null -eq $win) { return $null }
+  $a = $addr.ToUpperInvariant().Replace('$', '')
+  for ($attempt = 0; $attempt -lt 3; $attempt++) {
+    try {
+      $cell = $win.ActiveSheet.Range($a)
+      if ($purpose -eq "fill") {
+        if ($text.StartsWith("=")) { $cell.Formula = $text } else { $cell.Value2 = $text }
+        $back = if ($text.StartsWith("=")) { [string]$cell.Formula } else { [string]$cell.Text }
+        $shown = [string]$cell.Text
+        if ($back -ne $text -and $shown -ne $text) {
+          return @{ ok = $false; code = "NOT_SET"; error = "NOT_SET: $a holds '$back' after writing '$text'"; target = $a }
+        }
+        # The filled cell becomes the active one, as after typing in it: Enter/Tab then move on from it.
+        try { [void]$cell.Select() } catch {}
+        return @{ ok = $true; verdict = "confirmed"; mode = "office-automation"; target = $a; role = "Cell"; value = $shown; note = "$a now shows '$shown'" }
+      }
+      [void]$cell.Select()
+      return @{ ok = $true; verdict = "confirmed"; mode = "office-automation"; target = $a; role = "Cell"; value = [string]$cell.Text }
+    } catch {
+      if ($attempt -eq 2) { return @{ ok = $false; code = "APP_BUSY"; error = "APP_BUSY: Excel did not accept the change ($($_.Exception.Message)); a cell may be in edit mode or a dialog open"; target = $a } }
+      Start-Sleep -Milliseconds 250
+    }
+  }
+  return $null
+}
+
+# Office first, then File Explorer.
+function Invoke-AppInput([string]$kind, $mods, [uint16]$vk, [string]$text) {
+  # Only the result object: a COM call whose return value slipped into the output must not turn
+  # the result into an array (the caller sets .key on it).
+  $r = @(Invoke-OfficeInput $kind $mods $vk $text) | Where-Object { $_ -is [hashtable] } | Select-Object -Last 1
+  if ($null -eq $r) { $r = @(Invoke-ExplorerInput $kind $mods $vk $text) | Where-Object { $_ -is [hashtable] } | Select-Object -Last 1 }
+  return $r
+}
+
+# The agent's target window is the one the user has in front (keys can go to it directly).
+function Test-TargetInFront {
+  $th = [IntPtr][long]$script:lastTargetHwnd
+  if ($th -eq [IntPtr]::Zero) { return $false }
+  return ([UniversalNativeInput]::RootOf([UniversalNativeInput]::GetForegroundWindow()) -eq [UniversalNativeInput]::RootOf($th))
+}
+
 function Use-TargetKeyboard([string]$delivery, [scriptblock]$action) {
   # Keyboard input goes to the agent's target window (last snapshot/focus/launch), never to
   # whatever app the user happens to be typing in. Already in front -> send directly.
@@ -2834,6 +3084,9 @@ function Start-AppInBackground([string]$app, [string]$title, [bool]$allowLaunch 
   if (-not $allowLaunch) { return @{ hwnd = 0; launched = $false; title = $needle } }
   $prevFg = [UniversalNativeInput]::GetForegroundWindow()
   $quotedFile = if ($file) { '"' + $file + '"' } else { "" }
+  # The windows there before the launch: a window that appears after it is the one we opened.
+  $winsBefore = @{}
+  foreach ($w in [UniversalNativeInput]::ListWindows()) { $winsBefore[[long]$w.hwnd] = $true }
   if ([string]$pair[0] -eq "explorer.exe") {
     # A bare explorer.exe from a background process only pokes the shell and opens nothing;
     # with a folder it opens a real window. Minimized, so it can't take the user's focus.
@@ -2854,16 +3107,50 @@ function Start-AppInBackground([string]$app, [string]$title, [bool]$allowLaunch 
       $full = if ([System.IO.Path]::IsPathRooted($exe)) { $exe } else { $c = Get-Command $exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1; if ($c) { $c.Source } else { "" } }
       if ($full -and $full -notmatch '\.(lnk|url|bat|cmd)$') { $launchedPid = [UniversalNativeInput]::LaunchQuiet($full, $quotedFile) }
       if ($launchedPid -eq 0) {
-        $launchedPid = if ($file) { (Start-Process -FilePath $exe -ArgumentList $quotedFile -PassThru).Id } else { (Start-Process -FilePath $exe -PassThru).Id }
+        try {
+          $launchedPid = if ($file) { (Start-Process -FilePath $exe -ArgumentList $quotedFile -PassThru -ErrorAction Stop).Id } else { (Start-Process -FilePath $exe -PassThru -ErrorAction Stop).Id }
+        } catch {
+          # Not installed (or not on this PC under that name): say so plainly, so the agent can use
+          # another app (a .wav or .mp4 opens in Media Player) instead of retrying the same launch.
+          return @{ hwnd = 0; launched = $false; title = $needle; code = "NOT_INSTALLED"; error = "NOT_INSTALLED: '$app' is not installed on this PC (no program '$exe'). Use another app for this, e.g. open the file with its default app (desktop.launch with only file)." }
+        }
       }
     }
   }
   $tStarted = $tsw.ElapsedMilliseconds
+  $script:launchDialogTitle = ""
   $deadline = [DateTime]::UtcNow.AddMilliseconds(8000)
+  $otherAfter = [DateTime]::UtcNow.AddMilliseconds(3000)
+  # A file opened by an app that titles its window by itself, not the file (Media Player, Photos),
+  # or by the file's default app (no app named): after 2.5 s, take the NEW window that has the
+  # app's name (default app: the new window), never one that was open before the launch.
+  $newAfter = [DateTime]::UtcNow.AddMilliseconds(2500)
+  $appTitle = if ($file -and -not $title) { [string]$pair[1] } else { "" }
+  $anyNew = [bool]($file -and -not $title -and -not [string]$pair[0])
   while ([DateTime]::UtcNow -lt $deadline) {
     $h = [UniversalNativeInput]::FindWindowByTitle($needle, $expectedProc)
     if ($h -ne [IntPtr]::Zero) { break }
+    if (($appTitle -or $anyNew) -and [DateTime]::UtcNow -gt $newAfter) {
+      foreach ($w in [UniversalNativeInput]::ListWindows()) {
+        if ($winsBefore.ContainsKey([long]$w.hwnd)) { continue }
+        if ($anyNew -or ([string]$w.title).IndexOf($appTitle, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $h = [IntPtr][long]$w.hwnd; $needle = [string]$w.title; break }
+      }
+      if ($h -ne [IntPtr]::Zero) { break }
+    }
+    # After 3 s, a window of the new process that isn't the one we expect is a dialog it opened first.
+    if ($launchedPid -and [DateTime]::UtcNow -gt $otherAfter -and @([UniversalNativeInput]::ListWindows() | Where-Object { [uint32][UniversalNativeInput]::PidOf([IntPtr][long]$_.hwnd) -eq [uint32]$launchedPid }).Count -gt 0) { break }
     Start-Sleep -Milliseconds 50
+  }
+  if ($h -eq [IntPtr]::Zero -and $launchedPid) {
+    # The new process shows something else first (VLC's first-run privacy dialog, a license or
+    # "recover files" prompt): attach to that window so the agent can see it and deal with it.
+    foreach ($w in [UniversalNativeInput]::ListWindows()) {
+      if ([uint32][UniversalNativeInput]::PidOf([IntPtr][long]$w.hwnd) -eq [uint32]$launchedPid) {
+        $h = [IntPtr][long]$w.hwnd
+        $script:launchDialogTitle = [string]$w.title
+        break
+      }
+    }
   }
   if ($h -eq [IntPtr]::Zero) {
     # No window we recognise yet, but the app may still pop up in front: guard the user's window.
@@ -2879,6 +3166,7 @@ function Start-AppInBackground([string]$app, [string]$title, [bool]$allowLaunch 
   [UniversalDesktopOverlay]::SetTarget([long]$h)
   $tFound = $tsw.ElapsedMilliseconds
   $r = @{ hwnd = [long]$h; launched = $true; title = $needle }
+  if ($script:launchDialogTitle) { $r.dialog = $script:launchDialogTitle; $r.note = "The app opened a window titled '$($script:launchDialogTitle)' first (a first-run, license or recovery prompt): it is the target now; answer it to get to the app." }
   # New apps activate themselves a moment after their window appears (UWP apps from a different
   # process than their frame). Hand the foreground back right away if it already happened, then let
   # the background guard keep watching for 2 s instead of blocking the agent here.
@@ -3008,6 +3296,8 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
         if ($preview.Length -gt 24) { $preview = $preview.Substring(0, 24) + "..." }
         [UniversalDesktopOverlay]::Show("Typing $preview")
         $kDelivery = if ($req.delivery) { [string]$req.delivery } else { "auto" }
+        $office = if ($kDelivery -ne "foreground" -and -not (Test-TargetInFront)) { Invoke-AppInput "type" @() 0 ([string]$req.text) } else { $null }
+        if ($office) { $res = $office; break }
         $res = Use-TargetKeyboard $kDelivery {
           [UniversalNativeInput]::TypeUnicode([string]$req.text)
           $qs = Get-QuickWindowState
@@ -3044,6 +3334,7 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
         if ($req.modifiers) { $mods = @($req.modifiers | ForEach-Object { [uint16]$_ }) }
         $kDelivery = if ($req.delivery) { [string]$req.delivery } else { "auto" }
         $posted = if ($kDelivery -ne "foreground") { Send-PostedKey $mods ([uint16]$req.vk) } else { $null }
+        if (-not $posted -and $kDelivery -ne "foreground" -and -not (Test-TargetInFront)) { $posted = Invoke-AppInput "key" $mods ([uint16]$req.vk) "" }
         if ($posted) { $posted.key = $req.key; $res = $posted }
         else { $res = Use-TargetKeyboard $kDelivery {
           Restore-FillFocus
@@ -3485,14 +3776,22 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
         $batchResults = @()
         $failedStep = $null
         $stepIndex = 0
+        $script:prevBatchClick = ""
         foreach ($step in @($req.steps)) {
           $stepIndex += 1
           $sop = [string]$step.op
           $sres = $null
           $stepSw = [System.Diagnostics.Stopwatch]::StartNew()
+          # One step's exception is that step's failure (the batch stops there and reports what ran),
+          # never a lost batch whose finished steps are unknown.
+          try {
           if ([AgatePresence]::StopActive()) {
             $sres = @{ ok = $false; code = "STOPPED_BY_USER"; error = $script:stoppedError }
           } elseif ($sop -eq "clickRef") {
+            # The same control clicked again in one batch ("next month" x3, "+" x5): let the app's
+            # animation settle first, or the repeat lands mid-transition and is dropped.
+            if ($script:prevBatchClick -eq [string]$step.ref) { Start-Sleep -Milliseconds 350 }
+            $script:prevBatchClick = [string]$step.ref
             $sres = Invoke-TargetAction ([string]$step.ref) ([string]$step.app) "click" "" $delivery $true
           } elseif ($sop -eq "fillRef") {
             [UniversalDesktopOverlay]::Show("Typing")
@@ -3521,12 +3820,12 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
             [UniversalDesktopOverlay]::Show("Opening $lNeedle")
             $lHwnd = 0
             $lLaunched = $false
-            $lCode = ""; $lErr = ""
+            $lCode = ""; $lErr = ""; $lNote = ""
             if ($delivery -ne "foreground") {
               # Same as the launch command: open (or find) it in the background, keep the user's focus.
               $movesFocus = $false
               $lBg = Start-AppInBackground $lTarget ([string]$step.title) $true ([string]$step.file)
-              $lHwnd = [long]$lBg.hwnd; $lLaunched = [bool]$lBg.launched; $lCode = [string]$lBg.code; $lErr = [string]$lBg.error
+              $lHwnd = [long]$lBg.hwnd; $lLaunched = [bool]$lBg.launched; $lCode = [string]$lBg.code; $lErr = [string]$lBg.error; $lNote = [string]$lBg.note; $lWin = if ($lBg.dialog) { [string]$lBg.dialog } else { [string]$lBg.title }
             } else { $lHwnd = [UniversalNativeInput]::FocusWindow($lNeedle, $lProc) }
             if ($lHwnd -eq 0 -and $delivery -eq "foreground") {
               Start-Process -FilePath $lPair[0]
@@ -3545,6 +3844,8 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
             } else {
               [UniversalDesktopOverlay]::ShowAtWindow($lHwnd, "Opened $lNeedle")
               $sres = @{ ok = $true; hwnd = $lHwnd; app = $lTarget; launched = $lLaunched }
+              if ($lNote) { $sres.note = $lNote }
+              if ($lWin) { $sres.window = $lWin }
             }
           } elseif ($sop -eq "focus") {
             $movesFocus = $true
@@ -3569,13 +3870,16 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
             $kMods = @()
             if ($step.modifiers) { $kMods = @($step.modifiers | ForEach-Object { [uint16]$_ }) }
             $sres = if ($delivery -ne "foreground") { Send-PostedKey $kMods ([uint16]$step.vk) } else { $null }
+            if (-not $sres -and $delivery -ne "foreground" -and -not (Test-TargetInFront)) { $sres = Invoke-AppInput "key" $kMods ([uint16]$step.vk) "" }
+            if ($sres -and $sres -isnot [hashtable]) { $sres = @($sres) | Where-Object { $_ -is [hashtable] } | Select-Object -Last 1 }
             if ($sres) { $sres.key = $step.key }
             else { $sres = Use-TargetKeyboard $delivery { Restore-FillFocus; [UniversalNativeInput]::KeyChord([uint16[]]$kMods, [uint16]$step.vk); @{ ok = $true; key = $step.key; mode = "sendinput" } } }
           } elseif ($sop -eq "type") {
             $tp = [string]$step.text
             $tpShort = if ($tp.Length -gt 24) { $tp.Substring(0, 24) + "..." } else { $tp }
             [UniversalDesktopOverlay]::Show("Typing $tpShort")
-            $sres = Use-TargetKeyboard $delivery { [UniversalNativeInput]::TypeUnicode($tp); @{ ok = $true; typed = $tp.Length; mode = "sendinput" } }
+            $sres = if ($delivery -ne "foreground" -and -not (Test-TargetInFront)) { Invoke-AppInput "type" @() 0 $tp } else { $null }
+            if (-not $sres) { $sres = Use-TargetKeyboard $delivery { [UniversalNativeInput]::TypeUnicode($tp); @{ ok = $true; typed = $tp.Length; mode = "sendinput" } } }
           } elseif ($sop -eq "paste") {
             [UniversalDesktopOverlay]::Show("Pasting text")
             $hadText = $false; $prevText = ""
@@ -3621,6 +3925,11 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
           } else {
             $sres = @{ ok = $false; error = "Unsupported batch op: $sop" }
           }
+          } catch {
+            $sres = @{ ok = $false; code = "STEP_ERROR"; error = "STEP_ERROR: $($_.Exception.Message)" }
+          }
+          # A value some call let slip into the output beside the result: keep only the result.
+          if ($sres -isnot [hashtable]) { $sres = @($sres) | Where-Object { $_ -is [hashtable] } | Select-Object -Last 1; if ($null -eq $sres) { $sres = @{ ok = $false; code = "NO_RESULT"; error = "NO_RESULT: the step returned no result" } } }
           if ($sres.ok -and ($sop -eq "launch" -or $sop -eq "focus") -and $sres.hwnd) { $script:lastTargetHwnd = [long][UniversalNativeInput]::RootOf([IntPtr][long]$sres.hwnd); [UniversalDesktopOverlay]::SetTarget($script:lastTargetHwnd) }
           $sres.step = $stepIndex
           $sres.ms = [int]$stepSw.ElapsedMilliseconds

@@ -145,7 +145,8 @@ test("Agate MCP handler exposes browser_* and desktop_* tools and routes calls o
 
     const listed = await mcp.handleRpc({ jsonrpc: "2.0", id: 2, method: "tools/list" });
     assert.equal(listed.result.tools.length, AGATE_BROWSER_MCP_TOOLS.length);
-    assert.equal(listed.result.tools.length, 18);
+    assert.equal(listed.result.tools.length, 19);
+    assert.ok(listed.result.tools.some((t) => t.name === "browser_find"));
     assert.ok(listed.result.tools.every((t) => t.name.startsWith("browser_")));
     assert.ok(listed.result.tools.some((t) => t.name === "browser_upload"));
     assert.ok(listed.result.tools.some((t) => t.name === "browser_read_batch"));

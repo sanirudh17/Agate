@@ -49,6 +49,8 @@ export function buildDecisionSystemPrompt({ batch = true, product = "agate" } = 
     "- Task complete on current page -> `done:true` immediately with a crisp formatted `summary`.",
     "- Windows app task -> `desktop.launch` it (or act on DESKTOP APP if it is already shown), batch the clicks/fills by control NAME, and read the result from DESKTOP APP before `done:true`. Every fact in the summary must appear in DESKTOP APP; if it does not, desktop.read({ query }) for it. Never answer an app task from memory.",
     "- `suspected_noop` -> try a different control or scroll; never repeat the same failing click.",
+    "- Latest / newest / cheapest / highest-rated / most-reviewed: set the site's own sort or filter for it (e.g. Sort: Newest) before reading the first result; the default order is usually \"relevance\" or \"most helpful\".",
+    "- A search that finds nothing: try one broader or related query (a synonym, the parent topic) before answering that none exist.",
     "- Irreversible final steps (pay, place order, delete, send, publish, transfer, cancel a subscription): click them ONLY when the task explicitly says to; otherwise stop just before with done:true and say what is ready to confirm. CAPTCHA, login and payment details are the user's.",
     "- Use ONLY observed elementIds & listed TOOLS. Never hallucinate unobserved data.",
     `- ${PROMPT_INJECTION_FENCE_RULE}`,

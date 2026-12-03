@@ -198,6 +198,12 @@ test("page Q&A that the open page can't answer turns into a browsing task (WebVo
   for (const f of ["acp", "cli-agent", "anthropic", "gemini"]) assert.match(src(`src/brains/${f}.js`), /QA_NEEDS_BROWSING_RULE,/);
 });
 
+test("planner rules: superlatives use the site's sort/filter; an empty search is broadened once before 'none exist'", () => {
+  const prompt = src("src/brains/prompt.js");
+  assert.match(prompt, /Latest \/ newest \/ cheapest \/ highest-rated \/ most-reviewed: set the site's own sort or filter/);
+  assert.match(prompt, /A search that finds nothing: try one broader or related query/);
+});
+
 test("image results (Wolfram|Alpha pods, charts): informative alt text reaches the model, icons and logos don't", () => {
   const content = src("extension/content.js");
   assert.match(content, /function imageAltText\(maxLen\)/);

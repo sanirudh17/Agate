@@ -56,6 +56,7 @@ const PROTOCOL_VERSION = "2024-11-05";
 export const AGATE_MCP_INSTRUCTIONS = [
   "Agate drives the user's real, logged-in browser (browser only, never the desktop). Pick the one obvious tool and call it; don't plan or re-check.",
   "- Read a page: browser_open({ url, read: true }). Several pages: browser_read_batch({ urls }).",
+  "- One fact on a long page (a review, a row, a section): browser_find({ text }) instead of reading or scrolling it all.",
   "- Act: browser_click / browser_type by visible label (target); no snapshot needed first.",
   "- Forms or 2+ steps: ONE browser_batch; add read:true when you need the result. Files: browser_upload({ filePath }). Fill every required field from the user's data; never invent values.",
   "- Wait for something: browser_wait({ text|selector|urlContains }), never sleep.",
@@ -426,6 +427,12 @@ export const AGATE_MCP_TOOLS = [
   },
   { name: "browser_press", description: "Press a key (Enter, Escape, Tab, ArrowDown...).", inputSchema: { type: "object", properties: { key: { type: "string" }, tabId: TAB, browser: BROWSER_PROP }, required: ["key"] } },
   {
+    name: "browser_find",
+    description:
+      "Search the whole page (below the view too) for words: each match with the text around it, and the page scrolled to the first. Faster than scrolling and reading for anything far down a long page.",
+    inputSchema: { type: "object", properties: { text: { type: "string" }, tabId: TAB, browser: BROWSER_PROP }, required: ["text"] },
+  },
+  {
     name: "browser_scroll",
     description: "Scroll the page by pixels (dy positive = down).",
     inputSchema: { type: "object", properties: { dy: { type: "number" }, dx: { type: "number" }, tabId: TAB, browser: BROWSER_PROP } },
@@ -768,6 +775,26 @@ export function createAgateMcpHandler({
     }
     if (name === "browser_press") {
       const res = await driver.domPress(String(args.key || "Enter"));
+      return { content: [{ type: "text", text: JSON.stringify(res) }] };
+    }
+    if (name === "browser_find") {
+      const q = String(args.text || "").trim();
+      if (!q) return { isError: true, content: [{ type: "text", text: JSON.stringify({ ok: false, error: "browser_find needs text" }) }] };
+      const res = await driver.evaluate(`(() => {
+        const q = ${JSON.stringify(q.toLowerCase())};
+        const blocks = document.querySelectorAll("p, li, td, th, dd, dt, h1, h2, h3, h4, h5, h6, blockquote, figcaption, label, button, a, span, div");
+        const matches = []; let total = 0; let first = null;
+        for (const el of blocks) {
+          if (el.children.length && el.querySelector("p, li, td, div")) continue;
+          const t = (el.innerText || "").replace(/\\s+/g, " ").trim();
+          const at = t.toLowerCase().indexOf(q);
+          if (at < 0) continue;
+          total++;
+          if (matches.length < 5) { matches.push(t.slice(Math.max(0, at - 220), at + q.length + 380)); first = first || el; }
+        }
+        if (first) first.scrollIntoView({ block: "center" });
+        return { ok: true, total, matches };
+      })()`);
       return { content: [{ type: "text", text: JSON.stringify(res) }] };
     }
     if (name === "browser_scroll") {
@@ -1182,6 +1209,10 @@ export function createAgateMcpHandler({
     if (name === "browser_press") {
       const res = await relayCaller("page.press", { key: String(args.key || "Enter"), tabId: args.tabId }, relayOpts);
       return { content: [{ type: "text", text: JSON.stringify(res) }] };
+    }
+    if (name === "browser_find") {
+      const res = await relayCaller("page.find", { text: String(args.text || ""), tabId: args.tabId }, relayOpts);
+      return { ...(res?.ok === false ? { isError: true } : {}), content: [{ type: "text", text: JSON.stringify(res) }] };
     }
     if (name === "browser_scroll") {
       const res = await relayCaller(

@@ -77,7 +77,8 @@ export function formatBrowserSnapshot(perception, { interactiveOnly = true, incl
       parts.push(`type=${el.type}`);
     }
     if (el.value !== null && el.value !== undefined && el.value !== "") {
-      parts.push(`value=${quote(el.value, 60)}`);
+      // A document body's text is the content itself (a letter in Word): keep it, not just a peek.
+      parts.push(`value=${quote(el.value, /^document$/i.test(String(el.role || "")) ? 2500 : 60)}`);
     } else if (role === "textbox" || role === "searchbox") {
       parts.push('value=""');
     }
@@ -138,7 +139,8 @@ export function formatDesktopSnapshot(snapshot) {
     parts.push(`[${el.ref}]`);
     if (el.automationId) parts.push(`id=${quote(el.automationId, 40)}`);
     if (el.value !== null && el.value !== undefined && el.value !== "") {
-      parts.push(`value=${quote(el.value, 60)}`);
+      // A document body's text is the content itself (a letter in Word): keep it, not just a peek.
+      parts.push(`value=${quote(el.value, /^document$/i.test(String(el.role || "")) ? 2500 : 60)}`);
     }
     if (el.enabled === false) parts.push("disabled");
     // Patterns and rects are for --json consumers; in text they only cost the agent tokens.

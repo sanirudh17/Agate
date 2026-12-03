@@ -192,3 +192,78 @@ test("a fill whose Enter a store app refuses in the background counts as done, w
   assert.equal(out.results[0].ok, true);
   assert.match(out.results[0].verdict, /Enter could not be pressed in the background/);
 });
+
+test("Office and File Explorer take typing/keys in the background through their own automation, on the target window only", () => {
+  const ps = readFileSync(new URL("../src/os/win32-uia-worker.ps1", import.meta.url), "utf8");
+  assert.match(ps, /function Invoke-OfficeInput\(/);
+  assert.match(ps, /\$win = \[AgateOfficeOM\]::WindowObject\(\$root, \$pane\)/);
+  assert.match(ps, /if \(\$ctrl -and \$vk -eq 0x53\) \{ \[void\]\$win\.Parent\.Save\(\)/);
+  assert.match(ps, /function Invoke-ExplorerInput\(/);
+  assert.match(ps, /\$script:explorerRename = @\{ win = \[long\]\$root; path = \$path; at = \[DateTime\]::UtcNow \}/);
+  // Only when the target is not in front (then real keys go to it) and never for foreground delivery.
+  assert.equal((ps.match(/-not \(Test-TargetInFront\)\) \{ (?:\$sres = |\$posted = )?Invoke-AppInput/g) || []).length, 4);
+  // The Office object library compiles on first use, not at every worker start.
+  assert.match(ps, /function Initialize-OfficeOM \{/);
+});
+
+test("a launched app's own first dialog becomes the target and the model is told; documents show their text", () => {
+  const ps = readFileSync(new URL("../src/os/win32-uia-worker.ps1", import.meta.url), "utf8");
+  assert.match(ps, /\$script:launchDialogTitle = \[string\]\$w\.title/);
+  assert.match(ps, /if \(\$lNote\) \{ \$sres\.note = \$lNote \}/);
+  assert.match(ps, /if \(\$role -eq "Document" -and -not \$c\.IsOffscreen\)/);
+  const desk = readFileSync(new URL("../src/os/panel-desktop.js", import.meta.url), "utf8");
+  assert.match(desk, /else if \(r\?\.note \|\| r\?\.reResolved \|\| r\?\.did\) perAction\[idx\] = \{ ok: true, verdict: `confirmed: \$\{r\.note \|\| r\.reResolved \|\| r\.did\}` \};/);
+  // Excel cells are written and read back through Excel, not its accessibility layer (which
+  // reports a value it never stored).
+  const ps2 = readFileSync(new URL("../src/os/win32-uia-worker.ps1", import.meta.url), "utf8");
+  assert.match(ps2, /function Invoke-ExcelCell\(/);
+  assert.match(ps2, /if \(\$target -match '\^\\\$\?\[A-Za-z\]\{1,3\}\\\$\?\\d\{1,7\}\$' -and \$delivery -ne "foreground"\)/);
+  const snap = readFileSync(new URL("../src/browser/snapshot.js", import.meta.url), "utf8");
+  assert.match(snap, /\/\^document\$\/i\.test\(String\(el\.role \|\| ""\)\) \? 2500 : 60/);
+});
+
+test("a worker batch that breaks without reporting its steps never reads as confirmed", async () => {
+  const worker = {
+    async call(op) {
+      if (op === "batch") throw new Error("The property 'key' cannot be found on this object.");
+      if (op === "snapshot") return { ok: true, windowTitle: "budget - Excel", totalCount: 30, elements: [{ ref: "@d1", role: "Edit", name: "Formula Bar" }] };
+      return { ok: true };
+    },
+  };
+  const out = await runDesktopActions(worker, [{ tool: "desktop.fill", args: { target: "A6", text: "Total", submit: true } }, { tool: "desktop.key", args: { key: "Ctrl+S" } }], { app: "budget" });
+  assert.equal(out.ok, false);
+  assert.equal(out.results[0].ok, false);
+  assert.equal(out.results[1].ok, false);
+  assert.match(out.results[1].error, /property 'key'/);
+  // In the worker, a value a COM call lets slip into a step's output is dropped, not the batch.
+  const ps = readFileSync(new URL("../src/os/win32-uia-worker.ps1", import.meta.url), "utf8");
+  assert.match(ps, /if \(\$sres -isnot \[hashtable\]\) \{ \$sres = @\(\$sres\) \| Where-Object \{ \$_ -is \[hashtable\] \} \| Select-Object -Last 1;/);
+});
+
+test("a file that opens in a window titled by its app (Media Player) is followed by that title", async () => {
+  const worker = {
+    async call(op) {
+      if (op === "batch") return { ok: true, results: [{ ok: true, hwnd: 7, app: "Media Player", launched: true, window: "Media Player" }, { ok: true, windowTitle: "Media Player", totalCount: 40, elements: [{ ref: "@d1", role: "Button", name: "Play" }] }] };
+      return { ok: true, windowTitle: "Media Player", totalCount: 40, elements: [{ ref: "@d1", role: "Button", name: "Play" }] };
+    },
+  };
+  const out = await runDesktopActions(worker, [{ tool: "desktop.launch", args: { app: "Media Player", file: "C:/x/tone.wav" } }], { app: "" });
+  assert.equal(out.app, "Media Player");
+  // A document window that carries the file's name keeps it ("budget - Excel" for budget.xlsx).
+  const w2 = { async call(op) { if (op === "batch") return { ok: true, results: [{ ok: true, hwnd: 8, window: "budget" }, { ok: true, totalCount: 40, elements: [] }] }; return { ok: true, totalCount: 40, elements: [] }; } };
+  const out2 = await runDesktopActions(w2, [{ tool: "desktop.launch", args: { app: "Excel", file: "C:/x/budget.xlsx" } }], { app: "" });
+  assert.equal(out2.app, "budget");
+});
+
+test("Explorer names a folder made by a click (New > Folder) when typed in the background; files keep their extension", () => {
+  const ps = readFileSync(new URL("../src/os/win32-uia-worker.ps1", import.meta.url), "utf8");
+  assert.ok(ps.includes("$_.CreationTimeUtc -gt [DateTime]::UtcNow.AddSeconds(-30)"));
+  assert.ok(ps.includes("{ $name = $name + $oldExt }"));
+});
+
+test("a batch step that throws is that step's failure; Windows PowerShell 5.1-safe path calls", () => {
+  const ps = readFileSync(new URL("../src/os/win32-uia-worker.ps1", import.meta.url), "utf8");
+  assert.ok(ps.includes('$sres = @{ ok = $false; code = "STEP_ERROR"; error = "STEP_ERROR: $($_.Exception.Message)" }'));
+  // Split-Path -LiteralPath ... -Parent has no parameter set in PowerShell 5.1.
+  assert.doesNotMatch(ps, /Split-Path -LiteralPath [^\r\n]*-Parent/);
+});

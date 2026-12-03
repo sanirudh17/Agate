@@ -3226,7 +3226,7 @@ async function handleRelayCommand(command, args = {}) {
     return { ok: false, error: "Too many navigations in one batch", results: done, navigations, tabId };
   }
 
-  const domTools = new Set(["page.click", "page.type", "page.select", "page.upload", "page.dismissCookies", "page.press", "page.scroll", "page.clickAt", "page.typeAt"]);
+  const domTools = new Set(["page.click", "page.type", "page.select", "page.upload", "page.dismissCookies", "page.press", "page.scroll", "page.find", "page.clickAt", "page.typeAt"]);
   if (domTools.has(command)) {
     if (args.showVisuals !== false) bumpRelayOverlay(tabId, args.agent);
     const cleanArgs = { ...args, fast: true };

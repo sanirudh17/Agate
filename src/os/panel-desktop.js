@@ -12,10 +12,11 @@ import { parseKeyChord } from "./computer-use.js";
 
 export const DESKTOP_TOOLS_DOC = [
   "- WINDOWS APPS (desktop.*): only for installed Windows apps (Calculator, Notepad, File Explorer, Settings, Paint, Word…), never for websites. They run in the background without taking the user's screen.",
-  '- desktop.launch({ app, file? }): Open or attach to an app ("calc", "notepad", "File Explorer"). Its controls come back in DESKTOP APP. file: a full path to open in it (a document in "Excel"/"Word", a folder in "File Explorer"); that file\'s window becomes the target.',
+  '- desktop.launch({ app, file? }): Open or attach to an app ("calc", "notepad", "File Explorer"). Its controls come back in DESKTOP APP. file: a full path to open in it (a document in "Excel"/"Word", a folder in "File Explorer"); that file\'s window becomes the target. Only file (no app): it opens in its default app. NOT_INSTALLED: that app is not on this PC; use another one.',
   '- desktop.click({ target }): Click a control by its name ("Seven", "Save") or @dN ref from DESKTOP APP.',
   '- desktop.fill({ target, text, submit?: false }): Put text into an edit box (name or @dN); submit:true presses Enter (not in store apps: there, fill and then click the suggestion or button).',
   '- desktop.key({ key }): Key or chord ("Enter", "Escape", "Ctrl+S").  desktop.type({ text }): Type at the focused control. Store apps (Calculator, Settings) refuse background keys: use desktop.click / desktop.fill by name there.',
+  '- Office in the background: Excel: desktop.fill a cell by its name ("B6", text "=SUM(B2:B5)") or click it, then desktop.type/key (Enter, Tab, arrows) work; Word: desktop.key Ctrl+End then desktop.type text and Enter add text at the cursor. desktop.key Ctrl+S saves in Excel, Word and PowerPoint.',
   '- desktop.scroll({ to }): Bring a control or text into view by name ("About", "Windows specifications"), or "end" / "top". Use it for anything below the visible part of a page; clicking a Pane does not scroll.',
   '- desktop.wait({ text, timeoutMs?: 8000 }): Wait until text appears in the app.  desktop.read({ query? }): Fresh controls and text of the app.',
   '- A value you need but do not see in DESKTOP APP (an edition, a version, a total): desktop.read({ query: "<its label>" }) searches the whole page, off-screen too, and returns the label with the value after it. Never guess a value.',
@@ -54,9 +55,10 @@ export function toWorkerSteps(actions, { app = "", fresh = false } = {}) {
     const ref = /^e?d\d+$/i.test(target.replace(/^@/, "")) ? `@${target.replace(/^@/, "").replace(/^e(?=d\d)/i, "")}` : target;
     const wantApp = String(args.app || "").trim();
     if (tool === "desktop.launch") {
-      const launchApp = wantApp || String(args.name || args.target || "").trim();
-      if (!launchApp) return;
       const file = String(args.file ?? args.path ?? "").trim();
+      // Only a file: it opens in its default app (the worker starts the file itself).
+      const launchApp = wantApp || String(args.name || args.target || "").trim() || (file ? "default app" : "");
+      if (!launchApp) return;
       push({ op: "launch", app: launchApp, ...(file ? { file } : {}) }, idx);
       // A file opens in its own window, titled by the file (or folder) name: later steps go to that
       // window, never to another window of the same app the user has open.
@@ -123,6 +125,9 @@ export async function runDesktopActions(worker, actions, { app = "", fresh = fal
     const idx = owner[i];
     if (idx < 0 || idx === undefined) return;
     if (r?.ok === false) perAction[idx] = { ok: false, verdict: r.code || "error", code: r.code, error: r.error };
+    // What the step had to do differently (a dialog the app opened first, a rebuilt control found by
+    // name, Office input done through the app's automation): the model plans with it.
+    else if (r?.note || r?.reResolved || r?.did) perAction[idx] = { ok: true, verdict: `confirmed: ${r.note || r.reResolved || r.did}` };
   });
   // A fill whose text went in but whose Enter could not be pressed (store apps such as Settings
   // refuse keys in the background) did its part: say so, and how to go on, instead of "failed".
@@ -132,6 +137,14 @@ export async function runDesktopActions(worker, actions, { app = "", fresh = fal
       ok: true,
       verdict: "confirmed: the text is in the box, but Enter could not be pressed in the background (this app refuses background keys). Click a suggestion or the app's search/submit button instead.",
     };
+  }
+  // The batch itself broke (the worker threw, timed out or died) before it reported every step: an
+  // action with no result of its own did not demonstrably happen. Never call it "confirmed".
+  if (res?.ok === false && !res?.failedStep) {
+    const reported = new Set(results.map((_, i) => owner[i]).filter((idx) => idx >= 0));
+    actions.forEach((_, idx) => {
+      if (!reported.has(idx)) perAction[idx] = { ok: false, verdict: res.code || "error", code: res.code, error: res.error || "the step did not report a result" };
+    });
   }
   // Steps never reached after a failure did not happen.
   if (res?.failedStep) {
@@ -166,13 +179,17 @@ export async function runDesktopActions(worker, actions, { app = "", fresh = fal
     }
   }
   const ok = res?.ok !== false;
+  // The window a launch attached to is titled by the app, not the file ("Media Player" for tone.wav),
+  // or is a dialog the app opened first: later decisions must target THAT window by its title.
+  const lastLaunch = results.filter((r, i) => steps[i]?.op === "launch" && r?.ok !== false && r?.window).pop();
+  const followApp = lastLaunch && nextApp && !String(lastLaunch.window).toLowerCase().includes(String(nextApp).toLowerCase()) ? String(lastLaunch.window) : nextApp;
   return {
     ok,
     stopped,
     code: ok ? undefined : res?.code,
     error: ok ? undefined : res?.error,
     results: perAction,
-    app: nextApp,
+    app: followApp,
     windowTitle: snapshot?.windowTitle || "",
     snapshotText: snapshot && snapshot.ok !== false ? formatDesktopSnapshot(snapshot) : "",
     ms: Date.now() - t0,

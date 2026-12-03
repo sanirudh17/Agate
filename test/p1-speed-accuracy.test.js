@@ -20,7 +20,7 @@ const OBS = {
 
 test("tool schemas stay small so agents spend tokens on the task, not on reading tools", () => {
   const chars = JSON.stringify(AGATE_MCP_TOOLS).length;
-  assert.equal(AGATE_MCP_TOOLS.length, 18);
+  assert.equal(AGATE_MCP_TOOLS.length, 19);
   assert.ok(chars < 8000, `tool schemas grew to ${chars} chars`);
   assert.ok(!AGATE_MCP_TOOLS.some((t) => t.name === "browser_dismiss_cookies"));
 });
