@@ -259,3 +259,10 @@ test("Desktop: focus only reports success when the window really is in front; ba
   assert.doesNotMatch(worker, /launched = \$true; focused = \$true/);
   assert.match(worker, /\$lBg = Start-AppInBackground \$lTarget/);
 });
+
+test("Desktop: keystroke typing is read back, drags always release the button", () => {
+  const worker = readFileSync(new URL("../src/os/win32-uia-worker.ps1", import.meta.url), "utf8");
+  assert.match(worker, /code = "NOT_APPLIED"/);
+  assert.match(worker, /IsPassword/);
+  assert.match(worker, /Never leave the user's left button held down/);
+});

@@ -5,7 +5,7 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 
-$nativeDll = Join-Path $env:TEMP "universal-cua-native-v41.dll"
+$nativeDll = Join-Path $env:TEMP "universal-cua-native-v42.dll"
 $nativeCs = @"
 using System;
 using System.Collections.Generic;
@@ -195,6 +195,7 @@ public class UniversalNativeInput {
     var down = new INPUT[1];
     down[0].type = 0; down[0].u.mi.dwFlags = 0x0002;
     SendInput(1, down, Marshal.SizeOf(typeof(INPUT)));
+    try {
     Thread.Sleep(55);
     for (int i = 1; i <= count; i++) {
       double t = (double)i / count;
@@ -205,9 +206,12 @@ public class UniversalNativeInput {
       Thread.Sleep(11);
     }
     Thread.Sleep(55);
-    var up = new INPUT[1];
-    up[0].type = 0; up[0].u.mi.dwFlags = 0x0004;
-    SendInput(1, up, Marshal.SizeOf(typeof(INPUT)));
+    } finally {
+      // Never leave the user's left button held down, whatever happened mid-drag.
+      var up = new INPUT[1];
+      up[0].type = 0; up[0].u.mi.dwFlags = 0x0004;
+      SendInput(1, up, Marshal.SizeOf(typeof(INPUT)));
+    }
   }
 
   public static void TypeUnicode(string text) {
@@ -1886,8 +1890,27 @@ function Invoke-RefFill([string]$ref, [string]$text, [string]$delivery = "auto")
     if (-not $hasFocus -and [UniversalNativeInput]::ForegroundPid() -ne [uint32]$t.pid) {
       return @{ ok = $false; ref = $t.ref; code = "NOT_FOCUSABLE"; error = "NOT_FOCUSABLE: could not focus $($t.ref); nothing was typed" }
     }
+    # Read the field before and after typing (not for passwords): keystrokes that never landed
+    # come back as NOT_APPLIED instead of a silent ok.
+    $vp = $null; $before = $null
+    $secret = $false; try { $secret = [bool]$el.Current.IsPassword } catch {}
+    if (-not $secret -and $el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) { try { $before = [string]$vp.Current.Value } catch { $vp = $null } } else { $vp = $null }
     [UniversalNativeInput]::TypeUnicode($text)
-    return @{ ok = $true; ref = $t.ref; typed = $text.Length; mode = "sendinput"; verdict = "unverified"; restored = $t.restored }
+    $verdict = "unverified"
+    if ($null -ne $vp -and $text.Length -gt 0) {
+      $want = $text.Replace("`r", "")
+      $deadline = [DateTime]::UtcNow.AddMilliseconds(400)
+      do {
+        $after = $null; try { $after = ([string]$vp.Current.Value).Replace("`r", "") } catch {}
+        if ($null -ne $after -and $after.Contains($want)) { $verdict = "confirmed"; break }
+        if ($null -ne $after -and $after -ne $before) { $verdict = "changed" }
+        Start-Sleep -Milliseconds 40
+      } while ([DateTime]::UtcNow -lt $deadline)
+      if ($verdict -eq "unverified") {
+        return @{ ok = $false; ref = $t.ref; code = "NOT_APPLIED"; error = "NOT_APPLIED: typed into $($t.ref) but its text did not change"; mode = "sendinput" }
+      }
+    }
+    return @{ ok = $true; ref = $t.ref; typed = $text.Length; mode = "sendinput"; verdict = $verdict; restored = $t.restored }
   }
 }
 

@@ -22,6 +22,8 @@ CLI: `agate` (or `node <agate-repo>/src/cli.js`).
 | Don't know the control names | `agate os snapshot --app "Title" --query "word"`, then click by name or ref (`d12`) |
 | Every item in a long list | `agate os scroll-collect --app "Title"` |
 
+Each word is one control: quote multi-word names (`"Multiply by"`), or a lone `by` can match "Divide by".
+
 ## Browser (MCP)
 
 | Task | Call |
@@ -34,7 +36,7 @@ No MCP: `agate ext open <url>`, `agate ext read`, `agate ext click "Label"`.
 
 ## If a result says
 
-- `STALE_REF` / `NOT_FOUND`: one `snapshot --query`, retry once with the real name.
+- `STALE_REF` / `NOT_FOUND` / `NOT_APPLIED`: one `snapshot --query`, retry once with the real name.
 - `NO_AGENT_TAB`: `browser_open` the page first.
 - `FOCUS_REFUSED`: Windows kept the app behind; it is still the target, so keep going in the background.
 - `OCCLUDED`, `NOT_ENABLED`, `BACKGROUND_UNAVAILABLE`, `HANDOFF REQUIRED`, `RELAY_DOWN`: stop and tell the user.
