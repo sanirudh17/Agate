@@ -82,5 +82,7 @@ test("purple tab group and payment protection are wired", async () => {
   assert.match(bgJs, /obs\.handoff\?\.required/);
 
   assert.match(contentJs, /function detectPageHandoff\(/);
-  assert.match(contentJs, /cc-number\|cc-csc\|cc-exp/);
+  // Card fields (any autocomplete cc-* token, or card-like names/labels) are refused like passwords.
+  assert.match(contentJs, /fill\.some\(\(t\) => t\.startsWith\("cc-"\)/);
+  assert.match(contentJs, /cc-\?\(\?:number\|csc\|exp\)/);
 });

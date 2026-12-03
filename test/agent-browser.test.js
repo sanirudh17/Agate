@@ -41,7 +41,7 @@ test("same-origin frames are part of the page: walked, positioned in page coordi
   assert.match(content, /if \(el\.tagName === "IFRAME" \|\| el\.tagName === "FRAME"\) \{/);
   assert.match(content, /function rectOf\(el\)/);
   assert.match(content, /const r = rectOf\(el\);/);
-  assert.match(content, /if \(document\.hidden \|\| el\.ownerDocument !== document\) return "";/);
+  assert.match(content, /if \(el\.ownerDocument !== document \|\| innerWidth < 120 \|\| innerHeight < 120\) return "";/);
 });
 
 test("app-task detection: Windows apps by explicit name; web tasks that mention an app's name stay web tasks", () => {
