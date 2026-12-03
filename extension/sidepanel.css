@@ -190,7 +190,7 @@ body {
   display: grid;
   place-items: center;
   background: transparent;
-  box-shadow: 0 6px 18px rgba(102, 68, 152, 0.28);
+  box-shadow: var(--ua-shadow-md);
   margin-bottom: 8px;
 }
 
@@ -350,7 +350,7 @@ body {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 500;
   color: var(--ua-link);
   max-width: 100%;
@@ -648,7 +648,7 @@ body {
   align-items: center;
   gap: 8px;
   color: var(--ua-text-muted);
-  font-size: 11.5px;
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
 }
 
@@ -703,7 +703,7 @@ body {
   background: var(--ua-surface);
   border: 1px solid var(--ua-border);
   color: var(--ua-text-secondary);
-  font-size: 11.5px;
+  font-size: 12px;
 }
 
 .attach-chip-name {
@@ -919,8 +919,8 @@ body {
 .morph-pause-btn,
 .morph-stop-btn {
   flex-shrink: 0;
-  width: 24px;
-  height: 22px;
+  width: 26px;
+  height: 26px;
   border-radius: var(--ua-radius-xs);
   border: 1px solid var(--ua-border-strong);
   background: var(--ua-surface-raised);
@@ -1051,7 +1051,7 @@ body {
   background: var(--ua-surface);
   color: var(--ua-text-secondary);
   font: inherit;
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 500;
   cursor: pointer;
   transition: background-color var(--ua-dur) var(--ua-ease),
@@ -1280,7 +1280,7 @@ body {
   background: transparent;
   color: var(--ua-text-secondary);
   font: inherit;
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 500;
   text-align: left;
   cursor: pointer;
@@ -1348,7 +1348,7 @@ body {
   background: transparent;
   color: var(--ua-text);
   font: inherit;
-  font-size: 11.5px;
+  font-size: 12px;
 }
 
 .model-search-wrap input::placeholder {
@@ -1880,7 +1880,7 @@ body {
 }
 
 .row-sub {
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--ua-text-muted);
   line-height: 1.45;
 }
@@ -2093,7 +2093,7 @@ body {
   background: transparent;
   color: var(--ua-accent-bright);
   font: inherit;
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 500;
   padding: 2px 6px;
   border-radius: 5px;

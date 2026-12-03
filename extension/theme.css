@@ -49,7 +49,7 @@
   /* Zeron high-contrast typography ink */
   --ua-text: #ededef;
   --ua-text-secondary: rgba(237, 237, 239, 0.68);
-  --ua-text-muted: rgba(237, 237, 239, 0.46);
+  --ua-text-muted: rgba(237, 237, 239, 0.52);
 
   /* Smoked Amethyst signature palette (zero yellow, zero blue) */
   --ua-accent: #9277b0;
@@ -117,7 +117,7 @@
   /* Synara high-contrast ink */
   --ua-text: #0d0d10;
   --ua-text-secondary: #52525b;
-  --ua-text-muted: #767680;
+  --ua-text-muted: #6b6b75;
 
   /* Deepened Smoked Amethyst for >=4.5:1 daylight contrast */
   --ua-accent: #6b538a;

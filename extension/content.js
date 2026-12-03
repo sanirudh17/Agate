@@ -721,7 +721,7 @@
         padding: 1px 5px; border-radius: 5px;
         background: #141418; color: #ededef;
         border: 1px solid rgba(185, 163, 210, 0.55);
-        font-size: 10px; font-weight: 600; line-height: 1.3;
+        font-size: 11px; font-weight: 600; line-height: 1.3;
         box-shadow: 0 2px 6px rgba(0,0,0,0.4);
       }
       @keyframes ua-hl-in {
@@ -907,7 +907,7 @@
         background: linear-gradient(180deg, rgba(22, 22, 24, 0.96) 0%, rgba(8, 8, 9, 0.96) 100%);
         color: #ededef;
         border: 1px solid rgba(255, 255, 255, 0.10); border-radius: 15px;
-        font-size: 11.5px; font-weight: 500; line-height: 1; letter-spacing: -0.012em;
+        font-size: 12px; font-weight: 500; line-height: 1; letter-spacing: -0.012em;
         box-shadow:
           0 6px 18px rgba(0, 0, 0, 0.40),
           0 1px 2px rgba(0, 0, 0, 0.35),

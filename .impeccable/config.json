@@ -23,6 +23,15 @@
         ],
         "createdAt": "2026-12-03T12:51:00.980Z",
         "reason": "Claude: .live-dot is shown only while a run is live and stops pulsing when paused (sidepanel.css .live-dot[data-state=paused])"
+      },
+      {
+        "rule": "dark-glow",
+        "value": "*",
+        "files": [
+          "extension/content.js"
+        ],
+        "createdAt": "2026-12-03T13:08:00.025Z",
+        "reason": "Claude: the on-page edge glow, target ring and cursor ring are Agate's functional 'agent is acting here' signal on arbitrary pages, user-toggleable in Settings (Soft glow & live cursor)"
       }
     ]
   }
