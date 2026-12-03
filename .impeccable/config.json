@@ -1,0 +1,29 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "overused-font",
+        "value": "geist",
+        "createdAt": "2026-12-03T12:50:52.225Z",
+        "reason": "Claude: Geist is Agate's bundled brand face (extension/fonts), used across the extension by design"
+      },
+      {
+        "rule": "overused-font",
+        "value": "geist mono",
+        "createdAt": "2026-12-03T12:50:52.433Z",
+        "reason": "Claude: bundled brand mono for timings, paired with Geist by design"
+      },
+      {
+        "rule": "pulsing-dot",
+        "value": "*",
+        "files": [
+          "extension/sidepanel.html"
+        ],
+        "createdAt": "2026-12-03T12:51:00.980Z",
+        "reason": "Claude: .live-dot is shown only while a run is live and stops pulsing when paused (sidepanel.css .live-dot[data-state=paused])"
+      }
+    ]
+  }
+}
