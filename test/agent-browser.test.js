@@ -28,3 +28,18 @@ test("password and card fields: never typed, not even key by key; the run hands 
   assert.match(bg, /if \(result\.code === "PRIVATE_FIELD" && !run\.stopped\) \{/);
   assert.match(bg, /Agate never types passwords or card numbers\. Type it in the field yourself, then press Resume\./);
 });
+
+test("custom (ARIA/div) drop-downs: page.select opens them, clicks the option by text and checks it took", () => {
+  const content = src("extension/content.js");
+  assert.match(content, /if \(tool === "page\.select" && !\(el instanceof HTMLSelectElement\)\) \{/);
+  assert.match(content, /async function selectCustomOption\(box, wanted\)/);
+  assert.match(content, /\[role="option"\], \[role="menuitem"\]/);
+});
+
+test("same-origin frames are part of the page: walked, positioned in page coordinates, never 'intercepted'", () => {
+  const content = src("extension/content.js");
+  assert.match(content, /if \(el\.tagName === "IFRAME" \|\| el\.tagName === "FRAME"\) \{/);
+  assert.match(content, /function rectOf\(el\)/);
+  assert.match(content, /const r = rectOf\(el\);/);
+  assert.match(content, /document\.hidden \|\| el\.ownerDocument !== document \? null : document\.elementFromPoint\(cx, cy\)/);
+});

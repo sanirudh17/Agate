@@ -349,6 +349,13 @@
         if (el.shadowRoot) {
           visitRoot(el.shadowRoot, depth + 1);
         }
+        // Same-origin frames (srcdoc, embedded editors, payment-less widgets): their controls are part
+        // of the page for a person, so they are for the agent too. Cross-origin frames stay closed.
+        if (el.tagName === "IFRAME" || el.tagName === "FRAME") {
+          let fd = null;
+          try { fd = el.contentDocument; } catch { /* cross-origin */ }
+          if (fd?.documentElement) visitRoot(fd, depth + 1);
+        }
         if (seen.has(el) || hasCapturedAncestor(el, seen)) continue;
         const tag = el.tagName?.toLowerCase();
         if (tag !== "div" && tag !== "li" && tag !== "article") continue;
@@ -422,6 +429,26 @@
     return el;
   }
 
+  // An element's box in this page's coordinates, also for elements inside same-origin frames.
+  function rectOf(el) {
+    const r = el.getBoundingClientRect();
+    let doc = el.ownerDocument;
+    if (!doc || doc === document) return r;
+    let x = r.left;
+    let y = r.top;
+    try {
+      while (doc && doc !== document) {
+        const fe = doc.defaultView?.frameElement;
+        if (!fe) break;
+        const fr = fe.getBoundingClientRect();
+        x += fr.left + (fe.clientLeft || 0);
+        y += fr.top + (fe.clientTop || 0);
+        doc = fe.ownerDocument;
+      }
+    } catch { /* cross-origin parent */ }
+    return { left: x, top: y, right: x + r.width, bottom: y + r.height, width: r.width, height: r.height, x, y };
+  }
+
   function observePage(opts = {}) {
     elementMap = new Map();
     elementMetaMap = new Map();
@@ -443,7 +470,7 @@
       const type = clean(el.getAttribute("type")).toLowerCase();
       const role = clean(el.getAttribute("role")).toLowerCase();
       const isFileInput = tag === "input" && type === "file";
-      const r = el.getBoundingClientRect();
+      const r = rectOf(el);
       const s = getComputedStyle(el);
       // GitHub & modern web apps visually hide <input type="file"> (opacity:0, 0x0, or display:none paired with a dropzone label).
       // Keep non-disabled file inputs indexed so page.upload / browser_upload can attach files directly without OS pickers.
@@ -1513,7 +1540,8 @@
 
     if (tool === "page.click") {
       startChangeWatch(el);
-      const hit = document.hidden ? null : document.elementFromPoint(cx, cy);
+      // (Inside a frame the point belongs to the frame's own document: no interception check there.)
+      const hit = document.hidden || el.ownerDocument !== document ? null : document.elementFromPoint(cx, cy);
       const intercepted = Boolean(hit && hit !== el && !el.contains(hit) && !hit.contains(el) && !hit.closest?.("#__ua_ext_overlay"));
       const beforeChecked = typeof el.checked === "boolean" ? el.checked : null;
       if (typeof el.focus === "function") el.focus({ preventScroll: true });
@@ -1662,6 +1690,10 @@
       return { ok: true, verdict, elementId: args.elementId, typed: text.length, submitted: Boolean(args.submit) };
     }
 
+    if (tool === "page.select" && !(el instanceof HTMLSelectElement)) {
+      return await selectCustomOption(el, String(args.value ?? args.option ?? args.text ?? ""));
+    }
+
     if (tool === "page.select") {
       const wanted = String(args.value ?? "");
       const options = Array.from(el.options || []);
@@ -1677,6 +1709,77 @@
     }
 
     return { ok: false, error: `Unsupported action ${tool}` };
+  }
+
+  // Custom drop-downs (div/ARIA comboboxes: React Select, MUI, Headless UI...): open it, find the
+  // option by its text (also in pop-ups rendered elsewhere in the page), click it, check it took.
+  function fireClick(node) {
+    const r = node.getBoundingClientRect();
+    const o = { bubbles: true, cancelable: true, view: window, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2, button: 0, buttons: 1 };
+    try { node.dispatchEvent(new PointerEvent("pointerdown", { ...o, pointerId: 1, pointerType: "mouse", isPrimary: true })); } catch { /* old pages */ }
+    node.dispatchEvent(new MouseEvent("mousedown", o));
+    if (typeof node.focus === "function") node.focus({ preventScroll: true });
+    try { node.dispatchEvent(new PointerEvent("pointerup", { ...o, buttons: 0, pointerId: 1, pointerType: "mouse", isPrimary: true })); } catch { /* old pages */ }
+    node.dispatchEvent(new MouseEvent("mouseup", { ...o, buttons: 0 }));
+    node.dispatchEvent(new MouseEvent("click", { ...o, buttons: 0 }));
+  }
+  const norm = (s) => String(s || "").replace(/\s+/g, " ").trim().toLowerCase();
+  function optionCandidates(box) {
+    const scopes = [];
+    for (const attr of ["aria-controls", "aria-owns"]) {
+      for (const id of String(box.getAttribute(attr) || "").split(/\s+/).filter(Boolean)) {
+        const t = document.getElementById(id);
+        if (t) scopes.push(t);
+      }
+    }
+    scopes.push(box, document);
+    const seen = new Set();
+    const out = [];
+    for (const sc of scopes) {
+      for (const n of sc.querySelectorAll('[role="option"], [role="menuitem"], [role="menuitemradio"], [role="treeitem"], li, [data-value]')) {
+        if (seen.has(n) || n.closest("#__ua_ext_overlay")) continue;
+        seen.add(n);
+        const r = n.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0) out.push(n);
+      }
+      if (out.length) break; // the nearest scope with visible options wins
+    }
+    return out;
+  }
+  async function selectCustomOption(box, wanted) {
+    const want = norm(wanted);
+    if (!want) return { ok: false, code: "BAD_ARGS", error: "page.select needs the option text as value" };
+    const pick = (list) =>
+      list.find((n) => norm(n.getAttribute("data-value")) === want || norm(n.innerText || n.textContent) === want) ||
+      list.find((n) => norm(n.innerText || n.textContent).startsWith(want)) ||
+      list.find((n) => norm(n.innerText || n.textContent).includes(want));
+    // A type-to-filter combobox (an input) narrows its list from the typed text.
+    const input = box instanceof HTMLInputElement ? box : box.querySelector?.("input:not([type=hidden])");
+    let match = pick(optionCandidates(box).filter((n) => n !== box && !n.contains(box)));
+    if (!match) {
+      fireClick(box);
+      if (input) {
+        input.focus({ preventScroll: true });
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+        setter ? setter.call(input, wanted) : (input.value = wanted);
+        input.dispatchEvent(new InputEvent("input", { bubbles: true, data: wanted, inputType: "insertText" }));
+      }
+      for (let i = 0; i < 12 && !match; i++) {
+        await sleep(100);
+        match = pick(optionCandidates(box).filter((n) => n !== box && !n.contains(box)));
+      }
+    }
+    if (!match) {
+      const seen = optionCandidates(box).slice(0, 12).map((n) => clean(n.innerText || n.textContent)).filter(Boolean);
+      return { ok: false, code: "NOT_FOUND", error: `Option "${wanted}" not found in this drop-down${seen.length ? `. Options: ${seen.join(" | ")}` : ""}` };
+    }
+    match.scrollIntoView?.({ block: "nearest", behavior: "instant" });
+    fireClick(match);
+    await sleep(120);
+    const shown = norm(box.innerText || box.textContent || box.value || "");
+    const selected = match.getAttribute("aria-selected") === "true" || match.getAttribute("aria-checked") === "true";
+    const ok = shown.includes(norm(match.innerText || match.textContent)) || selected || (input && norm(input.value).includes(want));
+    return { ok: true, verdict: ok ? "confirmed" : "suspected_noop", value: clean(match.innerText || match.textContent), custom: true };
   }
 
   // What a click changed on the page: text that appeared (a "Load more" list, an error message, a
@@ -1722,7 +1825,8 @@
     el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
     const targetName = (labelFor(el) || clean(el.innerText) || rawId || "").slice(0, 28);
     await glideCursorToElement(el, targetName ? `Acting on ${targetName}` : "Agent acting");
-    const r = el.getBoundingClientRect();
+    // Real input lands on page coordinates: offset elements inside frames.
+    const r = rectOf(el);
     const cx = Math.round(r.left + r.width / 2);
     const cy = Math.round(r.top + r.height / 2);
     const hit = document.elementFromPoint(cx, cy);
