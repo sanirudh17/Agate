@@ -2,6 +2,12 @@ import { BrainError } from "../core/errors.js";
 import { fenceUntrustedContent, PROMPT_INJECTION_FENCE_RULE } from "../core/security.js";
 import { formatBrowserSnapshot } from "../browser/snapshot.js";
 
+// Page Q&A: when the open page cannot answer (the question is about another site, or needs a search
+// or a click), the model says so with this marker and the agent goes and finds the answer.
+export const QA_NEEDS_BROWSING = "NEEDS_BROWSING";
+export const QA_NEEDS_BROWSING_RULE =
+  "If the page content does not contain the answer and finding it needs another page or site (a search, a link, a different website), reply with exactly NEEDS_BROWSING and nothing else.";
+
 export const REPAIR_DECISION_PROMPT = [
   "Your previous reply was not a valid JSON decision object.",
   "Reply with ONLY one valid JSON object and no markdown:",
@@ -75,7 +81,7 @@ export function formatPerceptionForModel(perception) {
     viewport: perception.viewport,
     scroll: perception.scroll,
     elements: (perception.elements ?? []).map(compactElement),
-    text: String(perception.text ?? "").slice(0, 2200),
+    text: String(perception.text ?? "").slice(0, 3200),
   };
   if (perception.selection?.text) payload.selection = perception.selection;
   if (perception.axSummary?.nodes?.length) {

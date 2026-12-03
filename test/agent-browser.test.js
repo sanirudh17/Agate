@@ -67,7 +67,42 @@ test("app-task detection: Windows apps by explicit name; web tasks that mention 
   assert.equal(detect("Paint the fence blue in my to-do list"), null);
   assert.equal(detect("Fill in the sign-up form"), null);
   // Explicit app wins over a web mention; page + app means both.
-  assert.deepEqual(detect("Copy the total from this page into the Calculator app"), { app: "calc", pageNeeded: true });
+  assert.deepEqual(detect("Copy the total from this page into the Calculator app"), { app: "calc", file: "", pageNeeded: true });
+});
+
+test("app-task detection: Office/VLC by natural phrasing or file type, and the file the task names", () => {
+  const bg = src("extension/background.js");
+  const start = bg.indexOf("const DESKTOP_APPS = [");
+  const end = bg.indexOf("function isDesktopTool(tool) {");
+  const detect = new Function(`${bg.slice(start, end)}\nreturn detectDesktopTask;`)();
+  assert.deepEqual(detect("Open C:\\Temp\\dq\\budget.xlsx in Excel and total column B."), { app: "Excel", file: "C:\\Temp\\dq\\budget.xlsx", pageNeeded: false });
+  assert.equal(detect('Open "C:\\My Files\\report.docx" and add a line')?.file, "C:\\My Files\\report.docx");
+  assert.equal(detect("Open the folder C:\\Temp\\dq\\files in File Explorer.")?.file, "C:\\Temp\\dq\\files");
+  assert.equal(detect("Open C:\\m\\tone.wav in VLC and tell me how long it is")?.app, "vlc");
+  assert.equal(detect("Make a slide deck in PowerPoint")?.app, "PowerPoint");
+  assert.equal(detect("Open notes in Word")?.app, "Word");
+  // Prose and web tasks stay web tasks
+  assert.equal(detect("In a word, what is this page about?"), null);
+  assert.equal(detect("Search Amazon for excel books"), null);
+  assert.equal(detect("Find out how to excel at interviews"), null);
+  // The pre-launch opens the named document, or folder for File Explorer
+  assert.match(bg, /const file = f && \(run\.desktop\.app === "File Explorer" \? !hasExt : hasExt\) \? f : "";/);
+});
+
+test("desktop.launch opens a file in its own window, and refuses a path that is not there", async () => {
+  const { toWorkerSteps, fileWindowName } = await import("../src/os/panel-desktop.js");
+  assert.equal(fileWindowName("C:\\a\\Budget.xlsx"), "Budget");
+  assert.equal(fileWindowName("C:\\a\\Reports\\"), "Reports");
+  const { steps } = toWorkerSteps([
+    { tool: "desktop.launch", args: { app: "Excel", file: "C:\\a\\Budget.xlsx" } },
+    { tool: "desktop.click", args: { target: "Name Box" } },
+  ]);
+  assert.deepEqual(steps[0], { op: "launch", app: "Excel", file: "C:\\a\\Budget.xlsx" });
+  const later = toWorkerSteps([{ tool: "desktop.click", args: { target: "Save" } }], { app: "Budget" }).steps;
+  assert.deepEqual(later[0], { op: "app", title: "Budget" });
+  const ps = src("src/os/win32-uia-worker.ps1");
+  assert.match(ps, /if \(-not \(Test-Path -LiteralPath \$file\)\) \{ return @\{ hwnd = 0; launched = \$false; title = \$needle; code = "FILE_NOT_FOUND"/);
+  assert.match(ps, /"\^\(\(microsoft\|ms\) \)\?excel\$" \{ return \(Find-OfficeApp "EXCEL\.EXE" "Excel"\) \}/);
 });
 
 test("custom drop-down never picks a look-alike outside it (a nav link with the option's text)", () => {
@@ -124,4 +159,57 @@ test("click waits up to 2.5 s for a disabled button to turn on (background-windo
 test("agent detection: a slow `where` is retried, only 'not found' (exit 1) means not installed", () => {
   const reg = src("src/daemon/provider-registry.js");
   assert.match(reg, /if \(err\?\.code === 1\) throw err;\s*return execFileAsync\(locator, \[name\], \{ timeout: 10000/);
+});
+
+test("desktop: a control the app rebuilt (stale @dN) is found again by its name and role, only when unambiguous", () => {
+  const ps = src("src/os/win32-uia-worker.ps1");
+  assert.match(ps, /\$script:uiaRefName\[\$ref\] = @\{ name = \[string\]\$c\.Name; role = \$role \}/);
+  assert.match(ps, /function Resolve-StaleByName\(/);
+  assert.match(ps, /if \(-not \$r2\.ok -or \$r2\.ambiguous\) \{ return \$failed \}/);
+});
+
+test("long pages: observation text follows the scroll position, page.find searches the whole page, Q&A reads ~24k chars", () => {
+  const content = src("extension/content.js");
+  assert.match(content, /if \(sy < 200 \|\| top\.length < budget\) return withAlts\(top\);/);
+  assert.match(content, /scrolled \$\{Math\.round\(sy\)\}px down; text from the current view:/);
+  assert.match(content, /if \(tool === "page\.find"\) \{/);
+  assert.match(content, /firstNode\.scrollIntoView\(\{ block: "center", behavior: "instant" \}\)/);
+  assert.match(content, /function readPageContent\(offset = 0, limit = 24000\)/);
+  const bridge = src("src/daemon/acp-bridge.js");
+  assert.match(bridge, /- page\.find\(\{ text \}\): Search the WHOLE page/);
+  assert.match(bridge, /String\(page\.text \?\? ""\)\.slice\(0, 24000\)/);
+});
+
+test("page Q&A that the open page can't answer turns into a browsing task (WebVoyager Google Search--16)", () => {
+  const bg = src("extension/background.js");
+  const start = bg.indexOf("function needsBrowsing(text) {");
+  const end = start + bg.slice(start).search(/\r?\n\}\r?\n/) + 4;
+  const needsBrowsing = new Function(`${bg.slice(start, end)}\nreturn needsBrowsing;`)();
+  assert.equal(needsBrowsing("NEEDS_BROWSING"), true);
+  assert.equal(needsBrowsing("**NEEDS_BROWSING**"), true);
+  assert.equal(
+    needsBrowsing("The provided page is the Google homepage (`https://www.google.com/`), which does not contain any information about the OpenAI community on Reddit. * **Member count:** Not visible on the current page. To find this information, you would need to navigate to `https://www.reddit.com/r/OpenAI/`."),
+    true,
+  );
+  assert.equal(needsBrowsing("The slideshow title on this page is **Sample Slide Show**."), false);
+  assert.equal(needsBrowsing("There are 6 quotes by Albert Einstein on the first 3 pages."), false);
+  assert.equal(needsBrowsing("The page does not list a price for this item."), false);
+  assert.match(bg, /if \(!escalateToAct\) return;\s*intent = \{ kind: "act" \};/);
+  for (const f of ["acp", "cli-agent", "anthropic", "gemini"]) assert.match(src(`src/brains/${f}.js`), /QA_NEEDS_BROWSING_RULE,/);
+});
+
+test("image results (Wolfram|Alpha pods, charts): informative alt text reaches the model, icons and logos don't", () => {
+  const content = src("extension/content.js");
+  assert.match(content, /function imageAltText\(maxLen\)/);
+  assert.match(content, /!\(\/\\d\/\.test\(alt\) \|\| alt\.split\(\/\\s\+\/\)\.length >= 4\)/);
+  assert.match(content, /img\.closest\("a, button, nav, header, footer"\)/);
+  assert.match(content, /\[Image text: \$\{alts\}\]/);
+});
+
+test("a CAPTCHA/challenge pause ends by itself once the page no longer shows the wall; the model sees ~3k chars of page text", () => {
+  const bg = src("extension/background.js");
+  assert.match(bg, /if \(o && !o\.handoff\?\.required && \(o\.elements\?\.length \|\| String\(o\.text \|\| ""\)\.length > 200\)\)/);
+  assert.match(bg, /The \$\{handoffKind\} page cleared: carrying on/);
+  assert.match(src("src/daemon/acp-bridge.js"), /text: String\(observation\.text \?\? ""\)\.slice\(0, 3000\),/);
+  assert.match(src("src/brains/prompt.js"), /text: String\(perception\.text \?\? ""\)\.slice\(0, 3200\),/);
 });

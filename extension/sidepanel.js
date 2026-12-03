@@ -1513,6 +1513,7 @@ ${m.id}` : m.id;
     if (tool === "page.select") return `Selected option in ${label || "dropdown"}`;
     if (tool === "page.scroll") return "Scrolled page";
     if (tool === "page.press") return `Pressed ${rawLabel || "a key"}`;
+    if (tool === "page.find") return `Searched the page for ${rawLabel ? `"${rawLabel}"` : "text"}`;
     if (tool === "page.navigate") return `Opened ${rawLabel || "a page"}`;
     if (tool === "tabs.open") return `Opened a new tab ${rawLabel || ""}`.trim();
     if (tool === "tabs.switch") return `Switched to tab ${rawLabel || ""}`.trim();

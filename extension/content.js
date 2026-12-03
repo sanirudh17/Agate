@@ -388,7 +388,125 @@
     return found;
   }
 
+  // Case-insensitive search of the page's text (open shadow roots included). Returns each match with
+  // the text around it, and scrolls the first match's element into view.
+  function findOnPage(query, max = 5) {
+    const q = query.toLowerCase();
+    const matches = [];
+    let total = 0;
+    let scanned = 0;
+    let firstNode = null;
+    const roots = [document.body || document.documentElement];
+    for (let i = 0; i < roots.length && i < 50; i++) {
+      for (const el of roots[i].querySelectorAll("*")) if (el.shadowRoot) roots.push(el.shadowRoot);
+    }
+    for (const root of roots) {
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+        acceptNode: (n) => {
+          const p = n.parentElement;
+          if (!p || /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE)$/.test(p.tagName) || p.closest?.("#__ua_ext_overlay, #__ua_ext_highlights")) return NodeFilter.FILTER_REJECT;
+          return NodeFilter.FILTER_ACCEPT;
+        },
+      });
+      // Text of whole blocks, so a match split over <b>…</b> pieces is still one string.
+      const blocks = new Map();
+      for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+        const block = n.parentElement.closest("p, li, td, th, dd, dt, h1, h2, h3, h4, h5, h6, article, section, blockquote, figcaption, label, button, a, div") || n.parentElement;
+        if (!blocks.has(block)) blocks.set(block, []);
+        blocks.get(block).push(n);
+      }
+      for (const [block, nodes] of blocks) {
+        const text = clean(nodes.map((n) => n.nodeValue).join(" "));
+        scanned += text.length;
+        const lower = text.toLowerCase();
+        let at = lower.indexOf(q);
+        while (at >= 0) {
+          total += 1;
+          if (matches.length < max) {
+            const s = Math.max(0, at - 220);
+            matches.push(text.slice(s, at + q.length + 380));
+            if (!firstNode) firstNode = block;
+          }
+          at = lower.indexOf(q, at + q.length);
+        }
+      }
+    }
+    if (firstNode) {
+      try { firstNode.scrollIntoView({ block: "center", behavior: "instant" }); } catch { /* detached */ }
+    }
+    return { matches, total, scanned };
+  }
+
+  // The page text a decision sees. At the top of the page: its first maxLen characters. Scrolled
+  // down: the page's opening lines (title, headline) plus the text from the current view onward, so
+  // scrolling (or page.find) shows the model the part of a long page it moved to.
   function extractDeepText(maxLen = 4000) {
+    // Results some sites draw as images (Wolfram|Alpha, charts, formula renders) carry their text in
+    // alt: without it the model sees an answer page with no answer on it.
+    const alts = imageAltText(900);
+    const budget = maxLen - (alts ? alts.length + 20 : 0);
+    const withAlts = (s) => (alts ? `${s}\n[Image text: ${alts}]` : s);
+    const top = extractDeepTextFromTop(budget);
+    const sy = window.scrollY || document.scrollingElement?.scrollTop || 0;
+    if (sy < 200 || top.length < budget) return withAlts(top);
+    const here = textFromView(budget - 320);
+    if (!here) return withAlts(top);
+    return withAlts(`${top.slice(0, 250)}\n[… scrolled ${Math.round(sy)}px down; text from the current view:]\n${here}`.slice(0, budget));
+  }
+
+  // Alt text of content images that say something (digits, or several words), not icons or logos.
+  function imageAltText(maxLen) {
+    const out = [];
+    let total = 0;
+    const seen = new Set();
+    for (const img of document.querySelectorAll("img[alt]")) {
+      if (total >= maxLen) break;
+      const alt = clean(img.getAttribute("alt") || "");
+      if (alt.length < 4 || seen.has(alt) || !(/\d/.test(alt) || alt.split(/\s+/).length >= 4)) continue;
+      const r = img.getBoundingClientRect();
+      if (r.width < 24 || r.height < 10 || img.closest("a, button, nav, header, footer")) continue;
+      seen.add(alt);
+      out.push(alt.slice(0, 200));
+      total += Math.min(alt.length, 200) + 3;
+    }
+    return out.join(" | ").slice(0, maxLen);
+  }
+
+  function textFromView(maxLen) {
+    const body = document.body;
+    if (!body) return "";
+    const out = [];
+    let total = 0;
+    const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT, {
+      acceptNode: (n) => {
+        const p = n.parentElement;
+        if (!p || /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE)$/.test(p.tagName) || !n.nodeValue.trim()) return NodeFilter.FILTER_REJECT;
+        return NodeFilter.FILTER_ACCEPT;
+      },
+    });
+    let started = false;
+    const rendered = new Map();
+    const isRendered = (p) => {
+      if (!rendered.has(p)) rendered.set(p, p.getClientRects().length > 0 && getComputedStyle(p).visibility !== "hidden");
+      return rendered.get(p);
+    };
+    for (let n = walker.nextNode(); n && total < maxLen; n = walker.nextNode()) {
+      const p = n.parentElement;
+      if (p.closest?.("#__ua_ext_overlay, #__ua_ext_highlights") || !isRendered(p)) continue;
+      if (!started) {
+        // The first text at or below the top of the view.
+        if (p.getBoundingClientRect().bottom < 0) continue;
+        started = true;
+      }
+      const t = clean(n.nodeValue);
+      if (!t) continue;
+      out.push(t);
+      total += t.length + 1;
+    }
+    return out.join(" ").slice(0, maxLen);
+  }
+
+  function extractDeepTextFromTop(maxLen = 4000) {
     const parts = [];
     let total = 0;
     const walk = (root, depth = 0) => {
@@ -646,13 +764,25 @@
     };
   }
 
+  // A challenge the user has to deal with is on screen. Many sites keep an invisible reCAPTCHA or
+  // Turnstile in their login/comment forms (Reddit, news sites): present, but nothing to solve.
+  function visibleWidget(selector) {
+    for (const el of document.querySelectorAll(selector)) {
+      if (el.tagName === "INPUT" && el.type === "hidden") continue;
+      if (!el.getClientRects().length) continue;
+      const s = getComputedStyle(el);
+      if (s.visibility === "hidden" || s.display === "none" || Number(s.opacity) === 0) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width >= 30 && r.height >= 30) return true;
+    }
+    return false;
+  }
+
   function detectPageHandoff(pageText = "", elements = []) {
     const hay = `${document.title || ""}\n${pageText || ""}`.slice(0, 3000);
-    const hasCfWidget = Boolean(
-      document.querySelector(
-        'iframe[src*="challenges.cloudflare.com"], input[name="cf-turnstile-response"], #challenge-running, #cf-challenge-running',
-      ),
-    );
+    const hasCfWidget =
+      Boolean(document.querySelector("#challenge-running, #cf-challenge-running")) ||
+      visibleWidget('iframe[src*="challenges.cloudflare.com"], .cf-turnstile');
     if (
       hasCfWidget ||
       /just a moment\.\.\.|checking your browser before accessing|verify you are human|attention required!\s*\|\s*cloudflare/i.test(hay)
@@ -663,10 +793,8 @@
         reason: "Cloudflare / anti-bot verification detected — complete it manually, then resume.",
       };
     }
-    const hasCaptchaWidget = Boolean(
-      document.querySelector(
-        'iframe[src*="recaptcha"], iframe[src*="hcaptcha"], .g-recaptcha, .h-captcha, [data-sitekey]',
-      ),
+    const hasCaptchaWidget = visibleWidget(
+      'iframe[src*="recaptcha"][src*="anchor"], iframe[src*="recaptcha"][src*="bframe"], iframe[src*="hcaptcha"], .g-recaptcha:not(.grecaptcha-badge), .h-captcha, [data-sitekey]:not(.grecaptcha-badge)',
     );
     if (hasCaptchaWidget || /\b(i'?m not a robot|complete the captcha|solve the puzzle to verify)\b/i.test(hay)) {
       return {
@@ -838,7 +966,7 @@
     return { isPdf: false, pdfUrl: "" };
   }
 
-  function readPageContent(offset = 0, limit = 12000) {
+  function readPageContent(offset = 0, limit = 24000) {
     const selection = clean(window.getSelection?.()?.toString() || "").slice(0, 1500);
     const headings = Array.from(document.querySelectorAll("h1, h2, h3"))
       .map((h) => ({ level: h.tagName.toLowerCase(), text: clean(h.innerText).slice(0, 140) }))
@@ -852,10 +980,11 @@
     const obs = observePage();
     const pdf = detectPdfOnPage();
     const start = Math.max(0, Number(offset) || 0);
-    const size = Math.max(1000, Math.min(30000, Number(limit) || 12000));
+    const size = Math.max(1000, Math.min(30000, Number(limit) || 24000));
     // Read one character past the window so we know whether more remains.
     const all = extractFullUnrestrictedText(start + size + 1) || clean(main?.innerText || obs.text);
-    const fullText = all.slice(start, start + size);
+    const alts = start === 0 ? imageAltText(1500) : "";
+    const fullText = all.slice(start, start + size) + (alts ? `\n[Image text: ${alts}]` : "");
     const truncated = all.length > start + size;
     return {
       url: obs.url,
@@ -1481,6 +1610,23 @@
       if (!targetBtn) return { ok: true, verdict: "confirmed", dismissed: false };
       targetBtn.click();
       return { ok: true, verdict: "confirmed", dismissed: true, label: clean(targetBtn.innerText || targetBtn.id).slice(0, 60) };
+    }
+
+    if (tool === "page.find") {
+      // Search the whole page (off-screen and not-yet-scrolled-to parts too) and bring the first match
+      // into view, so the next observation's text starts there.
+      const query = String(args.text ?? args.query ?? "").trim();
+      if (!query) return { ok: false, code: "BAD_ARGS", error: "page.find needs text" };
+      if (pillLabel) pillLabel.textContent = `Finding "${query.slice(0, 30)}"`;
+      const found = findOnPage(query, Number(args.max) || 5);
+      if (!found.matches.length) {
+        return { ok: true, verdict: `not found: "${query}" is not on this page (${found.scanned} characters searched). Try another word, or the page may load it on scroll or behind a tab/button.`, matches: [] };
+      }
+      return {
+        ok: true,
+        verdict: `found ${found.total} match${found.total === 1 ? "" : "es"} for "${query}"; scrolled to the first. ${found.matches.map((m, i) => `[${i + 1}] …${m}…`).join(" ")}`.slice(0, 2400),
+        matches: found.matches,
+      };
     }
 
     if (tool === "page.scroll") {

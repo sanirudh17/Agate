@@ -1,5 +1,6 @@
 import { BrainError } from "../core/errors.js";
 import {
+  QA_NEEDS_BROWSING_RULE,
   buildDecisionSystemPrompt,
   formatStepUserPrompt,
   resolveDecisionWithRepair,
@@ -113,6 +114,7 @@ export class AnthropicBrain {
         type: "text",
         text: [
           "Answer the user's question concisely using only the page content and attached screenshot.",
+          QA_NEEDS_BROWSING_RULE,
           `QUESTION: ${question}`,
           `PAGE: ${title ?? ""} — ${url ?? ""}`,
           "",

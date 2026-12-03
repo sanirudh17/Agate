@@ -24,7 +24,8 @@ export const EXTENSION_TOOLS_DOC = [
   '- page.select({ elementId, value }): Choose <select> option.',
   '- page.upload({ elementId?, fileName }): Attach a user-uploaded file (by fileName) to a <input type="file"> on the page.',
   '- page.press({ key }): Press key ("Enter", "Escape", "Tab", "ArrowDown").',
-  '- page.scroll({ dx?: 0, dy?: 600 }): Scroll viewport.',
+  '- page.scroll({ dx?: 0, dy?: 600 }): Scroll viewport. Page text in the observation follows the scroll position.',
+  '- page.find({ text }): Search the WHOLE page (below the view too) for words, get each match with the text around it, and scroll to the first. Use it for anything far down a long page (reviews, comments, a row, a section) instead of scrolling step by step.',
   '- page.clickAt({ x, y }) / page.typeAt({ x, y, text, submit?: false }): Coordinate fallback for canvas/non-HTML cards.',
   '- page.copyAll({ key?: "copied", scope?: "auto"|"assistant"|"page" }): Copy clean page or latest AI reply to memory[key].',
   '- page.pasteMemory({ elementId, key, prefix?: "", submit?: false }): Paste memory[key] into input/ChatGPT composer.',
@@ -169,7 +170,9 @@ export function pruneObservationForTask(observation, task = "", maxElements = 65
   return {
     ...observation,
     elements: kept,
-    text: String(observation.text ?? "").slice(0, 900),
+    // Enough of the page to read a result, a review or a table section (it follows the scroll
+    // position), not just its header: ~750 tokens.
+    text: String(observation.text ?? "").slice(0, 3000),
   };
 }
 
@@ -1084,7 +1087,8 @@ export async function startAcpBridge({
               ? `HEADINGS: ${page.headings.map((h) => h.text || h).filter(Boolean).slice(0, 20).join(" | ")}`
               : "",
             attachNote,
-            String(page.text ?? "").slice(0, 12000),
+            // Long pages (reviews, comments, long tables) are read whole up to ~6k tokens.
+            String(page.text ?? "").slice(0, 24000),
           ].filter(Boolean);
           // Skip attaching live viewport screenshot on YouTube transcript Q&A or large multi-page text PDFs (>400 chars extracted)
           // while preserving multimodal viewport screenshots for scanned/short PDFs and general page Q&A.

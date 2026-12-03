@@ -1705,10 +1705,26 @@ if ($env:AGATE_WARM_ONLY) { exit 0 }
 
 $script:uiaMap = @{}
 $script:uiaRefHwnd = @{}
+# Name and role each @dN ref had when it was read, to find the control again if the app rebuilds it.
+$script:uiaRefName = @{}
 $script:lastTargetHwnd = 0
 $script:pendingForeground = $null
 $script:uiaGen = 0
 $script:prevSnapshotByWindow = @{}
+
+# An Office app's program (Click-to-Run or MSI, 64- or 32-bit), else its Start Menu shortcut.
+function Find-OfficeApp([string]$exeName, [string]$label) {
+  foreach ($d in @($env:ProgramFiles, ${env:ProgramFiles(x86)})) {
+    if (-not $d) { continue }
+    foreach ($sub in @("Microsoft Office\root\Office16", "Microsoft Office\Office16", "Microsoft Office\root\Office15", "Microsoft Office\Office15")) {
+      $p = Join-Path (Join-Path $d $sub) $exeName
+      if (Test-Path -LiteralPath $p) { return @($p, $label, [IO.Path]::GetFileNameWithoutExtension($exeName)) }
+    }
+  }
+  $inst = Find-InstalledApp $label
+  if ($null -ne $inst) { return $inst }
+  return @($exeName, $label, [IO.Path]::GetFileNameWithoutExtension($exeName))
+}
 
 function Resolve-KnownExecutable([string]$name) {
   switch -Regex ($name.Trim().ToLowerInvariant()) {
@@ -1720,6 +1736,14 @@ function Resolve-KnownExecutable([string]$name) {
     "^(file )?explorer$" { return @("explorer.exe", "File Explorer", "explorer") }
     "^(terminal|wt)$" { return @("wt.exe", "Terminal", "WindowsTerminal") }
     "^((windows )?settings)$" { return @("ms-settings:", "Settings", "ApplicationFrameHost|SystemSettings") }
+    "^((microsoft|ms) )?excel$" { return (Find-OfficeApp "EXCEL.EXE" "Excel") }
+    "^((microsoft|ms) )?word$" { return (Find-OfficeApp "WINWORD.EXE" "Word") }
+    "^((microsoft|ms) )?powerpoint$" { return (Find-OfficeApp "POWERPNT.EXE" "PowerPoint") }
+    "^(ms ?paint|(microsoft )?paint)$" { return @("mspaint.exe", "Paint", "mspaint") }
+    "^vlc( media player)?$" {
+      foreach ($d in @($env:ProgramFiles, ${env:ProgramFiles(x86)})) { $v = Join-Path $d "VideoLAN\VLC\vlc.exe"; if ($d -and (Test-Path -LiteralPath $v)) { return @($v, "VLC media player", "vlc") } }
+      return @("vlc.exe", "VLC media player", "vlc")
+    }
     default {
       # An exe path: its windows are found by process ("seek.exe" -> process seek).
       if ($name -match '\.exe$' -and $name -match '[\\/]') {
@@ -1880,7 +1904,7 @@ function Take-UiaSnapshot([string]$appFilter, [int]$maxDepth, [int]$maxNodes, [s
     try { $targetHwnd = [long][UniversalNativeInput]::RootOf([IntPtr]$target.Current.NativeWindowHandle) } catch {}
   }
   if ($targetHwnd -ne 0) { $script:lastTargetHwnd = $targetHwnd; [UniversalDesktopOverlay]::SetTarget([long]$targetHwnd) }
-  if ([string]::IsNullOrWhiteSpace($rootRef)) { $script:uiaMap = @{}; $script:uiaRefHwnd = @{} }
+  if ([string]::IsNullOrWhiteSpace($rootRef)) { $script:uiaMap = @{}; $script:uiaRefHwnd = @{}; $script:uiaRefName = @{} }
   $isChromiumWin = $false
   try {
     $th = [IntPtr]$target.Current.NativeWindowHandle
@@ -1997,6 +2021,7 @@ function Take-UiaSnapshot([string]$appFilter, [int]$maxDepth, [int]$maxNodes, [s
           $ref = "@d$idx"
           $script:uiaMap[$ref] = $node
           $script:uiaRefHwnd[$ref] = $targetHwnd
+          $script:uiaRefName[$ref] = @{ name = [string]$c.Name; role = $role }
           $r = $c.BoundingRectangle
           $rect = $null
           if (-not [double]::IsInfinity($r.Left) -and -not [double]::IsNaN($r.Left)) {
@@ -2433,10 +2458,33 @@ function Invoke-TargetAction([string]$target, [string]$appFilter, [string]$purpo
     Start-Sleep -Milliseconds 150
     $r = Resolve-TargetRef $target $appFilter $purpose
   }
+  if (-not $r.ok) { $r = Resolve-StaleByName $r $target $appFilter $purpose }
   if (-not $r.ok) { return $r }
   $res = if ($purpose -eq "fill") { Invoke-RefFill $r.ref $text $delivery } else { Invoke-RefClick $r.ref $delivery $fast }
+  if (-not $res.ok -and [string]$res.code -eq "STALE_REF") {
+    $again = Resolve-StaleByName $res $target $appFilter $purpose
+    if ($again.ok) {
+      $res = if ($purpose -eq "fill") { Invoke-RefFill $again.ref $text $delivery } else { Invoke-RefClick $again.ref $delivery $fast }
+      $r = $again
+    }
+  }
   if ($r.name) { $res.target = $r.name; $res.role = $r.role; if ($r.ambiguous) { $res.ambiguous = $r.ambiguous } }
+  if ($r.reResolved) { $res.reResolved = $r.reResolved }
   return $res
+}
+
+# A @dN ref whose control the app rebuilt (a menu that re-rendered, a page that refreshed): find the
+# control again by the name and role it had in the snapshot. Only an unambiguous match counts.
+function Resolve-StaleByName($failed, [string]$target, [string]$appFilter, [string]$purpose) {
+  if ([string]$failed.code -ne "STALE_REF" -or $target -notmatch '^@?d\d+$') { return $failed }
+  $k = if ($target.StartsWith("@")) { $target } else { "@$target" }
+  $meta = $script:uiaRefName[$k]
+  if ($null -eq $meta -or [string]::IsNullOrWhiteSpace([string]$meta.name)) { return $failed }
+  $r2 = Resolve-TargetRef ([string]$meta.name) $appFilter $purpose
+  if (-not $r2.ok -or $r2.ambiguous) { return $failed }
+  if ($meta.role -and $r2.role -and [string]$r2.role -ne [string]$meta.role) { return $failed }
+  $r2.reResolved = "$k was rebuilt by the app; used the control named '$($meta.name)'"
+  return $r2
 }
 
 function Get-RefTarget([string]$ref) {
@@ -2756,11 +2804,28 @@ function Restore-UserForeground([IntPtr]$prevFg, $res) {
 
 # Open (or find) an app WITHOUT taking the user's foreground: start it, wait for its window, and hand
 # the foreground straight back if the new window grabbed it. Returns the window handle (0 if none).
-function Start-AppInBackground([string]$app, [string]$title, [bool]$allowLaunch = $true) {
+# A program that can be started with a file argument: a full path that exists, or a name on PATH.
+function Test-LaunchableProgram([string]$exe) {
+  if (-not $exe -or $exe -match '^[a-z][a-z0-9+.-]+:') { return $false }
+  if ([IO.Path]::IsPathRooted($exe)) { return (Test-Path -LiteralPath $exe) }
+  return [bool](Get-Command $exe -CommandType Application -ErrorAction SilentlyContinue)
+}
+
+function Start-AppInBackground([string]$app, [string]$title, [bool]$allowLaunch = $true, [string]$file = "") {
   $tsw = [Diagnostics.Stopwatch]::StartNew()
   $pair = Resolve-KnownExecutable $app
   $needle = if ($title) { $title } else { [string]$pair[1] }
   $expectedProc = if ($title) { "" } elseif ($pair.Count -ge 3) { [string]$pair[2] } else { "" }
+  if ($file) {
+    # A document or folder opens in a window titled by its name ("Budget.xlsx - Excel", "Reports"):
+    # find that window, not some other window of the same app.
+    $file = [Environment]::ExpandEnvironmentVariables($file.Trim('"'))
+    $leaf = [IO.Path]::GetFileName($file.TrimEnd('\', '/'))
+    $needle = [regex]::Replace($leaf, '\.[A-Za-z0-9]{1,5}$', '')
+    $expectedProc = ""
+    # Never hand an app a path that is not there: it would open an error dialog in the app.
+    if (-not (Test-Path -LiteralPath $file)) { return @{ hwnd = 0; launched = $false; title = $needle; code = "FILE_NOT_FOUND"; error = "FILE_NOT_FOUND: no file or folder at '$file'" } }
+  }
   $h = [UniversalNativeInput]::FindWindowByTitle($needle, $expectedProc)
   # A hidden or cloaked window (a suspended UWP app such as Settings after it was closed, Explorer's
   # pre-made window) has no usable UI: open the app properly instead of driving an empty window.
@@ -2768,11 +2833,17 @@ function Start-AppInBackground([string]$app, [string]$title, [bool]$allowLaunch 
   if ($h -ne [IntPtr]::Zero) { return @{ hwnd = [long]$h; launched = $false; title = $needle } }
   if (-not $allowLaunch) { return @{ hwnd = 0; launched = $false; title = $needle } }
   $prevFg = [UniversalNativeInput]::GetForegroundWindow()
+  $quotedFile = if ($file) { '"' + $file + '"' } else { "" }
   if ([string]$pair[0] -eq "explorer.exe") {
     # A bare explorer.exe from a background process only pokes the shell and opens nothing;
     # with a folder it opens a real window. Minimized, so it can't take the user's focus.
     $xp = Join-Path $env:WINDIR "explorer.exe"
-    if ([UniversalNativeInput]::LaunchQuiet($xp, "shell:MyComputerFolder") -eq 0) { Start-Process -FilePath "explorer.exe" -ArgumentList "shell:MyComputerFolder" -WindowStyle Minimized }
+    $where = if ($file) { $quotedFile } else { "shell:MyComputerFolder" }
+    if ([UniversalNativeInput]::LaunchQuiet($xp, $where) -eq 0) { Start-Process -FilePath "explorer.exe" -ArgumentList $where -WindowStyle Minimized }
+  } elseif ($file -and -not (Test-LaunchableProgram ([string]$pair[0]))) {
+    # No program path for this app (a Store app, an unknown name): the file's own default app opens it.
+    $launchedPid = 0
+    Start-Process -FilePath $file
   } else {
     $launchedPid = 0
     $exe = [string]$pair[0]
@@ -2781,8 +2852,10 @@ function Start-AppInBackground([string]$app, [string]$title, [bool]$allowLaunch 
     else {
       # Born minimized and inactive (CreateProcess needs a full path; resolve bare names like calc.exe).
       $full = if ([System.IO.Path]::IsPathRooted($exe)) { $exe } else { $c = Get-Command $exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1; if ($c) { $c.Source } else { "" } }
-      if ($full -and $full -notmatch '\.(lnk|url|bat|cmd)$') { $launchedPid = [UniversalNativeInput]::LaunchQuiet($full, "") }
-      if ($launchedPid -eq 0) { $launchedPid = (Start-Process -FilePath $exe -PassThru).Id }
+      if ($full -and $full -notmatch '\.(lnk|url|bat|cmd)$') { $launchedPid = [UniversalNativeInput]::LaunchQuiet($full, $quotedFile) }
+      if ($launchedPid -eq 0) {
+        $launchedPid = if ($file) { (Start-Process -FilePath $exe -ArgumentList $quotedFile -PassThru).Id } else { (Start-Process -FilePath $exe -PassThru).Id }
+      }
     }
   }
   $tStarted = $tsw.ElapsedMilliseconds
@@ -2997,7 +3070,8 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
         $expectedProc = if ($req.title) { "" } elseif ($pair.Count -ge 3) { [string]$pair[2] } else { "" }
         [UniversalDesktopOverlay]::Show("Opening $needle")
         if ([string]$req.delivery -ne "foreground") {
-          $bg = Start-AppInBackground $target ([string]$req.title)
+          $bg = Start-AppInBackground $target ([string]$req.title) $true ([string]$req.file)
+          if ($bg.code) { $res = @{ ok = $false; code = [string]$bg.code; error = [string]$bg.error }; break }
           if ([long]$bg.hwnd -eq 0) { throw "Launched '$exe' but no matching window '$needle' appeared within 8s" }
           $script:lastTargetHwnd = [long]$bg.hwnd
           $res = @{ ok = $true; hwnd = [long]$bg.hwnd; app = $target; launched = [bool]$bg.launched; focused = $false }
@@ -3447,11 +3521,12 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
             [UniversalDesktopOverlay]::Show("Opening $lNeedle")
             $lHwnd = 0
             $lLaunched = $false
+            $lCode = ""; $lErr = ""
             if ($delivery -ne "foreground") {
               # Same as the launch command: open (or find) it in the background, keep the user's focus.
               $movesFocus = $false
-              $lBg = Start-AppInBackground $lTarget ([string]$step.title)
-              $lHwnd = [long]$lBg.hwnd; $lLaunched = [bool]$lBg.launched
+              $lBg = Start-AppInBackground $lTarget ([string]$step.title) $true ([string]$step.file)
+              $lHwnd = [long]$lBg.hwnd; $lLaunched = [bool]$lBg.launched; $lCode = [string]$lBg.code; $lErr = [string]$lBg.error
             } else { $lHwnd = [UniversalNativeInput]::FocusWindow($lNeedle, $lProc) }
             if ($lHwnd -eq 0 -and $delivery -eq "foreground") {
               Start-Process -FilePath $lPair[0]
@@ -3463,7 +3538,9 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
                 Start-Sleep -Milliseconds 60
               }
             }
-            if ($lHwnd -eq 0) {
+            if ($lHwnd -eq 0 -and $lCode) {
+              $sres = @{ ok = $false; code = $lCode; error = $lErr }
+            } elseif ($lHwnd -eq 0) {
               $sres = @{ ok = $false; error = "Launched '$($lPair[0])' but no window matching '$lNeedle' appeared" }
             } else {
               [UniversalDesktopOverlay]::ShowAtWindow($lHwnd, "Opened $lNeedle")

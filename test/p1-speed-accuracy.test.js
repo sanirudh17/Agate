@@ -273,7 +273,9 @@ test("Desktop: Explorer, Electron apps and scroll-to (Explorer/GOAT field tests)
   const cli = readFileSync(new URL("../src/cli.js", import.meta.url), "utf8");
   // File Explorer means a visible folder window, opened with a folder so it really appears.
   assert.match(worker, /"CabinetWClass"/);
-  assert.match(worker, /-ArgumentList "shell:MyComputerFolder" -WindowStyle Minimized/);
+  // (A folder the task names, else This PC.)
+  assert.match(worker, /\$where = if \(\$file\) \{ \$quotedFile \} else \{ "shell:MyComputerFolder" \}/);
+  assert.match(worker, /-ArgumentList \$where -WindowStyle Minimized/);
   // Late self-activation is handed back even when no further command arrives.
   assert.match(worker, /public static void GuardForeground\(IntPtr prev, uint pid, int ms\)/);
   // fill then key Enter: the key goes to the filled field.

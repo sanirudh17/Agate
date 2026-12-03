@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { BrainError } from "../core/errors.js";
 import {
+  QA_NEEDS_BROWSING_RULE,
   buildDecisionSystemPrompt,
   formatStepUserPrompt,
   resolveDecisionWithRepair,
@@ -658,6 +659,7 @@ export class AcpBrain {
         text: [
           "Answer the user's question about this web page or video.",
           sourceRule,
+          QA_NEEDS_BROWSING_RULE,
           "",
           `QUESTION: ${question}`,
           `PAGE: ${title ?? ""} — ${url ?? ""}`,

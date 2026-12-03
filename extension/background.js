@@ -40,6 +40,16 @@ function sendTabMessage(tabId, message, timeoutMs = 8000) {
   });
 }
 
+// The Q&A model's marker (QA_NEEDS_BROWSING in src/brains/prompt.js), or an answer that says the
+// open page lacks it and something else must be visited.
+function needsBrowsing(text) {
+  const t = String(text || "").trim();
+  if (/^\W{0,3}NEEDS_BROWSING\b/.test(t)) return true;
+  return t.length < 900 &&
+    /\b(?:not|no|nothing|none)\b[^.\n]{0,80}\b(?:on|in|from) (?:the |this )?(?:current|provided|open|given)? ?(?:page|tab|homepage|screen)\b/i.test(t) &&
+    /\b(?:you would need to|you'd need to|need to (?:navigate|go|search|visit|open)|navigate to|search (?:for|on)|visit)\b/i.test(t);
+}
+
 function classifyIntent(task, tabUrl = "") {
   const t = String(task || "").trim();
   const u = String(tabUrl || "").trim();
@@ -103,9 +113,11 @@ const DESKTOP_APPS = [
   [/\bsticky notes\b/i, "Sticky Notes"],
   [/\bcharacter map\b/i, "Character Map"],
   [/\b(?:clock app|alarms (?:&|and) clock)\b/i, "Clock"],
-  [/\b(?:microsoft word|ms word|word app)\b/i, "Word"],
-  [/\b(?:microsoft excel|ms excel|excel app)\b/i, "Excel"],
-  [/\b(?:microsoft powerpoint|powerpoint app)\b/i, "PowerPoint"],
+  // "in Word" only with a capital W ("in a word" stays prose); a .docx/.xlsx/.pptx file names its app.
+  [/\b(?:[Mm]icrosoft [Ww]ord|MS [Ww]ord|ms word|[Ww]ord app)\b|\b(?:in|open|using|with|launch|start|into) Word\b|\.docx?\b/, "Word"],
+  [/\b(?:microsoft excel|ms excel|excel app|(?:in|open|using|with|launch|start|into) excel)\b|\.(?:xlsx|xlsm|xls)\b/i, "Excel"],
+  [/\b(?:microsoft powerpoint|powerpoint app|(?:in|open|using|with|launch|start|into) powerpoint)\b|\.pptx?\b/i, "PowerPoint"],
+  [/\bvlc\b/i, "vlc"],
   [/\b(?:outlook app|new outlook)\b/i, "Outlook"],
   [/\bonenote\b/i, "OneNote"],
   [/\b(?:windows terminal|command prompt)\b/i, "Terminal"],
@@ -125,7 +137,14 @@ function detectDesktopTask(task) {
   // A web task, or one about the open page ("the mortgage calculator on this page"), unless it says
   // app/Windows explicitly. (The desktop tools stay available to the model either way.)
   if ((WEB_HINT_RE.test(t) || PAGE_HINT_RE.test(t)) && !EXPLICIT_APP_RE.test(t)) return null;
-  return { app: hit ? hit[1] : "", pageNeeded: PAGE_HINT_RE.test(t) };
+  return { app: hit ? hit[1] : "", file: hit ? taskFilePath(t) : "", pageNeeded: PAGE_HINT_RE.test(t) };
+}
+
+/** A Windows path the task names ("open C:\\Reports\\Q3.xlsx in Excel"): quoted, or up to the next space. */
+function taskFilePath(t) {
+  const m = String(t || "").match(/"([A-Za-z]:[\\/][^"]+)"|'([A-Za-z]:[\\/][^']+)'|([A-Za-z]:[\\/][^\s"'<>|,;]*)/);
+  if (!m) return "";
+  return (m[1] || m[2] || m[3]).replace(/[.,;:!?)]+$/, "");
 }
 
 function isDesktopTool(tool) {
@@ -135,7 +154,7 @@ function isDesktopTool(tool) {
 function describeDesktopAction(action) {
   const a = action.args || {};
   const target = a.target || (a.elementId ? `@${a.elementId}` : "");
-  if (action.tool === "desktop.launch") return a.app || a.name || target || "";
+  if (action.tool === "desktop.launch") return [a.app || a.name || target || "", a.file || a.path || ""].filter(Boolean).join(" ");
   if (action.tool === "desktop.click") return target;
   if (action.tool === "desktop.fill") return target;
   if (action.tool === "desktop.key") return a.key || "";
@@ -1583,6 +1602,7 @@ async function runExtensionTask({
   }
 
   if (intent.kind === "qa") {
+    let escalateToAct = false;
     try {
       const tRead = performance.now();
       const tabUrl = String(tab.url || "");
@@ -1694,18 +1714,32 @@ async function runExtensionTask({
         attachments,
         screenshotBase64,
       });
-      post({
-        type: "decision",
-        step: 1,
-        decideMs: Math.round(performance.now() - tAns),
-        thought: `Answered via ${ans.model}`,
-        detail: `Provider/Model: ${ans.model}\nReasoning: ${effort}\nQuestion: ${task}`,
-      });
-      post({ type: "done", summary: ans.text, totalMs: Math.round(performance.now() - runStart) });
+      // The open page can't answer (the question is about another site, or needs a search): go and
+      // find it, as a browsing task, instead of replying "it's not on this page".
+      if (needsBrowsing(ans.text) && !ready.restricted) {
+        escalateToAct = true;
+        post({
+          type: "decision",
+          step: 1,
+          decideMs: Math.round(performance.now() - tAns),
+          thought: "Not on this page: going to find it",
+          detail: `Provider/Model: ${ans.model}\nThe open page does not answer this, so the agent browses for it.`,
+        });
+      } else {
+        post({
+          type: "decision",
+          step: 1,
+          decideMs: Math.round(performance.now() - tAns),
+          thought: `Answered via ${ans.model}`,
+          detail: `Provider/Model: ${ans.model}\nReasoning: ${effort}\nQuestion: ${task}`,
+        });
+        post({ type: "done", summary: ans.text, totalMs: Math.round(performance.now() - runStart) });
+      }
     } catch (err) {
       post({ type: "error", error: err.message });
     }
-    return;
+    if (!escalateToAct) return;
+    intent = { kind: "act" };
   }
 
   const noSubmit = /\b(?:do\s+not|don'?t|never|without)\s+(?:submit|send|finish|turn\s+in)\b/i.test(task);
@@ -1734,6 +1768,7 @@ async function runExtensionTask({
       active: Boolean(desktopTask),
       only: Boolean(desktopTask && !desktopTask.pageNeeded),
       app: desktopTask?.app || "",
+      file: desktopTask?.file || "",
       snapshot: "",
       fresh: true,
     },
@@ -1842,7 +1877,11 @@ async function runExtensionTask({
     if (run.desktop.only && run.desktop.app) {
       // The task names its app: open it (or attach to it) before the first decision, so the model
       // plans with the app's real control names instead of guessing them, often a whole step sooner.
-      await runDesktopGroup(run, [{ tool: "desktop.launch", args: { app: run.desktop.app } }], { step: 0, bridgeUrl, history, emitRunEvent });
+      // A document the task names opens in the app right away (a folder, for File Explorer).
+      const f = run.desktop.file;
+      const hasExt = /\.[A-Za-z0-9]{1,5}$/.test(f);
+      const file = f && (run.desktop.app === "File Explorer" ? !hasExt : hasExt) ? f : "";
+      await runDesktopGroup(run, [{ tool: "desktop.launch", args: { app: run.desktop.app, ...(file ? { file } : {}) } }], { step: 0, bridgeUrl, history, emitRunEvent });
       if (run.stopped) throw new Error("__STOPPED__");
     } else if (run.desktop.active) {
       // Start the desktop worker now, in parallel with the first model call (~1 s saved).
@@ -1943,7 +1982,28 @@ async function runExtensionTask({
             message: `Your turn (${obs.handoff.kind})`,
           })
           .catch(() => {});
-        await checkpoint();
+        // Many walls clear by themselves (a "checking your browser" / JS challenge that redirects back
+        // to the page), or the user solves it right there in the window: watch the page and carry on
+        // as soon as it is gone, without waiting for a Resume click.
+        const handoffKind = obs.handoff.kind;
+        const watch = setInterval(async () => {
+          if (!run.paused || run.stopped || currentRun !== run) return clearInterval(watch);
+          const again = await sendTabMessage(run.tabId, { type: "UA_OBSERVE" }, 3000).catch(() => null);
+          const o = again?.observation;
+          if (o && !o.handoff?.required && (o.elements?.length || String(o.text || "").length > 200)) {
+            clearInterval(watch);
+            if (!run.paused || run.stopped) return;
+            run.paused = false;
+            run.statusMessage = "Working…";
+            post({ type: "state", state: "running", message: `The ${handoffKind} page cleared: carrying on` });
+            for (const r of run.resumeWaiters.splice(0)) r();
+          }
+        }, 1500);
+        try {
+          await checkpoint();
+        } finally {
+          clearInterval(watch);
+        }
         continue;
       }
 
@@ -2065,7 +2125,7 @@ async function runExtensionTask({
           type: "action",
           step,
           tool: action.tool,
-          label: action.args?.elementId ? `@${action.args.elementId}` : action.args?.url || action.args?.key || "",
+          label: action.args?.elementId ? `@${action.args.elementId}` : action.args?.url || action.args?.key || (action.tool === "page.find" ? String(action.args?.text ?? action.args?.query ?? "") : ""),
           actionMs,
           ok: result.ok,
           verdict: result.verdict,
@@ -2735,6 +2795,12 @@ async function handleRelayCommand(command, args = {}) {
   // Same as the panel's Stop button.
   if (command === "agent.stop") {
     return stopRun(null, "Stopped by user");
+  }
+
+  // Whether a run is going, and whether it waits for the user (CAPTCHA, sign-in, a password).
+  if (command === "agent.status") {
+    const run = currentRun && !currentRun.stopped ? currentRun : null;
+    return { ok: true, running: Boolean(run), paused: Boolean(run?.paused), message: run?.statusMessage || "", tabId: run?.tabId ?? null };
   }
 
   // Choose the side panel's model from outside (CLI / agent): saved like the panel's own picker.

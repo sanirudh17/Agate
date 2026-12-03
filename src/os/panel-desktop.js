@@ -12,7 +12,7 @@ import { parseKeyChord } from "./computer-use.js";
 
 export const DESKTOP_TOOLS_DOC = [
   "- WINDOWS APPS (desktop.*): only for installed Windows apps (Calculator, Notepad, File Explorer, Settings, Paint, Word…), never for websites. They run in the background without taking the user's screen.",
-  '- desktop.launch({ app }): Open or attach to an app ("calc", "notepad", "File Explorer"). Its controls come back in DESKTOP APP.',
+  '- desktop.launch({ app, file? }): Open or attach to an app ("calc", "notepad", "File Explorer"). Its controls come back in DESKTOP APP. file: a full path to open in it (a document in "Excel"/"Word", a folder in "File Explorer"); that file\'s window becomes the target.',
   '- desktop.click({ target }): Click a control by its name ("Seven", "Save") or @dN ref from DESKTOP APP.',
   '- desktop.fill({ target, text, submit?: false }): Put text into an edit box (name or @dN); submit:true presses Enter (not in store apps: there, fill and then click the suggestion or button).',
   '- desktop.key({ key }): Key or chord ("Enter", "Escape", "Ctrl+S").  desktop.type({ text }): Type at the focused control. Store apps (Calculator, Settings) refuse background keys: use desktop.click / desktop.fill by name there.',
@@ -28,6 +28,12 @@ const GONE_CODES = new Set(["NO_TARGET_WINDOW", "WINDOW_NOT_FOUND", "TARGET_GONE
 // Store apps (Settings, Calculator) nest their page content 6-8 levels down: depth 5 shows only the
 // title bar and the navigation. Depth 9 reads the whole page in ~0.25 s.
 const SNAPSHOT_DEPTH = 9;
+
+/** The part of a window title that names an opened file or folder: "C:\\a\\Budget.xlsx" -> "Budget". */
+export function fileWindowName(file) {
+  const leaf = String(file).replace(/[\\/]+$/, "").split(/[\\/]/).pop() || String(file);
+  return leaf.replace(/\.[a-z0-9]{1,5}$/i, "");
+}
 
 /** Turn desktop.* actions into worker batch steps; owner[i] = the action that produced step i. */
 export function toWorkerSteps(actions, { app = "", fresh = false } = {}) {
@@ -50,8 +56,11 @@ export function toWorkerSteps(actions, { app = "", fresh = false } = {}) {
     if (tool === "desktop.launch") {
       const launchApp = wantApp || String(args.name || args.target || "").trim();
       if (!launchApp) return;
-      push({ op: "launch", app: launchApp }, idx);
-      current = launchApp;
+      const file = String(args.file ?? args.path ?? "").trim();
+      push({ op: "launch", app: launchApp, ...(file ? { file } : {}) }, idx);
+      // A file opens in its own window, titled by the file (or folder) name: later steps go to that
+      // window, never to another window of the same app the user has open.
+      current = file ? fileWindowName(file) : launchApp;
       targeted = true;
       return;
     }

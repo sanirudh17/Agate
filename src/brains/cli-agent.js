@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BrainError } from "../core/errors.js";
 import {
+  QA_NEEDS_BROWSING_RULE,
   buildDecisionSystemPrompt,
   formatStepUserPrompt,
   resolveDecisionWithRepair,
@@ -195,12 +196,13 @@ export class CliAgentBrain {
     const prompt = [
       "Answer the user's question about this web page.",
       "Be concise. Use only the provided page content.",
+      QA_NEEDS_BROWSING_RULE,
       "",
       `QUESTION: ${question}`,
       `PAGE: ${title ?? ""} — ${url ?? ""}`,
       "",
       "PAGE TEXT:",
-      String(pageText ?? "").slice(0, 12000),
+      String(pageText ?? "").slice(0, 24000),
     ].join("\n");
 
     const args = buildCliArgs(this.providerId, this.model, this.effort, this.cwd);
