@@ -8,6 +8,7 @@ import { extractDocumentText, isRichDocumentFile } from "../core/doc-extract.js"
 import { detectHandoffGate, fenceUntrustedContent, PROMPT_INJECTION_FENCE_RULE } from "../core/security.js";
 import { extractYouTubeVideoId, fetchYouTubeTranscript } from "../core/youtube.js";
 import { preferredAgateBrowser } from "../core/agate-browser.js";
+import { withBrowserWindowUnderneath } from "../os/window-peek.js";
 import { DEFAULT_ACP_BRIDGE_PORT, startAcpBridge } from "../daemon/acp-bridge.js";
 
 const MIME_BY_EXT = {
@@ -254,6 +255,7 @@ export async function callExtensionRelay(
     const err = new Error(resp.data?.error || resp.data?.result?.error || `Relay error (HTTP ${resp.res.status})`);
     err.code = resp.data?.code || resp.data?.result?.code || (resp.res.status === 504 ? "TIMEOUT" : undefined);
     if (resp.data?.lastBrowser) err.lastBrowser = resp.data.lastBrowser;
+    if (resp.data?.result && typeof resp.data.result === "object") err.result = resp.data.result;
     if (Array.isArray(resp.data?.connectedBrowsers)) err.connectedBrowsers = resp.data.connectedBrowsers;
     throw err;
   }
@@ -1151,11 +1153,18 @@ export function createAgateMcpHandler({
       return { content: [{ type: "text", text: JSON.stringify(res) }] };
     }
     if (name === "browser_screenshot") {
-      const res = await relayCaller(
-        "page.screenshot",
-        { tabId: args.tabId, format: args.format || "jpeg" },
-        relayOpts,
-      );
+      const shoot = () => relayCaller("page.screenshot", { tabId: args.tabId, format: args.format || "jpeg" }, relayOpts);
+      let res;
+      try {
+        res = await shoot();
+      } catch (err) {
+        // Agate's window is minimized so it never covers the user's screen. Restore it natively,
+        // underneath every other window and without focus, for this one capture.
+        const info = err?.result;
+        if (err?.code !== "WINDOW_MINIMIZED" || !info?.windowTitle) throw err;
+        res = await withBrowserWindowUnderneath(info.windowTitle, shoot);
+        if (!res) throw err;
+      }
       if (res.data) {
         const digest = createHash("sha256").update(res.data).digest("hex");
         const key = `tab:${res.tabId ?? args.tabId ?? "active"}`;

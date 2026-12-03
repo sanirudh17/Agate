@@ -2347,8 +2347,12 @@ async function agentWindow() {
 async function createTabInAgentWindow(url, active = true) {
   const existing = await agentWindow();
   if (existing) return chrome.tabs.create({ url, windowId: existing.id, active });
-  // focused:false: the window opens behind the user's app and never takes the keyboard.
-  const win = await chrome.windows.create({ url, focused: false, type: "normal", width: 1280, height: 900 });
+  // Minimized and unfocused: a focused:false window still opens on top of the user's apps (Chromium
+  // shows it without activating it), covering the screen. Minimized, it only appears in the taskbar;
+  // reading, clicking and typing all work there, and screenshots render through DevTools.
+  // (focused:false must not be passed: Chromium then shows the window inactive at normal size and
+  // ignores the minimized state.)
+  const win = await chrome.windows.create({ url, type: "normal", state: "minimized" });
   agentWindowId = win.id;
   chrome.storage.local.set({ agentWindowId: win.id }).catch(() => {});
   return win?.tabs?.[0] || null;
@@ -2627,12 +2631,26 @@ async function handleRelayCommand(command, args = {}) {
     if (!tab) return { ok: false, error: `Tab ${tabId} not found` };
     // captureVisibleTab only sees the active tab: show the agent's tab for one frame, then give the
     // user's tab back immediately.
+    const ownWindow = await isAgentWindowTab(tab);
+    const win0 = await chrome.windows.get(tab.windowId).catch(() => null);
     let restoreTabId = null;
     if (!tab.active) {
-      const [userTab] = await chrome.tabs.query({ active: true, windowId: tab.windowId }).catch(() => []);
-      restoreTabId = userTab?.id ?? null;
+      // In Agate's own window the agent's tab simply stays in front; only a user window gets its tab back.
+      if (!ownWindow) {
+        const [userTab] = await chrome.tabs.query({ active: true, windowId: tab.windowId }).catch(() => []);
+        restoreTabId = userTab?.id ?? null;
+      }
       await chrome.tabs.update(tabId, { active: true }).catch(() => {});
       await new Promise((r) => setTimeout(r, 120));
+    }
+    // Chromium draws nothing for a minimized window, and restoring it through the extension API
+    // activates it (focused:false is ignored on restore). Agate's MCP server restores it natively
+    // underneath the user's apps and asks again; the extension never steals focus to take a picture.
+    if (win0?.state === "minimized") {
+      if (restoreTabId) await chrome.tabs.update(restoreTabId, { active: true }).catch(() => {});
+      const fresh = await chrome.tabs.get(tabId).catch(() => tab);
+      return { ok: false, code: "WINDOW_MINIMIZED", tabId, windowId: tab.windowId, windowTitle: fresh?.title || "", agentWindow: ownWindow,
+        error: "The tab's window is minimized; use browser_snapshot or browser_read, which work in the background." };
     }
     const format = args.format === "png" ? "png" : "jpeg";
     const quality = format === "jpeg" ? Math.max(30, Math.min(95, Number(args.quality) || 70)) : undefined;
@@ -2640,6 +2658,9 @@ async function handleRelayCommand(command, args = {}) {
       let dataUrl;
       let via = "tab";
       try {
+        // Agate's window sits behind the user's apps, where captureVisibleTab only times out: go
+        // straight to DevTools unless the user is looking at it.
+        if (ownWindow && (await windowHasOsFocus(tab.windowId)) !== true) throw new Error("agent window in background");
         dataUrl = await withTimeout(
           chrome.tabs.captureVisibleTab(tab.windowId, quality ? { format, quality } : { format }),
           1500,
@@ -2649,8 +2670,6 @@ async function handleRelayCommand(command, args = {}) {
         via = "devtools";
         // A window that has never been on screen (Agate's window behind a maximized app) has no frame
         // to copy. DevTools can render one on demand; attach only for this single capture.
-        const win = await chrome.windows.get(tab.windowId).catch(() => null);
-        if (win?.state === "minimized") throw captureErr;
         dataUrl = await captureViaDebugger(tabId, format, quality).catch(() => {
           throw captureErr;
         });
@@ -2664,9 +2683,9 @@ async function handleRelayCommand(command, args = {}) {
     } catch (err) {
       return {
         ok: false,
-        code: "WINDOW_MINIMIZED",
+        code: "CAPTURE_FAILED",
         tabId,
-        error: `Cannot capture screenshot while browser window is minimized (${err?.message || "captureVisibleTab failed"}). Use browser_snapshot or browser_read — DOM tools continue working in the background.`,
+        error: `Could not capture the tab (${err?.message || "captureVisibleTab failed"}). Use browser_snapshot or browser_read, which work in the background.`,
       };
     }
   }

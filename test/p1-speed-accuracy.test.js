@@ -150,7 +150,7 @@ test("live-test fixes stay in place (browser wake, nav race, Enter submit, scrol
 
 test("P2: agent window, dialog frames, name targeting, wait errors, agate adapter", async () => {
   const bg = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
-  assert.match(bg, /chrome\.windows\.create\(\{ url, focused: false/, "agent window opens without focus");
+  assert.match(bg, /chrome\.windows\.create\(\{ url, type: "normal", state: "minimized" \}\)/, "agent window opens minimized, never over the user's apps");
   assert.match(bg, /inAgentWindow = !\(args\.show === true/, "agent window is the default for tabs.open");
   assert.match(bg, /captureViaDebugger/, "covered never-painted windows still screenshot");
   assert.match(bg, /chrome\.storage\.local\.get\("agentWindowId"\)/, "agent window survives extension reloads");
@@ -177,7 +177,7 @@ test("P2: browser_wait that never matches is an error", async () => {
 
 test("P2: agent window, dialog frames, name targeting, agate adapter", async () => {
   const bg = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
-  assert.match(bg, /chrome\.windows\.create\(\{ url, focused: false/, "agent window opens without focus");
+  assert.match(bg, /chrome\.windows\.create\(\{ url, type: "normal", state: "minimized" \}\)/, "agent window opens minimized, never over the user's apps");
   assert.match(bg, /inAgentWindow = !\(args\.show === true/, "agent window is the default for tabs.open");
   assert.match(bg, /captureViaDebugger/, "covered never-painted windows still screenshot");
   assert.match(bg, /chrome\.storage\.local\.get\("agentWindowId"\)/, "agent window survives extension reloads");
@@ -321,4 +321,34 @@ test("Desktop: suspended apps reopen, Settings is known, failures say if retry i
   assert.match(worker, /\$res\.retry = "safe"/);
   assert.match(worker, /were done; don't repeat them/);
   assert.match(daemon, /\[retry: safe, nothing was changed\]/);
+});
+
+test("Never take over the screen: minimized agent window, quiet launch, foreground sentinel", () => {
+  const worker = readFileSync(new URL("../src/os/win32-uia-worker.ps1", import.meta.url), "utf8");
+  const ext = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
+  const server = readFileSync(new URL("../src/mcp/server.js", import.meta.url), "utf8");
+  const peek = readFileSync(new URL("../src/os/window-peek.js", import.meta.url), "utf8");
+  // Agate's browser window is born minimized (focused:false would make Chromium ignore that).
+  assert.match(ext, /chrome\.windows\.create\(\{ url, type: "normal", state: "minimized" \}\)/);
+  assert.doesNotMatch(ext, /chrome\.windows\.update\([^)]*state: "normal"/);
+  assert.match(ext, /code: "WINDOW_MINIMIZED", tabId, windowId: tab\.windowId, windowTitle/);
+  // Screenshots of it: restored natively underneath every window, without focus, then minimized again.
+  assert.match(server, /withBrowserWindowUnderneath\(info\.windowTitle, shoot\)/);
+  assert.match(peek, /SetWindowPos\(\$found, \[IntPtr\]1, 0, 0, 0, 0, 0x13\)/);
+  assert.match(peek, /ShowWindow\(\$found, 7\)/);
+  // Desktop apps start minimized and inactive (SW_SHOWMINNOACTIVE), as cua-driver does.
+  assert.match(worker, /public static int LaunchQuiet\(string exe, string args\)/);
+  assert.match(worker, /si\.show = 7/);
+  // A WinEvent foreground hook sends back apps that activate themselves (UWP on UIA Invoke).
+  assert.match(worker, /SetWinEventHook\(3, 3, IntPtr\.Zero, sentinelProc, 0, 0, 0x0002\)/);
+  assert.match(worker, /\[UniversalNativeInput\]::ArmSentinel\(\$opFg, \$opPid, 30000\)/);
+  assert.match(worker, /\[UniversalNativeInput\]::StartSentinel\(\)/);
+  // The overlay never outlines the whole screen and stays hidden while the user's window is guarded.
+  assert.match(worker, /if \(UniversalNativeInput\.SentinelActive\(\)\) return false;/);
+  assert.match(worker, /No on-screen target window \(off-screen, or not known yet\): draw nothing/);
+  assert.doesNotMatch(worker, /this\.lastFrame\.IsEmpty \? UniversalNativeInput\.GetFullScreenBounds\(\)/);
+  // Plain keys after a fill into a Win32 Edit are posted, no foreground needed.
+  assert.match(worker, /public static bool PostKeyToEdit\(IntPtr edit, ushort vk\)/);
+  // A failed batch past step 1 is never "safe, nothing was changed".
+  assert.match(worker, /\$res\.retry = if \(\$failedStep -eq 1\)/);
 });

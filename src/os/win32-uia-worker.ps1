@@ -5,7 +5,7 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 
-$nativeDll = Join-Path $env:TEMP "universal-cua-native-v52.dll"
+$nativeDll = Join-Path $env:TEMP "universal-cua-native-v65.dll"
 $nativeCs = @"
 using System;
 using System.Collections.Generic;
@@ -119,6 +119,32 @@ public class UniversalNativeInput {
       int n = GetClassName(hWnd, sb, sb.Capacity);
       return n > 0 ? sb.ToString() : "";
     } catch { return ""; }
+  }
+
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+  struct STARTUPINFOW { public int cb; public string r, d, t; public int x, y, xs, ys, xc, yc, fill, flags; public short show, r2; public IntPtr r3, si, so, se; }
+  [StructLayout(LayoutKind.Sequential)] struct PROCINFO { public IntPtr hp, ht; public int pid, tid; }
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  static extern bool CreateProcessW(string app, StringBuilder cmd, IntPtr pa, IntPtr ta, bool inherit, uint flags, IntPtr env, string cwd, ref STARTUPINFOW si, out PROCINFO pi);
+  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+
+  // Start an app minimized and never activated (SW_SHOWMINNOACTIVE, as cua-driver does), so it can't
+  // cover the user's screen or take the keyboard. Returns the pid, or 0 (the caller falls back).
+  public static int LaunchQuiet(string exe, string args) {
+    var si = new STARTUPINFOW(); si.cb = Marshal.SizeOf(typeof(STARTUPINFOW)); si.flags = 1; si.show = 7;
+    var cmd = new StringBuilder("\"" + exe + "\"" + (string.IsNullOrEmpty(args) ? "" : " " + args));
+    PROCINFO pi;
+    string cwd = null; try { cwd = System.IO.Path.GetDirectoryName(exe); if (!System.IO.Directory.Exists(cwd)) cwd = null; } catch { cwd = null; }
+    if (!CreateProcessW(null, cmd, IntPtr.Zero, IntPtr.Zero, false, 0, IntPtr.Zero, cwd, ref si, out pi)) return 0;
+    CloseHandle(pi.hp); CloseHandle(pi.ht);
+    return pi.pid;
+  }
+
+  // Put a window behind every other window without activating it (it stays usable for UIA).
+  public static void SendToBack(IntPtr h) {
+    h = RootOf(h); if (h == IntPtr.Zero) return;
+    if (IsIconic(h)) return; // launched minimized: it stays so until Agate needs it
+    SetWindowPos(h, new IntPtr(1), 0, 0, 0, 0, 0x0013);
   }
 
   // Silently wake a minimized window behind the user's active app (SW_SHOWNOACTIVATE + HWND_BOTTOM)
@@ -493,6 +519,22 @@ public class UniversalNativeInput {
   [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SendMessageTimeoutW")]
   private static extern IntPtr SendMessageTimeoutBuf(IntPtr hWnd, uint msg, IntPtr wParam, StringBuilder lParam, uint flags, uint timeout, out IntPtr result);
   [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+  [DllImport("user32.dll")] static extern uint MapVirtualKey(uint code, uint type);
+
+  // A key for a classic Win32 text box (Edit/RichEdit), posted straight to the control: no foreground,
+  // no real keyboard. Only for plain keys (no modifiers): their state comes from the real keyboard.
+  public static bool PostKeyToEdit(IntPtr edit, ushort vk) {
+    if (edit == IntPtr.Zero || !IsWindow(edit)) return false;
+    string cls = GetClassNameSafe(edit);
+    if (cls != "Edit" && !cls.StartsWith("RichEdit", StringComparison.OrdinalIgnoreCase) && !cls.StartsWith("RICHEDIT", StringComparison.Ordinal)) return false;
+    uint scan = MapVirtualKey(vk, 0);
+    IntPtr down = new IntPtr(1 | (int)(scan << 16));
+    IntPtr up = new IntPtr(unchecked((int)(1 | (scan << 16) | 0xC0000000u)));
+    if (!PostMessage(edit, 0x0100, new IntPtr(vk), down)) return false;          // WM_KEYDOWN
+    if (vk == 0x0D) PostMessage(edit, 0x0102, new IntPtr(0x0D), down);          // WM_CHAR for Enter
+    PostMessage(edit, 0x0101, new IntPtr(vk), up);                              // WM_KEYUP
+    return true;
+  }
 
   public static IntPtr RootOf(IntPtr hWnd) {
     if (hWnd == IntPtr.Zero) return IntPtr.Zero;
@@ -602,6 +644,7 @@ public class UniversalNativeInput {
   public static void GuardForeground(IntPtr prev, uint pid, int ms) {
     int gen = Interlocked.Increment(ref guardGen);
     if (prev == IntPtr.Zero || pid == 0) return;
+    ArmSentinel(prev, pid, ms);
     var t = new Thread(() => {
       DateTime end = DateTime.UtcNow.AddMilliseconds(ms);
       while (DateTime.UtcNow < end && gen == guardGen) {
@@ -618,7 +661,74 @@ public class UniversalNativeInput {
     t.IsBackground = true;
     t.Start();
   }
-  public static void CancelGuard() { Interlocked.Increment(ref guardGen); }
+  public static void CancelGuard() { Interlocked.Increment(ref guardGen); sentinelUntil = DateTime.MinValue; }
+
+  // Instant version of the guard: a WinEvent hook on EVENT_SYSTEM_FOREGROUND fires the moment any
+  // window takes the foreground, so a UWP app that activates itself on a UIA Invoke (Calculator,
+  // Settings) is sent back within a frame or two instead of at the end of the command.
+  // (LockSetForegroundWindow does not stop it: the system activates UWP apps, not the app itself.)
+  delegate void WinEventProc(IntPtr hook, uint ev, IntPtr hwnd, int obj, int child, uint thread, uint time);
+  [DllImport("user32.dll")] static extern IntPtr SetWinEventHook(uint min, uint max, IntPtr mod, WinEventProc proc, uint pid, uint tid, uint flags);
+  [DllImport("user32.dll")] static extern int GetMessage(out MSGS m, IntPtr h, uint a, uint b);
+  [StructLayout(LayoutKind.Sequential)] struct MSGS { public IntPtr h; public uint m; public IntPtr w, l; public uint t; public int x, y; }
+  static WinEventProc sentinelProc;
+  static Thread sentinelThread;
+  static volatile IntPtr sentinelPrev = IntPtr.Zero;
+  static volatile uint sentinelPid = 0;
+  static DateTime sentinelUntil = DateTime.MinValue;
+  public static int SentinelRestores = 0;
+  public static string SentinelLog = "";
+  public static bool SentinelDebug = !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("AGATE_SENTINEL_DEBUG"));
+  public static void ArmSentinel(IntPtr prev, uint pid, int ms) {
+    if (prev == IntPtr.Zero) return;
+    sentinelPrev = RootOf(prev); sentinelPid = pid;
+    sentinelUntil = DateTime.UtcNow.AddMilliseconds(ms);
+    StartSentinel();
+  }
+  // Started with the worker, so the hook is already listening when the first command runs.
+  public static void StartSentinel() {
+    if (sentinelThread != null) return;
+    sentinelProc = (hook, ev, hwnd, obj, child, thread, time) => {
+      try {
+        if (SentinelDebug) SentinelLog += "ev:" + GetClassNameSafe(hwnd) + (DateTime.UtcNow > sentinelUntil ? "(off)" : "") + ";";
+        if (DateTime.UtcNow > sentinelUntil || hwnd == IntPtr.Zero) return;
+        IntPtr p = sentinelPrev; IntPtr root = RootOf(hwnd);
+        if (p == IntPtr.Zero || root == p || !IsWindow(p)) return;
+        string cls = GetClassNameSafe(hwnd);
+        uint wp = PidOf(hwnd);
+        if ((sentinelPid != 0 && wp == sentinelPid) || cls == "Windows.UI.Core.CoreWindow" || cls == "ApplicationFrameWindow") {
+          var sw0 = System.Diagnostics.Stopwatch.StartNew();
+          bool okR = false;
+          // Fast path: an unassigned key press (0xFF, no app reacts) gives this process foreground
+          // rights, then switch straight back. UWP apps refuse thread attachment, so this is what works.
+          keybd_event(0xFF, 0, 0, UIntPtr.Zero); keybd_event(0xFF, 0, 2, UIntPtr.Zero);
+          SetForegroundWindow(p);
+          for (int k = 0; k < 10 && !okR; k++) { if (RootOf(GetForegroundWindow()) == p) okR = true; else Thread.Sleep(2); }
+          // The event can arrive a moment before the switch completes: keep checking for ~200 ms.
+          for (int i = 0; i < 14 && !okR; i++) {
+            okR = RestoreForegroundIfStolen(p, 0);
+            if (okR) break;
+            IntPtr cur = RootOf(GetForegroundWindow());
+            if (i > 2 && cur == p) break;
+            Thread.Sleep(15);
+          }
+          if (SentinelDebug) SentinelLog += "restore=" + okR + "/" + sw0.ElapsedMilliseconds + "ms;";
+          if (okR) Interlocked.Increment(ref SentinelRestores);
+        }
+      } catch {}
+    };
+    sentinelThread = new Thread(() => {
+      SetWinEventHook(3, 3, IntPtr.Zero, sentinelProc, 0, 0, 0x0002); // EVENT_SYSTEM_FOREGROUND, OUTOFCONTEXT|SKIPOWNPROCESS
+      MSGS m; while (GetMessage(out m, IntPtr.Zero, 0, 0) > 0) {}
+    });
+    sentinelThread.IsBackground = true;
+    sentinelThread.Start();
+    // Warm the callback path (JIT) so the first real steal is answered just as fast.
+    try { GetClassNameSafe(GetForegroundWindow()); PidOf(GetForegroundWindow()); RootOf(GetForegroundWindow()); } catch {}
+  }
+  public static bool SentinelActive() { return sentinelPrev != IntPtr.Zero && DateTime.UtcNow <= sentinelUntil && IsWindow(sentinelPrev); }
+  public static void SentinelTarget(uint pid) { if (pid != 0) sentinelPid = pid; }
+  public static void SentinelTail(int ms) { DateTime t = DateTime.UtcNow.AddMilliseconds(ms); if (sentinelUntil > t) sentinelUntil = t; }
 
   // An explicit "bring this window forward". Returns true only when Windows really put it in front:
   // SetForegroundWindow can be refused silently (foreground lock), so every step is checked.
@@ -948,11 +1058,19 @@ public class UniversalDesktopOverlayForm : Form {
     }
     Rectangle frame;
     bool hasFrame = UniversalDesktopOverlay.TryTargetFrame(out frame);
+    // No on-screen target window (off-screen, or not known yet): draw nothing over the user's screen.
+    if (!hasFrame) {
+      if (this.Visible) this.Hide();
+      this.pill.Conceal();
+      return;
+    }
     Rectangle full = UniversalNativeInput.GetFullScreenBounds();
     Rectangle area = hasFrame ? frame : full;
     this.pill.Place(area.Left + area.Width / 2, area.Top + (int)Math.Round(10 * AgateLayered.DpiScale(this)));
-    bool changed = !this.Visible || area != this.lastFrame;
-    this.lastFrame = area;
+    // No known target window: no glow at all (it used to outline the whole screen during launches).
+    Rectangle glowArea = hasFrame ? frame : Rectangle.Empty;
+    bool changed = !this.Visible || glowArea != this.lastFrame;
+    this.lastFrame = glowArea;
     if (!this.Visible) { SyncFullBounds(); this.glowT = 0f; this.Show(); this.fadeTimer.Start(); }
     this.pill.Reveal();
     if (changed) this.RenderLayered();
@@ -1039,10 +1157,10 @@ public class UniversalDesktopOverlayForm : Form {
       // 1. A soft glow rising from the inside edges of the window being worked on (no drawn line),
       //    faded in when the overlay appears.
       {
-        Rectangle area = this.lastFrame.IsEmpty ? UniversalNativeInput.GetFullScreenBounds() : this.lastFrame;
+        Rectangle area = this.lastFrame;
         var r = new RectangleF(area.Left - this.Bounds.Left, area.Top - this.Bounds.Top, area.Width, area.Height);
         float depth = 30f * scale;
-        int edgeA = (int)(86 * this.glowT);
+        int edgeA = area.IsEmpty ? 0 : (int)(86 * this.glowT);
         if (edgeA > 0) {
           Color c0 = Color.FromArgb(edgeA, accent.R, accent.G, accent.B);
           Color c1 = Color.FromArgb(0, accent.R, accent.G, accent.B);
@@ -1144,6 +1262,7 @@ public static class UniversalDesktopOverlay {
   public static void SetTarget(long hwnd) {
     if (hwnd == 0) return;
     Target = UniversalNativeInput.RootOf(new IntPtr(hwnd)).ToInt64();
+    UniversalNativeInput.SentinelTarget(UniversalNativeInput.PidOf(new IntPtr(Target)));
     Reevaluate();
   }
 
@@ -1155,6 +1274,9 @@ public static class UniversalDesktopOverlay {
 
   public static bool InFront() {
     if (RealInput) return true;
+    // A background command is guarding the user's window: the target is only ever in front by
+    // accident (a UWP app activating itself) and is sent straight back, so draw nothing.
+    if (UniversalNativeInput.SentinelActive()) return false;
     long t = Target;
     if (t == 0) return false;
     IntPtr target = new IntPtr(t);
@@ -2186,6 +2308,26 @@ function Restore-FillFocus {
   } catch {}
 }
 
+# A plain key right after a fill into a Win32 Edit (Explorer's address bar, classic dialogs) is posted
+# to that control in the background. Returns $null when it doesn't apply.
+function Send-PostedKey($mods, [uint16]$vk) {
+  if (@($mods).Count -gt 0) { return $null }
+  if ($vk -notin @(0x0D, 0x09, 0x1B, 0x08, 0x2E, 0x25, 0x26, 0x27, 0x28, 0x23, 0x24)) { return $null }
+  $lf = $script:lastFill
+  if ($null -eq $lf -or ([DateTime]::UtcNow - $lf.at).TotalSeconds -gt 20) { return $null }
+  if ($lf.win -ne [long][UniversalNativeInput]::RootOf([IntPtr][long]$script:lastTargetHwnd)) { return $null }
+  $eh = [IntPtr]::Zero
+  try { $eh = [IntPtr]$lf.el.Current.NativeWindowHandle } catch {}
+  if ($eh -eq [IntPtr]::Zero) {
+    # Explorer's address box: the UIA element is the band; its Edit is the focused native window.
+    try { $f = [System.Windows.Automation.AutomationElement]::FocusedElement; if ($f -and [long]$f.Current.ProcessId -eq [long][UniversalNativeInput]::PidOf([IntPtr][long]$lf.win)) { $eh = [IntPtr]$f.Current.NativeWindowHandle } } catch {}
+  }
+  if (-not [UniversalNativeInput]::PostKeyToEdit($eh, $vk)) { return $null }
+  $script:lastFill = $null
+  Start-Sleep -Milliseconds 60
+  return @{ ok = $true; mode = "posted" }
+}
+
 function Use-TargetKeyboard([string]$delivery, [scriptblock]$action) {
   # Keyboard input goes to the agent's target window (last snapshot/focus/launch), never to
   # whatever app the user happens to be typing in. Already in front -> send directly.
@@ -2249,12 +2391,19 @@ function Start-AppInBackground([string]$app, [string]$title, [bool]$allowLaunch 
   if ([string]$pair[0] -eq "explorer.exe") {
     # A bare explorer.exe from a background process only pokes the shell and opens nothing;
     # with a folder it opens a real window. Minimized, so it can't take the user's focus.
-    Start-Process -FilePath "explorer.exe" -ArgumentList "shell:MyComputerFolder" -WindowStyle Minimized
+    $xp = Join-Path $env:WINDIR "explorer.exe"
+    if ([UniversalNativeInput]::LaunchQuiet($xp, "shell:MyComputerFolder") -eq 0) { Start-Process -FilePath "explorer.exe" -ArgumentList "shell:MyComputerFolder" -WindowStyle Minimized }
   } else {
-    $launchedProc = $null
+    $launchedPid = 0
+    $exe = [string]$pair[0]
     # URIs (ms-settings:) have no process to hand back: start them plainly.
-    if ([string]$pair[0] -match '^[a-z][a-z0-9+.-]+:') { Start-Process -FilePath ([string]$pair[0]) }
-    else { $launchedProc = Start-Process -FilePath ([string]$pair[0]) -PassThru }
+    if ($exe -match '^[a-z][a-z0-9+.-]+:') { Start-Process -FilePath $exe }
+    else {
+      # Born minimized and inactive (CreateProcess needs a full path; resolve bare names like calc.exe).
+      $full = if ([System.IO.Path]::IsPathRooted($exe)) { $exe } else { $c = Get-Command $exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1; if ($c) { $c.Source } else { "" } }
+      if ($full -and $full -notmatch '\.(lnk|url|bat|cmd)$') { $launchedPid = [UniversalNativeInput]::LaunchQuiet($full, "") }
+      if ($launchedPid -eq 0) { $launchedPid = (Start-Process -FilePath $exe -PassThru).Id }
+    }
   }
   $deadline = [DateTime]::UtcNow.AddMilliseconds(8000)
   while ([DateTime]::UtcNow -lt $deadline) {
@@ -2264,10 +2413,15 @@ function Start-AppInBackground([string]$app, [string]$title, [bool]$allowLaunch 
   }
   if ($h -eq [IntPtr]::Zero) {
     # No window we recognise yet, but the app may still pop up in front: guard the user's window.
-    if ($prevFg -ne [IntPtr]::Zero -and $null -ne $launchedProc) { [UniversalNativeInput]::GuardForeground($prevFg, [uint32]$launchedProc.Id, 3000) }
+    if ($prevFg -ne [IntPtr]::Zero -and $launchedPid) { [UniversalNativeInput]::GuardForeground($prevFg, [uint32]$launchedPid, 3000) }
     return @{ hwnd = 0; launched = $true; title = $needle }
   }
   $script:lastTargetHwnd = [long]$h
+  # Watch this app from now on: new windows often take the foreground a few hundred ms after appearing.
+  if ($prevFg -ne [IntPtr]::Zero -and [string]$req.delivery -ne "foreground") { [UniversalNativeInput]::ArmSentinel($prevFg, [uint32][UniversalNativeInput]::PidOf($h), 3000) }
+  # Apps that ignore the minimized start (UWP, some Electron apps) still appear on top: put the new
+  # window behind the user's apps right away, unless the user is already in it.
+  if (-not [UniversalNativeInput]::IsForeground($h)) { [UniversalNativeInput]::SendToBack($h) }
   [UniversalDesktopOverlay]::SetTarget([long]$h)
   $r = @{ hwnd = [long]$h; launched = $true; title = $needle }
   # New apps activate themselves a moment after their window appears (UWP apps from a different
@@ -2287,6 +2441,7 @@ function Start-AppInBackground([string]$app, [string]$title, [bool]$allowLaunch 
 }
 
 try { [UniversalDesktopOverlay]::SetAgent([string]$env:AGATE_SESSION) } catch {}
+try { [UniversalNativeInput]::StartSentinel() } catch {}
 [Console]::Out.WriteLine('{"ready":true}')
 [Console]::Out.Flush()
 
@@ -2299,6 +2454,15 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
     [UniversalDesktopOverlay]::Suppressed = [bool]$req.silentOverlay
     [UniversalDesktopOverlay]::BeginRequest([long]$script:lastTargetHwnd)
     if ([UniversalDesktopOverlay]::Suppressed) { [UniversalDesktopOverlay]::Hide() }
+    # Background commands keep the user's window in front for their whole run: the sentinel sends
+    # back any app that activates itself (UWP apps do on a UIA Invoke) within a frame or two.
+    $sentinelOp = $req.delivery -ne "foreground" -and $req.op -notin @("focus", "windows", "screenshot", "clipboard", "ping", "close")
+    if ($sentinelOp) {
+      $opFg = [UniversalNativeInput]::GetForegroundWindow()
+      $opPid = [uint32][UniversalNativeInput]::PidOf([IntPtr][long]$script:lastTargetHwnd)
+      if ($opFg -ne [IntPtr]::Zero -and ($opPid -eq 0 -or [UniversalNativeInput]::PidOf($opFg) -ne $opPid)) { [UniversalNativeInput]::ArmSentinel($opFg, $opPid, 30000) }
+      else { $sentinelOp = $false }
+    }
     switch ($req.op) {
       "clipboard" {
         $cAct = if ($req.action) { [string]$req.action } else { "get" }
@@ -2410,13 +2574,15 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
         $mods = @()
         if ($req.modifiers) { $mods = @($req.modifiers | ForEach-Object { [uint16]$_ }) }
         $kDelivery = if ($req.delivery) { [string]$req.delivery } else { "auto" }
-        $res = Use-TargetKeyboard $kDelivery {
+        $posted = if ($kDelivery -ne "foreground") { Send-PostedKey $mods ([uint16]$req.vk) } else { $null }
+        if ($posted) { $posted.key = $req.key; $res = $posted }
+        else { $res = Use-TargetKeyboard $kDelivery {
           Restore-FillFocus
           [UniversalNativeInput]::KeyChord([uint16[]]$mods, [uint16]$req.vk)
           Start-Sleep -Milliseconds 60
           $qs = Get-QuickWindowState
           @{ ok = $true; key = $req.key; mode = "sendinput"; windowTitle = $qs.windowTitle; focused = $qs.focused }
-        }
+        } }
       }
       "wait" {
         $appFilter = if ($req.app) { [string]$req.app } else { "@last" }
@@ -2922,7 +3088,9 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
             [UniversalDesktopOverlay]::Show("Pressing $($step.key)")
             $kMods = @()
             if ($step.modifiers) { $kMods = @($step.modifiers | ForEach-Object { [uint16]$_ }) }
-            $sres = Use-TargetKeyboard $delivery { Restore-FillFocus; [UniversalNativeInput]::KeyChord([uint16[]]$kMods, [uint16]$step.vk); @{ ok = $true; key = $step.key; mode = "sendinput" } }
+            $sres = if ($delivery -ne "foreground") { Send-PostedKey $kMods ([uint16]$step.vk) } else { $null }
+            if ($sres) { $sres.key = $step.key }
+            else { $sres = Use-TargetKeyboard $delivery { Restore-FillFocus; [UniversalNativeInput]::KeyChord([uint16[]]$kMods, [uint16]$step.vk); @{ ok = $true; key = $step.key; mode = "sendinput" } } }
           } elseif ($sop -eq "type") {
             $tp = [string]$step.text
             $tpShort = if ($tp.Length -gt 24) { $tp.Substring(0, 24) + "..." } else { $tp }
@@ -2992,7 +3160,8 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
           $done = if ($failedStep -gt 1) { " (steps 1-$($failedStep - 1) were done; don't repeat them)" } else { "" }
           $res.error = "Step $failedStep failed: " + [string]$batchResults[-1].error + $done
           $res.code = $batchResults[-1].code
-          if ($batchResults[-1].retry) { $res.retry = $batchResults[-1].retry }
+          # "Nothing was changed" holds for the whole batch only when its first step failed.
+          if ($batchResults[-1].retry) { $res.retry = if ($failedStep -eq 1) { $batchResults[-1].retry } else { "resume" } }
         }
         if (-not $movesFocus -and $delivery -ne "foreground") { Restore-UserForeground $prevFg $res }
       }
@@ -3342,10 +3511,18 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
       if ([string]$res.code -in @("NOT_FOUND", "NO_TARGET_WINDOW", "STALE_REF", "NOT_ENABLED", "NOT_FOCUSABLE", "BACKGROUND_UNAVAILABLE", "WAIT_TIMEOUT", "NOT_SCROLLABLE", "WINDOW_NOT_FOUND", "FOCUS_REFUSED")) { $res.retry = "safe" }
       elseif ([string]$res.code -eq "NOT_APPLIED") { $res.retry = "check-first" }
     }
+    if ($sentinelOp) {
+      [UniversalNativeInput]::SentinelTail(1500)
+      if ($res -is [hashtable] -and [UniversalNativeInput]::SentinelRestores -gt 0) { $res.foregroundRestored = $true }
+      [UniversalNativeInput]::SentinelRestores = 0
+      if ($env:AGATE_SENTINEL_DEBUG -and $res -is [hashtable]) { $res.sentinel = [UniversalNativeInput]::SentinelLog }
+      [UniversalNativeInput]::SentinelLog = ""
+    }
     $out = @{ id = $id; ok = $true; result = $res } | ConvertTo-Json -Compress -Depth 6
     [Console]::Out.WriteLine($out)
     [Console]::Out.Flush()
   } catch {
+    if ($sentinelOp) { [UniversalNativeInput]::SentinelTail(1500) }
     $err = @{ id = $req.id; ok = $false; error = $_.Exception.Message } | ConvertTo-Json -Compress
     [Console]::Out.WriteLine($err)
     [Console]::Out.Flush()
