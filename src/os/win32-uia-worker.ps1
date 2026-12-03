@@ -5,7 +5,7 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 
-$nativeDll = Join-Path $env:TEMP "universal-cua-native-v73.dll"
+$nativeDll = Join-Path $env:TEMP "universal-cua-native-v75.dll"
 $nativeCs = @"
 using System;
 using System.Collections.Generic;
@@ -16,6 +16,15 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
+
+// Windows' package debug API: Resume wakes a store app the system suspended (no setting changes).
+[ComImport, Guid("F27C3930-8029-4AD1-94E3-3DBA417810C1"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface IAgatePackageDebugSettings {
+  int EnableDebugging([MarshalAs(UnmanagedType.LPWStr)] string packageFullName, [MarshalAs(UnmanagedType.LPWStr)] string debuggerCommandLine, IntPtr environment);
+  int DisableDebugging([MarshalAs(UnmanagedType.LPWStr)] string packageFullName);
+  int Suspend([MarshalAs(UnmanagedType.LPWStr)] string packageFullName);
+  int Resume([MarshalAs(UnmanagedType.LPWStr)] string packageFullName);
+}
 
 public class UniversalWinInfo {
   public long hwnd;
@@ -144,6 +153,44 @@ public class UniversalNativeInput {
       GetWindowText(h, sb, sb.Capacity);
       IntPtr frame = FindWindowExU(IntPtr.Zero, IntPtr.Zero, "ApplicationFrameWindow", sb.ToString());
       return frame != IntPtr.Zero && DetachedCoreWindow(frame) != IntPtr.Zero;
+    } catch { return false; }
+  }
+
+  // The window that holds a store app's UI: its CoreWindow (inside the frame, or still separate).
+  public static IntPtr StoreContentWindow(IntPtr h) {
+    if (h == IntPtr.Zero) return IntPtr.Zero;
+    string cls = GetClassNameSafe(h);
+    if (cls == "Windows.UI.Core.CoreWindow") return h;
+    if (cls != "ApplicationFrameWindow") return IntPtr.Zero;
+    IntPtr child = FindWindowExU(h, IntPtr.Zero, "Windows.UI.Core.CoreWindow", null);
+    return child != IntPtr.Zero ? child : DetachedCoreWindow(h);
+  }
+
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern int GetPackageFullName(IntPtr hProcess, ref uint len, StringBuilder name);
+  [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW")] private static extern IntPtr SendMessageTimeoutU(IntPtr h, uint msg, IntPtr w, IntPtr l, uint flags, uint ms, out IntPtr result);
+  // A suspended app answers no message at all: not even WM_NULL within the timeout.
+  private static bool Unresponsive(IntPtr h, uint ms) { IntPtr r; return SendMessageTimeoutU(h, 0, IntPtr.Zero, IntPtr.Zero, 0x0002, ms, out r) == IntPtr.Zero; }
+  // Windows suspends a store app whose window is not on screen (opened in the background, or left
+  // behind for a while): its UI tree goes empty and nothing can be read or clicked. Resume it.
+  // Only for the app Agate is about to use; returns true when it was suspended and is running again.
+  public static bool ResumeIfSuspended(IntPtr h) {
+    try {
+      IntPtr content = StoreContentWindow(h);
+      if (content == IntPtr.Zero || !Unresponsive(content, 80)) return false;
+      uint pid = PidOf(content);
+      IntPtr proc = OpenProcess(0x1000, false, pid);
+      if (proc == IntPtr.Zero) return false;
+      string full = null;
+      try {
+        uint len = 0;
+        GetPackageFullName(proc, ref len, null);
+        if (len > 0) { var sb = new StringBuilder((int)len); if (GetPackageFullName(proc, ref len, sb) == 0) full = sb.ToString(); }
+      } finally { CloseHandle(proc); }
+      if (string.IsNullOrEmpty(full)) return false;
+      var s = (IAgatePackageDebugSettings)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("B1AEC16F-2383-4852-B0E9-8F0B1DC66B4D")));
+      try { if (s.Resume(full) != 0) return false; } finally { Marshal.ReleaseComObject(s); }
+      for (int i = 0; i < 20 && Unresponsive(content, 50); i++) Thread.Sleep(25);
+      return true;
     } catch { return false; }
   }
 
@@ -1714,6 +1761,7 @@ function Find-InstalledApp([string]$name) {
 
 # The UI Automation element for a window; a UWP frame whose content is still a separate window reads that.
 function Get-UiaWindowElement([IntPtr]$h) {
+  [void][UniversalNativeInput]::ResumeIfSuspended($h)
   $core = [UniversalNativeInput]::DetachedCoreWindow($h)
   if ($core -ne [IntPtr]::Zero) { try { return [System.Windows.Automation.AutomationElement]::FromHandle($core) } catch {} }
   return [System.Windows.Automation.AutomationElement]::FromHandle($h)

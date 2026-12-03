@@ -160,3 +160,12 @@ test("worker: '@last' never falls back to the app in front; Stop is readable aft
   assert.match(bg, /if \(out\?\.stopped && !run\.stopped\)/);
   assert.match(src("src/daemon/acp-bridge.js"), /urlPath === "\/os\/desktop-stopped"/);
 });
+
+test("worker: a store app Windows suspended in the background is resumed before it is read or used", () => {
+  const ps = src("src/os/win32-uia-worker.ps1");
+  assert.match(ps, /public interface IAgatePackageDebugSettings/);
+  assert.match(ps, /public static bool ResumeIfSuspended\(IntPtr h\)/);
+  // Suspended apps answer no message: detected with a direct WM_NULL probe, not IsWindowHung.
+  assert.match(ps, /if \(content == IntPtr\.Zero \|\| !Unresponsive\(content, 80\)\) return false;/);
+  assert.match(ps, /function Get-UiaWindowElement\(\[IntPtr\]\$h\) \{\r?\n  \[void\]\[UniversalNativeInput\]::ResumeIfSuspended\(\$h\)/);
+});

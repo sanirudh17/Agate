@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { appendFile, readFile } from "node:fs/promises";
 import http from "node:http";
 import { fileURLToPath } from "node:url";
 import { AcpBrain, normalizeEffortOptions, resolveSupportedEffort } from "../brains/acp.js";
@@ -1239,6 +1239,11 @@ export async function startAcpBridge({
         if (urlPath === "/os/desktop-run") {
           const actions = Array.isArray(body.actions) ? body.actions : [];
           const out = await panelOs(() => runDesktopActions(panelWorker(), actions, { app: String(body.app || ""), fresh: Boolean(body.fresh) }));
+          // Opt-in trace for diagnosing desktop runs (a local file; app content stays on this PC).
+          if (process.env.AGATE_DESKTOP_LOG) {
+            const line = { t: new Date().toISOString(), app: body.app, fresh: Boolean(body.fresh), actions, ok: out.ok, code: out.code, error: out.error, results: out.results, outApp: out.app, windowTitle: out.windowTitle, ms: out.ms, snapshot: String(out.snapshotText || "").slice(0, 1500) };
+            appendFile(process.env.AGATE_DESKTOP_LOG, `${JSON.stringify(line)}\n`).catch(() => {});
+          }
           sendJson(req, res, 200, out);
           return;
         }
