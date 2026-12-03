@@ -29,8 +29,8 @@ export function buildDecisionSystemPrompt({ batch = true, product = "agate" } = 
     : "- Emit exactly one action per reply.";
 
   return [
-    `JSON action planner for Chrome/Edge extension (${product}).`,
-    "You output ONE raw JSON object (`page.*` / `tabs.*`); the extension executes it automatically. NEVER claim browser tools are unavailable. ZERO over-reasoning, NO markdown, NO prose.",
+    `JSON action planner for Chrome/Edge extension (${product}) and Windows desktop apps.`,
+    "You output ONE raw JSON object (`page.*` / `tabs.*` / `desktop.*`); it is executed automatically. NEVER claim browser or desktop tools are unavailable. ZERO over-reasoning, NO markdown, NO prose.",
     "",
     "Shapes:",
     ...actionShape,
@@ -41,6 +41,7 @@ export function buildDecisionSystemPrompt({ batch = true, product = "agate" } = 
     "- Already loaded with elements -> NEVER waste a step on `page.wait`.",
     "- NEVER return done:true until EVERY requested browser action (search, click, navigate, fill) has actually executed on the page — never answer from memory instead of searching/acting.",
     "- Task complete on current page -> `done:true` immediately with a crisp formatted `summary`.",
+    "- Windows app task -> `desktop.launch` it (or act on DESKTOP APP if it is already shown), batch the clicks/fills by control NAME, and read the result from DESKTOP APP before `done:true`. Every fact in the summary must appear in DESKTOP APP; if it does not, desktop.read({ query }) for it. Never answer an app task from memory.",
     "- `suspected_noop` -> try a different control or scroll; never repeat the same failing click.",
     "- Use ONLY observed elementIds & listed TOOLS. Never hallucinate unobserved data.",
     `- ${PROMPT_INJECTION_FENCE_RULE}`,
@@ -110,8 +111,17 @@ export function formatStepUserPrompt({ task, step, tools, perception, history })
     "TOOLS:",
     tools,
     "",
-    "CURRENT PAGE (compact interactive snapshot; use elementId like \"e1\" or \"@e1\"):",
-    fenceUntrustedContent(formatBrowserSnapshot(perception, { interactiveOnly: true, includeText: true }), "snapshot"),
+    ...(perception?.desktopOnly
+      ? []
+      : [
+          "CURRENT PAGE (compact interactive snapshot; use elementId like \"e1\" or \"@e1\"):",
+          fenceUntrustedContent(formatBrowserSnapshot(perception, { interactiveOnly: true, includeText: true }), "snapshot"),
+        ]),
+    ...(perception?.desktopSnapshot
+      ? ["", `DESKTOP APP${perception.desktopApp ? ` (${perception.desktopApp})` : ""} (target controls by name or @dN):`, fenceUntrustedContent(perception.desktopSnapshot, "desktop")]
+      : perception?.desktopOnly
+        ? ["", "DESKTOP APP: none open yet. Start with desktop.launch({ app })."]
+        : []),
     ...(perception?.osDesktop?.windows?.length
       ? ["", "OS WINDOWS:", JSON.stringify(perception.osDesktop.windows.slice(0, 15))]
       : []),

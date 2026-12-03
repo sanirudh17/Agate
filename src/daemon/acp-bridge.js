@@ -9,6 +9,7 @@ import { extractDocumentText, extractPdfText, isRichDocumentFile } from "../core
 import { fenceUntrustedContent, PROMPT_INJECTION_FENCE_RULE } from "../core/security.js";
 import { extractYouTubeVideoId, fetchYouTubeTranscript, findYouTubeUrlInText } from "../core/youtube.js";
 import { PersistentPowerShellWorker, prewarmDesktopWorker } from "../os/computer-use.js";
+import { DESKTOP_TOOLS_DOC, desktopStopState, observeDesktop, requestSharedStop, runDesktopActions } from "../os/panel-desktop.js";
 import { dismissNativeBrowserDialog } from "../os/browser-dialog.js";
 import { recalledRelayBrowser, rememberRelayBrowser } from "../core/agate-browser.js";
 import { discoverProviders, getProviderSpec } from "./provider-registry.js";
@@ -375,6 +376,28 @@ export async function startAcpBridge({
   let activeEffort = effort || DEFAULT_ACP_BRIDGE_EFFORT;
   const brainPool = new Map();
   let osWorker = null;
+  // The side panel's own desktop worker: its own queue, so desktop steps never wait behind a model call.
+  let panelOsWorker = null;
+  let panelOsQueue = Promise.resolve();
+  const panelWorker = () => (panelOsWorker ||= new PersistentPowerShellWorker({ session: "panel" }));
+  // Give the memory back when the panel has not used Windows apps for 10 minutes.
+  let panelOsIdle = null;
+  const touchPanelOs = () => {
+    clearTimeout(panelOsIdle);
+    panelOsIdle = setTimeout(() => {
+      try { panelOsWorker?.close(); } catch { /* ignore */ }
+      panelOsWorker = null;
+    }, 10 * 60 * 1000);
+    panelOsIdle.unref?.();
+  };
+  let panelOsBusy = 0;
+  const panelOs = (fn) => {
+    touchPanelOs();
+    panelOsBusy += 1;
+    const run = panelOsQueue.then(fn, fn).finally(() => { panelOsBusy -= 1; });
+    panelOsQueue = run.catch(() => {});
+    return run;
+  };
   let busy = false;
   let lastError = null;
   let queue = Promise.resolve();
@@ -742,10 +765,17 @@ export async function startAcpBridge({
         const defaultCap = isQuizLikeObservation(rawObs) ? 120 : 45;
         const maxElements = Number(body.maxElements) || defaultCap;
         const prunedObs = pruneObservationForTask(rawObs, baseTask, maxElements);
+        // Windows app context from the side panel: the app's current controls, and whether the
+        // browser page matters for this task at all.
+        if (body.desktop && typeof body.desktop === "object") {
+          prunedObs.desktopApp = String(body.desktop.app || "");
+          prunedObs.desktopSnapshot = String(body.desktop.snapshot || "").slice(0, 9000);
+          prunedObs.desktopOnly = Boolean(body.desktop.only);
+        }
 
         // Zero-reasoning deterministic reflex (<1ms) for obvious single-click targets
         // or post-click arrival confirmation — skips 10-30s LLM round-trips cleanly.
-        if (body.reflex !== false && !attachNote && !imageBlocks.length) {
+        if (body.reflex !== false && !body.desktop?.only && !attachNote && !imageBlocks.length) {
           const reflex = tryReflexDecision({
             task: baseTask,
             observation: rawObs,
@@ -778,7 +808,8 @@ export async function startAcpBridge({
           if (typeof b.resetSession === "function" && needsReset) {
             await b.resetSession({ model: body.model || activeModel, effort: reqEffort });
           }
-          const toolsDoc = body.tools || (rawObs.meta?.uiaFallback ? `${EXTENSION_TOOLS_DOC}\n${UIA_FALLBACK_TOOLS_DOC}` : EXTENSION_TOOLS_DOC);
+          const baseDoc = rawObs.meta?.uiaFallback ? `${EXTENSION_TOOLS_DOC}\n${UIA_FALLBACK_TOOLS_DOC}` : EXTENSION_TOOLS_DOC;
+          const toolsDoc = body.tools || (process.platform === "win32" ? `${baseDoc}\n${DESKTOP_TOOLS_DOC}` : baseDoc);
           const t0 = performance.now();
           let rawDecision = await b.decide({
             task: fullTask,
@@ -803,7 +834,27 @@ export async function startAcpBridge({
             const titleUrl = `${rawObs.title || ""} ${rawObs.url || ""}`.toLowerCase();
             return toks.length > 0 && !toks.every((w) => titleUrl.includes(w)) && Array.isArray(prunedObs?.elements) && prunedObs.elements.length > 0;
           })();
-          if (isFalseToolRefusal(normalized, prunedObs) || isPrematureSearchDone) {
+          // A Windows-app task "answered" before any desktop action ran: the app was never used.
+          const isPrematureDesktopDone =
+            normalized.done &&
+            prunedObs?.desktopOnly &&
+            !(Array.isArray(body.history) ? body.history : []).some((h) => String(h?.tool || h?.action?.tool || "").startsWith("desktop."));
+          if (isPrematureDesktopDone) {
+            rawDecision = await b.decide({
+              task: [
+                "CORRECTION: You returned done:true without using the Windows app. Answers must come from the app, not from memory.",
+                "Output ONLY a raw JSON object whose actions start with desktop.launch({ app }) and then the desktop.click / desktop.fill steps.",
+                "",
+                fullTask,
+              ].join("\n"),
+              observation: prunedObs,
+              history: formatExtensionHistory(body.history),
+              tools: toolsDoc,
+              step,
+              images: imageBlocks,
+            });
+            normalized = normalizeExtensionDecision(rawDecision);
+          } else if (isFalseToolRefusal(normalized, prunedObs) || isPrematureSearchDone) {
             const correction = isPrematureSearchDone
               ? [
                   `CORRECTION: You returned done:true on "${rawObs.title || rawObs.url}" without executing the requested search!`,
@@ -1086,7 +1137,7 @@ export async function startAcpBridge({
             return;
           }
         }
-        const timeoutMs = Math.max(1000, Math.min(90000, Number(body.timeoutMs) || 20000));
+        const timeoutMs = Math.max(1000, Math.min(body.command === "agent.run" ? 300000 : 90000, Number(body.timeoutMs) || 20000));
         const id = `relay_${++relaySeq}_${Date.now()}`;
         const resultPromise = new Promise((resolve, reject) => {
           const timer = setTimeout(() => {
@@ -1149,6 +1200,48 @@ export async function startAcpBridge({
         busy = false;
         sendJson(req, res, 200, { ok: true, aborted: true, bridgeAlive: true });
         return;
+      }
+
+      // Side-panel desktop control: one decision's desktop.* actions per call, app snapshot included.
+      if (req.method === "POST" && urlPath.startsWith("/os/desktop-")) {
+        if (process.platform !== "win32") {
+          sendJson(req, res, 200, { ok: false, code: "UNSUPPORTED", error: "Windows app control needs Windows." });
+          return;
+        }
+        if (urlPath === "/os/desktop-warm") {
+          touchPanelOs();
+          panelWorker().warm();
+          sendJson(req, res, 200, { ok: true });
+          return;
+        }
+        if (urlPath === "/os/desktop-stop") {
+          // Directly through shared memory: the panel worker may be busy inside a batch.
+          const stopped = await requestSharedStop();
+          sendJson(req, res, 200, { ok: true, stopped });
+          return;
+        }
+        if (urlPath === "/os/desktop-stopped") {
+          // Did the user press Stop on the desktop pill (or Ctrl+Alt+Esc)? While a batch runs the
+          // worker itself refuses the next step and the batch reports it, so don't queue behind it.
+          if (panelOsBusy > 0 || !panelOsWorker) {
+            sendJson(req, res, 200, { ok: true, stopped: false, busy: panelOsBusy > 0 });
+            return;
+          }
+          const out = await panelOs(() => desktopStopState(panelWorker()));
+          sendJson(req, res, 200, out);
+          return;
+        }
+        if (urlPath === "/os/desktop-observe") {
+          const out = await panelOs(() => observeDesktop(panelWorker(), String(body.app || "")));
+          sendJson(req, res, 200, out);
+          return;
+        }
+        if (urlPath === "/os/desktop-run") {
+          const actions = Array.isArray(body.actions) ? body.actions : [];
+          const out = await panelOs(() => runDesktopActions(panelWorker(), actions, { app: String(body.app || ""), fresh: Boolean(body.fresh) }));
+          sendJson(req, res, 200, out);
+          return;
+        }
       }
 
       if (req.method === "POST" && urlPath === "/os/browser-observe") {
@@ -1328,6 +1421,8 @@ export async function startAcpBridge({
       }
       await new Promise((resolve) => server.close(() => resolve()));
       osWorker?.close?.();
+      panelOsWorker?.close?.();
+      clearTimeout(panelOsIdle);
       osWorker = null;
       for (const b of brainPool.values()) {
         await b?.close?.().catch(() => {});

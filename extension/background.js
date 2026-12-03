@@ -85,6 +85,114 @@ function classifyIntent(task, tabUrl = "") {
   return { kind: "act" };
 }
 
+// Windows-app tasks ("open Calculator and work out 17*23", "rename report.txt in File Explorer"):
+// the agent drives the app with desktop.* tools. The page is only observed when the task also
+// mentions it (copying page text into Notepad, ...).
+const DESKTOP_APP_RE =
+  /\b(calculator|calc|notepad|paint|mspaint|file explorer|explorer|settings app|windows settings|control panel|task manager|wordpad|snipping tool|sticky notes|character map|clock app|alarms|microsoft word|ms word|word app|microsoft excel|excel app|powerpoint|outlook app|onenote|windows terminal|command prompt|powershell window|photos app|media player|sound recorder)\b/i;
+const DESKTOP_HINT_RE = /\b(on my (?:computer|pc|laptop|desktop)|desktop app|windows app|in windows|my (?:documents|downloads|desktop) folder|this pc)\b/i;
+const PAGE_HINT_RE = /\b(?:this|the current|the open) (?:page|tab|site|website|article|video|email)\b|\bfrom (?:the )?(?:page|browser|website|web)\b|https?:\/\/|\bwww\./i;
+
+function detectDesktopTask(task) {
+  const t = String(task || "");
+  const m = DESKTOP_APP_RE.exec(t);
+  if (!m && !DESKTOP_HINT_RE.test(t)) return null;
+  let app = m ? m[1] : "";
+  if (/^(explorer|file explorer)$/i.test(app)) app = "File Explorer";
+  else if (/settings/i.test(app)) app = "Settings";
+  else if (/^calc/i.test(app)) app = "calc";
+  return { app, pageNeeded: PAGE_HINT_RE.test(t) };
+}
+
+function isDesktopTool(tool) {
+  return /^desktop\.(launch|click|fill|key|type|wait|read|scroll)$/.test(String(tool || ""));
+}
+
+function describeDesktopAction(action) {
+  const a = action.args || {};
+  const target = a.target || (a.elementId ? `@${a.elementId}` : "");
+  if (action.tool === "desktop.launch") return a.app || a.name || target || "";
+  if (action.tool === "desktop.click") return target;
+  if (action.tool === "desktop.fill") return target;
+  if (action.tool === "desktop.key") return a.key || "";
+  if (action.tool === "desktop.wait") return a.text || "";
+  if (action.tool === "desktop.scroll") return a.to || a.target || "";
+  return a.app || "";
+}
+
+/** Run one decision's desktop.* actions through the bridge; false when one of them failed. */
+async function runDesktopGroup(run, group, { step, bridgeUrl, history, emitRunEvent }) {
+  run.desktop.active = true;
+  const t0 = performance.now();
+  let out;
+  try {
+    const res = await fetch(`${String(bridgeUrl).replace(/\/+$/, "")}/os/desktop-run`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ actions: group, app: run.desktop.app, fresh: run.desktop.fresh }),
+      signal: combineSignal(run.abortController.signal, 60000),
+    });
+    out = await res.json().catch(() => null);
+  } catch (err) {
+    if (run.stopped) return false;
+    out = { ok: false, error: `Desktop control unavailable: ${err.message}`, results: [] };
+  }
+  run.desktop.fresh = false;
+  watchDesktopStop(run, bridgeUrl);
+  if (out?.app) run.desktop.app = out.app;
+  if (out?.snapshotText) run.desktop.snapshot = out.snapshotText;
+  const perMs = Math.round((performance.now() - t0) / Math.max(1, group.length));
+  group.forEach((action, i) => {
+    const r = out?.results?.[i] || (out?.ok ? { ok: true, verdict: "confirmed" } : { ok: false, verdict: "error", error: out?.error });
+    const verdict = r.ok ? "confirmed" : `${r.code || r.verdict || "error"}${r.error ? `: ${String(r.error).slice(0, 220)}` : ""}`;
+    history.push({ step, tool: action.tool, args: action.args, verdict });
+    emitRunEvent({
+      type: "action",
+      step,
+      tool: action.tool,
+      label: describeDesktopAction(action),
+      actionMs: perMs,
+      ok: r.ok,
+      verdict: r.ok ? "confirmed" : r.code || r.verdict || "error",
+      detail: `Tool: ${action.tool}\nArgs: ${JSON.stringify(action.args || {}, null, 2)}\nResult: ${JSON.stringify(r, null, 2)}${i === group.length - 1 && out?.windowTitle ? `\nWindow: ${out.windowTitle}` : ""}`,
+    });
+  });
+  if (out?.stopped && !run.stopped) {
+    // Stop was pressed on the desktop pill (or Ctrl+Alt+Esc): the whole run ends, not just this step.
+    stopRun(null, "Stopped from the desktop pill");
+    return false;
+  }
+  return out?.ok !== false;
+}
+
+/**
+ * The desktop pill's Stop (and Ctrl+Alt+Esc) lives in the Windows worker, not in this extension:
+ * poll it while the run thinks, so pressing it ends the run at once instead of the agent carrying on.
+ * Started after the run's first desktop step, which clears any earlier Stop.
+ */
+function watchDesktopStop(run, bridgeUrl) {
+  if (run.desktop.stopWatch) return;
+  const base = String(bridgeUrl).replace(/\/+$/, "");
+  let inFlight = false;
+  run.desktop.stopWatch = setInterval(async () => {
+    if (run.stopped || run.finished || currentRun !== run) {
+      clearInterval(run.desktop.stopWatch);
+      return;
+    }
+    if (inFlight) return;
+    inFlight = true;
+    try {
+      const res = await fetch(`${base}/os/desktop-stopped`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+      const st = await res.json().catch(() => null);
+      if (st?.stopped && !run.stopped && currentRun === run) stopRun(null, "Stopped from the desktop pill");
+    } catch {
+      /* bridge unreachable: the run's own calls will fail and end it */
+    } finally {
+      inFlight = false;
+    }
+  }, 600);
+}
+
 function buildLocalPageSummary(page) {
   const lines = [`${page.title || "Current page"}`, page.url];
   if (page.selection) lines.push("", `Selected text: "${page.selection}"`);
@@ -323,6 +431,7 @@ async function decideWithBridge({
   screenshotBase64 = "",
   step,
   signal = null,
+  desktop = null,
 }) {
   const base = String(bridgeUrl || DEFAULT_BRIDGE_URL).replace(/\/+$/, "");
   const t0 = performance.now();
@@ -340,6 +449,7 @@ async function decideWithBridge({
         tabContext,
         noSubmit,
         ...(screenshotBase64 ? { screenshotBase64, screenshotMimeType: "image/jpeg" } : {}),
+        ...(desktop ? { desktop } : {}),
         step,
         provider,
         model,
@@ -1355,7 +1465,10 @@ async function runExtensionTask({
   }
 
   const runStart = performance.now();
-  const intent = classifyIntent(task, tab.url || "");
+  let intent = classifyIntent(task, tab.url || "");
+  const desktopTask = detectDesktopTask(task);
+  // "What is 17*23 on the calculator?" is an app task, not a question about the open page.
+  if (desktopTask && intent.kind === "qa") intent = { kind: "act" };
 
   if (intent.kind === "clear_highlights") {
     try {
@@ -1452,7 +1565,7 @@ async function runExtensionTask({
       // A screenshot costs image tokens and latency: take one only when the question is about what
       // the page looks like, or when the page has too little readable text to answer from.
       let screenshotBase64 = "";
-      const visualQuestion = /(screenshot|screen|image|picture|photo|look(s)? like|see|colou?r|chart|graph|diagram|layout|design|icon|logo|visual|video frame)/i.test(String(task || ""));
+      const visualQuestion = /\b(screenshot|screen|image|picture|photo|look(s)? like|see|colou?r|chart|graph|diagram|layout|design|icon|logo|visual|video frame)\b/i.test(String(task || ""));
       const captureScreen = async () => {
         if (!tab.active || typeof tab.windowId !== "number") return;
         try {
@@ -1590,6 +1703,13 @@ async function runExtensionTask({
     stopEmitted: false,
     paused: false,
     cdpAttached: false,
+    desktop: {
+      active: Boolean(desktopTask),
+      only: Boolean(desktopTask && !desktopTask.pageNeeded),
+      app: desktopTask?.app || "",
+      snapshot: "",
+      fresh: true,
+    },
     abortController: new AbortController(),
     resumeWaiters: [],
   };
@@ -1628,7 +1748,9 @@ async function runExtensionTask({
   }, 18000);
 
   try {
-    let ready = await ensureContentScript(run.tabId);
+    // A Windows-app task never touches the page: no content script, no on-page overlay (the desktop
+    // pill shows instead).
+    let ready = run.desktop.only ? { restricted: true } : await ensureContentScript(run.tabId);
     if (!ready.restricted) {
       await chrome.tabs.sendMessage(run.tabId, { type: "UA_OVERLAY_START", showVisuals }).catch(() => {});
     }
@@ -1639,7 +1761,8 @@ async function runExtensionTask({
     //   an LLM loop never opens the same site twice.
     // - For multi-step tasks starting on a blank/restricted tab, navigate first and
     //   record it in history before entering the observe/decide loop.
-    const nav = parseNavigationIntent(task);
+    // "Open Calculator" is an app, not a website.
+    const nav = run.desktop.active ? null : parseNavigationIntent(task);
     const pureNav = nav ? isPureNavigationTask(task) : false;
     if (nav && (pureNav || ready.restricted)) {
       const tNav = performance.now();
@@ -1689,15 +1812,29 @@ async function runExtensionTask({
       }
     }
 
+    if (run.desktop.only && run.desktop.app) {
+      // The task names its app: open it (or attach to it) before the first decision, so the model
+      // plans with the app's real control names instead of guessing them, often a whole step sooner.
+      await runDesktopGroup(run, [{ tool: "desktop.launch", args: { app: run.desktop.app } }], { step: 0, bridgeUrl, history, emitRunEvent });
+      if (run.stopped) throw new Error("__STOPPED__");
+    } else if (run.desktop.active) {
+      // Start the desktop worker now, in parallel with the first model call (~1 s saved).
+      fetch(`${String(bridgeUrl).replace(/\/+$/, "")}/os/desktop-warm`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" }).catch(() => {});
+    }
     for (let step = 1; step <= maxSteps && !run.stopped; step++) {
       await checkpoint();
+      const tObs = performance.now();
+      let obs;
+      let screenshotBase64 = "";
+      if (run.desktop.only) {
+        // A Windows-app task: the browser page is irrelevant. Its controls would only cost time and
+        // distract the model; the app's own controls come from the last desktop step.
+        obs = { url: `desktop://${run.desktop.app || "windows"}`, title: run.desktop.app || "Windows desktop", elements: [], text: "" };
+      } else {
       ready = await ensureContentScript(run.tabId);
       if (!ready.restricted && !run.paused && !run.stopped) {
         await chrome.tabs.sendMessage(run.tabId, { type: "UA_OVERLAY_START", showVisuals }).catch(() => {});
       }
-      const tObs = performance.now();
-      let obs;
-      let screenshotBase64 = "";
       if (ready.restricted) {
         obs = await restrictedObservation(run.tabId);
       } else {
@@ -1736,9 +1873,10 @@ async function runExtensionTask({
           obs = { ...obs, text: `${ytBlock}\n\n${obs.text || ""}`.slice(0, 14000) };
         }
       }
+      }
       const observeMs = Math.round(performance.now() - tObs);
 
-      const fingerprint = computeObsFingerprint(obs);
+      const fingerprint = `${computeObsFingerprint(obs)}::${run.desktop.snapshot}`;
       if (prevFingerprint !== null && fingerprint === prevFingerprint && history.length > 0) {
         consecutiveNoops += 1;
         history[history.length - 1].verdict = `suspected_noop(x${consecutiveNoops})`;
@@ -1798,6 +1936,9 @@ async function runExtensionTask({
           screenshotBase64,
           step,
           signal: run.abortController.signal,
+          desktop: run.desktop.active || run.desktop.snapshot
+            ? { app: run.desktop.app, snapshot: run.desktop.snapshot, only: run.desktop.only }
+            : null,
         });
       await checkpoint();
 
@@ -1840,9 +1981,22 @@ async function runExtensionTask({
         return;
       }
 
-      for (const action of decision.actions || []) {
+      const plannedActions = decision.actions || [];
+      for (let ai = 0; ai < plannedActions.length; ai++) {
+        const action = plannedActions[ai];
         await checkpoint();
         if (run.steeringUpdates.length > steeringBeforeDecide) break;
+        if (isDesktopTool(action.tool)) {
+          // Consecutive desktop.* actions run in one worker trip, which also returns the app's controls.
+          let end = ai;
+          while (end < plannedActions.length && isDesktopTool(plannedActions[end].tool)) end++;
+          const group = plannedActions.slice(ai, end);
+          ai = end - 1;
+          const groupOk = await runDesktopGroup(run, group, { step, bridgeUrl, history, emitRunEvent });
+          if (run.stopped) throw new Error("__STOPPED__");
+          if (!groupOk) break;
+          continue;
+        }
         const tAct = performance.now();
         let result;
         const isNavTool = action.tool === "page.navigate" || action.tool === "tabs.open";
@@ -1977,6 +2131,10 @@ function stopRun(senderTabId = null, stopReason = "Stopped by user") {
   active.stopped = true;
   active.paused = false;
   try { active.abortController?.abort(); } catch { /* ignore */ }
+  if (active.desktop?.active) {
+    // Halts a desktop step already running in the worker (it checks the shared stop between steps).
+    fetch(`${String(active.bridgeUrl || DEFAULT_BRIDGE_URL).replace(/\/+$/, "")}/os/desktop-stop`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" }).catch(() => {});
+  }
   const waiters = active.resumeWaiters.splice(0);
   for (const r of waiters) r();
   const touched = new Set([active.tabId, active.originTabId, senderTabId, ...active.tabStack, ...active.openedTabs.values()]);
@@ -2007,6 +2165,11 @@ chrome.runtime.onConnect.addListener((port) => {
     } else if (msg.type === "INIT") {
       const tab = await getActiveTab();
       if (tab) post({ type: "tab", title: tab.title, url: tab.url });
+      // The panel just opened: get the desktop worker ready (~1 s start) before the first app task.
+      chrome.storage.local.get(["bridgeUrl", "acpUrl"]).then((saved) => {
+        const base = String(saved.bridgeUrl || saved.acpUrl || DEFAULT_BRIDGE_URL).replace(/\/+$/, "");
+        return fetch(`${base}/os/desktop-warm`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+      }).catch(() => {});
       // Replay active run transcript if the side panel was closed & reopened mid-run
       if (currentRun && !currentRun.stopped) {
         post({
@@ -2501,6 +2664,11 @@ async function handleRelayCommandSafe(command, args = {}) {
 }
 
 async function handleRelayCommand(command, args = {}) {
+  // Same as the panel's Stop button.
+  if (command === "agent.stop") {
+    return stopRun(null, "Stopped by user");
+  }
+
   // Choose the side panel's model from outside (CLI / agent): saved like the panel's own picker.
   if (command === "settings.model") {
     const provider = String(args.provider || "").trim();
@@ -2977,7 +3145,9 @@ function scheduleRelayKeepalive() {
 }
 
 async function runRelayItem(base, item) {
-  const budgetMs = Math.max(1000, Math.min(90000, Number(item.timeoutMs) || 20000) - 400);
+  // A whole agent run (agent.run) may take minutes; single commands are capped at 90 s.
+  const capMs = item.command === "agent.run" ? 300000 : 90000;
+  const budgetMs = Math.max(1000, Math.min(capMs, Number(item.timeoutMs) || 20000) - 400);
   let timer;
   let result;
   try {

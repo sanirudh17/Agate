@@ -5,7 +5,7 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 
-$nativeDll = Join-Path $env:TEMP "universal-cua-native-v70.dll"
+$nativeDll = Join-Path $env:TEMP "universal-cua-native-v73.dll"
 $nativeCs = @"
 using System;
 using System.Collections.Generic;
@@ -111,6 +111,40 @@ public class UniversalNativeInput {
     IntPtr res;
     if (SendMessageTimeout(hWnd, 0, IntPtr.Zero, IntPtr.Zero, 0x0002, timeoutMs, out res) != IntPtr.Zero) return false;
     return Marshal.GetLastWin32Error() == 1460 || IsHungAppWindow(hWnd);
+  }
+
+  [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "FindWindowExW")] private static extern IntPtr FindWindowExU(IntPtr parent, IntPtr after, string cls, string title);
+  // A UWP app's frame (ApplicationFrameWindow, ApplicationFrameHost) receives its content window
+  // (a CoreWindow of the app's own process) only once the shell has shown it. Opened in the
+  // background, the app can stay cloaked with the content still a separate top-level window: the frame
+  // then holds nothing but its title bar, and UI Automation must read the content window instead.
+  public static IntPtr DetachedCoreWindow(IntPtr frame) {
+    try {
+      if (frame == IntPtr.Zero || GetClassNameSafe(frame) != "ApplicationFrameWindow") return IntPtr.Zero;
+      if (FindWindowExU(frame, IntPtr.Zero, "Windows.UI.Core.CoreWindow", null) != IntPtr.Zero) return IntPtr.Zero;
+      int len = GetWindowTextLength(frame);
+      if (len <= 0) return IntPtr.Zero;
+      var sb = new StringBuilder(len + 1);
+      GetWindowText(frame, sb, sb.Capacity);
+      IntPtr core = FindWindowExU(IntPtr.Zero, IntPtr.Zero, "Windows.UI.Core.CoreWindow", sb.ToString());
+      return core != IntPtr.Zero && IsWindowVisible(core) ? core : IntPtr.Zero;
+    } catch { return IntPtr.Zero; }
+  }
+
+  // A window Agate can drive: shown, or a store app opened in the background whose frame is cloaked
+  // while its content window (CoreWindow) is live - asked about either half of that pair.
+  public static bool IsLiveAppWindow(IntPtr h) {
+    if (IsUsableWindow(h)) return true;
+    if (DetachedCoreWindow(h) != IntPtr.Zero) return true;
+    try {
+      if (h == IntPtr.Zero || GetClassNameSafe(h) != "Windows.UI.Core.CoreWindow" || !IsWindowVisible(h)) return false;
+      int len = GetWindowTextLength(h);
+      if (len <= 0) return false;
+      var sb = new StringBuilder(len + 1);
+      GetWindowText(h, sb, sb.Capacity);
+      IntPtr frame = FindWindowExU(IntPtr.Zero, IntPtr.Zero, "ApplicationFrameWindow", sb.ToString());
+      return frame != IntPtr.Zero && DetachedCoreWindow(frame) != IntPtr.Zero;
+    } catch { return false; }
   }
 
   public static string GetClassNameSafe(IntPtr hWnd) {
@@ -838,6 +872,13 @@ public static class AgatePresence {
     int t = stopTick;
     EnsureShared(); try { if (view != null) { int sh = view.ReadInt32(4); if (sh != 0) t = sh; } } catch {}
     return t != 0 && unchecked(Environment.TickCount - t) < 10000;
+  }
+  // Non-zero from the moment Stop is pressed (pill, Ctrl+Alt+Esc, the side panel) until a new run clears it:
+  // unlike StopActive it does not lapse after 10 s, so an agent thinking for longer still sees it.
+  public static int StopTick() {
+    int t = stopTick;
+    EnsureShared(); try { if (view != null) t = view.ReadInt32(4); } catch {}
+    return t;
   }
   public static void ClearStop() { stopTick = 0; EnsureShared(); try { if (view != null) view.Write(4, 0); } catch {} }
 
@@ -1671,6 +1712,13 @@ function Find-InstalledApp([string]$name) {
   return @($target, [IO.Path]::GetFileNameWithoutExtension($lnk), [IO.Path]::GetFileNameWithoutExtension($target))
 }
 
+# The UI Automation element for a window; a UWP frame whose content is still a separate window reads that.
+function Get-UiaWindowElement([IntPtr]$h) {
+  $core = [UniversalNativeInput]::DetachedCoreWindow($h)
+  if ($core -ne [IntPtr]::Zero) { try { return [System.Windows.Automation.AutomationElement]::FromHandle($core) } catch {} }
+  return [System.Windows.Automation.AutomationElement]::FromHandle($h)
+}
+
 function Get-UiaTargetWindow([string]$appFilter) {
   $root = [System.Windows.Automation.AutomationElement]::RootElement
   # "@last" = the window the previous snapshot/action targeted, so post-action readback
@@ -1679,9 +1727,12 @@ function Get-UiaTargetWindow([string]$appFilter) {
     $lh = [IntPtr][long]$script:lastTargetHwnd
     if ($lh -ne [IntPtr]::Zero -and [UniversalNativeInput]::IsWindow($lh)) {
       if ([UniversalNativeInput]::IsIconic($lh)) { [void][UniversalNativeInput]::RestoreBackgroundWindow($lh) }
-      try { return [System.Windows.Automation.AutomationElement]::FromHandle($lh) } catch {}
+      try { return Get-UiaWindowElement $lh } catch {}
     }
-    $appFilter = ""
+    # The window is gone (closed, crashed). NEVER fall back to the app in front: that is the user's
+    # (WhatsApp, a document...), and reading or clicking it would act on the wrong app. The caller
+    # gets "not found" and reopens its own app by name.
+    return $null
   }
   if ([string]::IsNullOrWhiteSpace($appFilter)) {
     $fg = [UniversalNativeInput]::GetForegroundWindow()
@@ -1696,14 +1747,15 @@ function Get-UiaTargetWindow([string]$appFilter) {
   # Process-aware Win32 lookup so e.g. "Calculator" never matches a terminal tab titled "OC | Agate Calculator"
   $hwnd = [UniversalNativeInput]::FindWindowByTitle($needle, $expectedProc)
   # A known app whose only window is hidden or cloaked (suspended) is not really open.
-  if ($hwnd -ne [IntPtr]::Zero -and $expectedProc -and -not [UniversalNativeInput]::IsUsableWindow($hwnd)) { $hwnd = [IntPtr]::Zero }
+  # (A UWP app opened in the background stays cloaked but is live: its content window is separate.)
+  if ($hwnd -ne [IntPtr]::Zero -and $expectedProc -and -not [UniversalNativeInput]::IsLiveAppWindow($hwnd)) { $hwnd = [IntPtr]::Zero }
   if ($hwnd -ne [IntPtr]::Zero) {
     # Minimized windows cannot expose live UIA trees until woken; restore silently BEHIND the user's
     # active app (SW_SHOWNOACTIVATE + HWND_BOTTOM) so background agents drive minimized apps with zero focus stealing!
     if ([UniversalNativeInput]::IsIconic($hwnd)) {
       [void][UniversalNativeInput]::RestoreBackgroundWindow($hwnd)
     }
-    try { return [System.Windows.Automation.AutomationElement]::FromHandle($hwnd) } catch {}
+    try { return Get-UiaWindowElement $hwnd } catch {}
   }
   # A known app (calc, explorer, notepad...) is found by process above; if it isn't there, it isn't
   # open: skip the slow name walk over every top-level window.
@@ -1816,6 +1868,9 @@ function Take-UiaSnapshot([string]$appFilter, [int]$maxDepth, [int]$maxNodes, [s
   $queue = New-Object System.Collections.Queue
   $staticTexts = New-Object System.Collections.ArrayList
   $seenTexts = @{}
+  # A query is a search: off-screen text counts too (a value further down a page, a virtualized row).
+  $hasQuery = -not [string]::IsNullOrWhiteSpace($query)
+  $textCap = if ($hasQuery) { 400 } else { 40 }
   $scope = $cr.Activate()
   try {
     $cachedRoot = $target.GetUpdatedCache($cr)
@@ -1888,7 +1943,7 @@ function Take-UiaSnapshot([string]$appFilter, [int]$maxDepth, [int]$maxNodes, [s
             patterns = $patterns
             rect = $rect
           })
-        } elseif ($role -eq "Text" -and -not $c.IsOffscreen -and $staticTexts.Count -lt 40) {
+        } elseif ($role -eq "Text" -and (-not $c.IsOffscreen -or $hasQuery) -and $staticTexts.Count -lt $textCap) {
           # Labels, results and status lines: the agent must be able to read them, not just click.
           $tn = ([string]$c.Name).Trim()
           if ($tn.Length -gt 0 -and -not $seenTexts.ContainsKey($tn)) {
@@ -1992,7 +2047,17 @@ function Take-UiaSnapshot([string]$appFilter, [int]$maxDepth, [int]$maxNodes, [s
       # Skip text that merely repeats a control's own name (list rows, button captions).
       $ctlNames = @{}; foreach ($el in $allElements) { if ($el.name) { $ctlNames[[string]$el.name] = $true } }
       $tx = @($staticTexts | Where-Object { -not $ctlNames.ContainsKey($_) })
-      if ([string]::IsNullOrWhiteSpace($query)) { $tx } else { @($tx | Where-Object { $_.IndexOf($query, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 }) }
+      if ([string]::IsNullOrWhiteSpace($query)) { $tx } else {
+        # Each match plus the line after it: labels and their values are neighbours ("Edition", "Windows 11 Home").
+        $keep = New-Object System.Collections.ArrayList
+        for ($ti = 0; $ti -lt $tx.Count; $ti++) {
+          if ($tx[$ti].IndexOf($query, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            if (-not $keep.Contains($tx[$ti])) { [void]$keep.Add($tx[$ti]) }
+            if ($ti + 1 -lt $tx.Count -and -not $keep.Contains($tx[$ti + 1])) { [void]$keep.Add($tx[$ti + 1]) }
+          }
+        }
+        @($keep)
+      }
     )
     diff = $diffInfo
   }
@@ -2105,7 +2170,7 @@ function Resolve-TargetRef([string]$target, [string]$appFilter, [string]$purpose
     $known = Resolve-KnownExecutable $filter
     if ($known.Count -ge 3 -and [string]$known[2]) {
       $bg = Start-AppInBackground $filter ""
-      if ([long]$bg.hwnd -ne 0) { $win = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr][long]$bg.hwnd) }
+      if ([long]$bg.hwnd -ne 0) { $win = Get-UiaWindowElement ([IntPtr][long]$bg.hwnd) }
     }
   }
   if ($null -eq $win -or $win -eq [System.Windows.Automation.AutomationElement]::RootElement) {
@@ -2175,6 +2240,23 @@ function Resolve-TargetRef([string]$target, [string]$appFilter, [string]$purpose
   return $out
 }
 
+# The window's main vertical scroll area (the largest visible one that can still scroll), or $null.
+function Get-MainScroller($win) {
+  $AE = [System.Windows.Automation.AutomationElement]
+  $cond = New-Object System.Windows.Automation.PropertyCondition($AE::IsScrollPatternAvailableProperty, $true)
+  $best = $null; $bestArea = 0
+  foreach ($e in $win.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)) {
+    try {
+      $sp = $e.GetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern)
+      if (-not $sp.Current.VerticallyScrollable -or $sp.Current.VerticalViewSize -ge 99.9) { continue }
+      if ($e.Current.IsOffscreen) { continue }
+      $r = $e.Current.BoundingRectangle; $area = $r.Width * $r.Height
+      if ($area -gt $bestArea) { $best = $sp; $bestArea = $area }
+    } catch {}
+  }
+  return $best
+}
+
 # Bring a control into view by name, with no mouse: UIA ScrollItemPattern on the best match (named
 # controls first, then any element with that name). "end"/"bottom" and "top" scroll the main
 # scrollable area. Works on background windows; the user's pointer and focus are untouched.
@@ -2217,17 +2299,7 @@ function Invoke-ScrollTo([string]$target, [string]$appFilter) {
         } catch {}
       }
     }
-    $cond = New-Object System.Windows.Automation.PropertyCondition($AE::IsScrollPatternAvailableProperty, $true)
-    $best = $null; $bestArea = 0
-    foreach ($e in $win.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)) {
-      try {
-        $sp = $e.GetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern)
-        if (-not $sp.Current.VerticallyScrollable -or $sp.Current.VerticalViewSize -ge 99.9) { continue }
-        if ($e.Current.IsOffscreen) { continue }
-        $r = $e.Current.BoundingRectangle; $area = $r.Width * $r.Height
-        if ($area -gt $bestArea) { $best = $sp; $bestArea = $area }
-      } catch {}
-    }
+    $best = Get-MainScroller $win
     if ($null -eq $best) { return @{ ok = $false; code = "NOT_SCROLLABLE"; error = "NOT_SCROLLABLE: nothing in this window scrolls" } }
     $best.SetScrollPercent([System.Windows.Automation.ScrollPattern]::NoScroll, $pct)
     Start-Sleep -Milliseconds 120
@@ -2245,6 +2317,25 @@ function Invoke-ScrollTo([string]$target, [string]$appFilter) {
     Start-Sleep -Milliseconds 150
     Sync-WebTree $win
     $found = @($win.FindAll([System.Windows.Automation.TreeScope]::Descendants, $exact))
+  }
+  if ($found.Count -eq 0) {
+    # Virtualized pages and lists (Settings, long lists) build their rows only as they scroll into
+    # view: page through the main scroll area (down from here, then from the top) until the name exists.
+    $sp = Get-MainScroller $win
+    if ($null -ne $sp) {
+      foreach ($pass in 0, 1) {
+        if ($pass -eq 1) { try { $sp.SetScrollPercent([System.Windows.Automation.ScrollPattern]::NoScroll, 0) } catch {}; Start-Sleep -Milliseconds 120 }
+        for ($k = 0; $k -lt 25 -and $found.Count -eq 0; $k++) {
+          $before = -1
+          try { $before = $sp.Current.VerticalScrollPercent; $sp.Scroll([System.Windows.Automation.ScrollAmount]::NoAmount, [System.Windows.Automation.ScrollAmount]::LargeIncrement) } catch { break }
+          Start-Sleep -Milliseconds 120
+          $found = @($win.FindAll([System.Windows.Automation.TreeScope]::Descendants, $exact))
+          $after = -1; try { $after = $sp.Current.VerticalScrollPercent } catch {}
+          if ($found.Count -eq 0 -and [Math]::Abs($after - $before) -lt 0.5) { break }
+        }
+        if ($found.Count -gt 0) { break }
+      }
+    }
   }
   if ($found.Count -eq 0) { return @{ ok = $false; code = "NOT_FOUND"; error = "NOT_FOUND: nothing named '$name' in '$([string]$win.Current.Name)'" } }
   # Controls scroll reliably; static text often reports success without moving.
@@ -2603,7 +2694,7 @@ function Start-AppInBackground([string]$app, [string]$title, [bool]$allowLaunch 
   $h = [UniversalNativeInput]::FindWindowByTitle($needle, $expectedProc)
   # A hidden or cloaked window (a suspended UWP app such as Settings after it was closed, Explorer's
   # pre-made window) has no usable UI: open the app properly instead of driving an empty window.
-  if ($h -ne [IntPtr]::Zero -and -not [UniversalNativeInput]::IsUsableWindow($h)) { $h = [IntPtr]::Zero }
+  if ($h -ne [IntPtr]::Zero -and -not [UniversalNativeInput]::IsLiveAppWindow($h)) { $h = [IntPtr]::Zero }
   if ($h -ne [IntPtr]::Zero) { return @{ hwnd = [long]$h; launched = $false; title = $needle } }
   if (-not $allowLaunch) { return @{ hwnd = 0; launched = $false; title = $needle } }
   $prevFg = [UniversalNativeInput]::GetForegroundWindow()
@@ -2679,12 +2770,12 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
     if ([UniversalDesktopOverlay]::Suppressed) { [UniversalDesktopOverlay]::Hide() }
     # Background commands keep the user's window in front for their whole run: the sentinel sends
     # back any app that activates itself (UWP apps do on a UIA Invoke) within a frame or two.
-    if ([AgatePresence]::StopActive() -and $req.op -notin @("windows", "screenshot", "snapshot", "ping", "close", "wait", "clipboard", "stop")) {
+    if ([AgatePresence]::StopActive() -and $req.op -notin @("windows", "screenshot", "snapshot", "ping", "close", "wait", "clipboard", "stop", "stopState")) {
       $out = @{ id = $id; ok = $true; result = @{ ok = $false; code = "STOPPED_BY_USER"; error = $script:stoppedError } } | ConvertTo-Json -Compress -Depth 4
       [Console]::Out.WriteLine($out); [Console]::Out.Flush()
       continue
     }
-    $sentinelOp = $req.delivery -ne "foreground" -and $req.op -notin @("focus", "windows", "screenshot", "clipboard", "ping", "close")
+    $sentinelOp = $req.delivery -ne "foreground" -and $req.op -notin @("focus", "windows", "screenshot", "clipboard", "ping", "close", "stop", "stopState")
     if ($sentinelOp) {
       $opFg = [UniversalNativeInput]::GetForegroundWindow()
       $opPid = [uint32][UniversalNativeInput]::PidOf([IntPtr][long]$script:lastTargetHwnd)
@@ -2692,6 +2783,9 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
       else { $sentinelOp = $false }
     }
     switch ($req.op) {
+      "stopState" {
+        $res = @{ ok = $true; stopped = ([AgatePresence]::StopTick() -ne 0); active = [AgatePresence]::StopActive() }
+      }
       "stop" {
         if ($req.clear) { [AgatePresence]::ClearStop(); $res = @{ ok = $true; stopped = $false } }
         else { [AgatePresence]::RequestStop("cli"); $res = @{ ok = $true; stopped = $true; holdsMs = 10000 } }
@@ -3267,7 +3361,7 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
               $known = Resolve-KnownExecutable ([string]$step.title)
               if ($known.Count -ge 3 -and [string]$known[2]) {
                 $bg = Start-AppInBackground ([string]$step.title) ""
-                if ([long]$bg.hwnd -ne 0) { $ah = [long]$bg.hwnd; $aw = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$ah) }
+                if ([long]$bg.hwnd -ne 0) { $ah = [long]$bg.hwnd; $aw = Get-UiaWindowElement ([IntPtr]$ah) }
               }
             }
             if ($ah -eq 0) { $sres = @{ ok = $false; code = "NO_TARGET_WINDOW"; error = "NO_TARGET_WINDOW: no window matches '$($step.title)'" } }
