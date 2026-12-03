@@ -2109,12 +2109,20 @@ body {
   display: none !important;
 }
 
+/* Reduced motion: no movement, but state changes still read. Entrances land on their final frame,
+   loops stop (the live dot stays as a steady ringed dot, amber when paused), and transitions keep
+   their colour/opacity fade while dropping anything that moves or scales. */
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
   *::after {
-    animation-duration: 0.01ms !important;
+    animation-duration: 1ms !important;
     animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
+    transition-property: color, background-color, border-color, opacity, box-shadow, outline-color !important;
+    scroll-behavior: auto !important;
+  }
+
+  .live-dot {
+    animation: none !important;
   }
 }
