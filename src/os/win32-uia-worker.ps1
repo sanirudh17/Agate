@@ -1794,6 +1794,35 @@ function Find-InstalledApp([string]$name) {
   return @($target, [IO.Path]::GetFileNameWithoutExtension($lnk), [IO.Path]::GetFileNameWithoutExtension($target))
 }
 
+# The cells of the active sheet in an Excel window, as rows of text (the used range, up to 60 rows by
+# 15 columns): the accessibility tree only holds the cells on screen, and few of them. "" if not Excel.
+function Get-ExcelSheetText([IntPtr]$hwnd) {
+  try {
+    $root = [UniversalNativeInput]::RootOf($hwnd)
+    if ([UniversalNativeInput]::GetClassNameSafe($root) -ne "XLMAIN") { return "" }
+    Initialize-OfficeOM
+    $win = [AgateOfficeOM]::WindowObject($root, "EXCEL7")
+    if ($null -eq $win) { return "" }
+    $sheet = $win.ActiveSheet
+    $used = $sheet.UsedRange
+    $r0 = [int]$used.Row; $c0 = [int]$used.Column
+    $nr = [Math]::Min([int]$used.Rows.Count, 60); $nc = [Math]::Min([int]$used.Columns.Count, 15)
+    $block = $sheet.Range($sheet.Cells.Item($r0, $c0), $sheet.Cells.Item($r0 + $nr - 1, $c0 + $nc - 1))
+    $vals = $block.Value2
+    $colName = { param([int]$n) $t = ""; while ($n -gt 0) { $m = ($n - 1) % 26; $t = [string][char](65 + $m) + $t; $n = [int][Math]::Floor(($n - 1) / 26) }; $t }
+    $sb = New-Object System.Text.StringBuilder
+    $cols = @(for ($j = 0; $j -lt $nc; $j++) { & $colName ($c0 + $j) })
+    [void]$sb.Append("Sheet '$($sheet.Name)' $($used.Address($false, $false)) ($([int]$used.Rows.Count) rows x $([int]$used.Columns.Count) columns); active cell $($win.ActiveCell.Address($false, $false))")
+    [void]$sb.Append([Environment]::NewLine + "     " + ($cols -join " | "))
+    for ($i = 1; $i -le $nr; $i++) {
+      $cells = @(for ($j = 1; $j -le $nc; $j++) { $v = if ($nr -eq 1 -and $nc -eq 1) { $vals } else { $vals[$i, $j] }; if ($null -eq $v) { "" } else { ([string]$v).Replace([Environment]::NewLine, " ") } })
+      [void]$sb.Append([Environment]::NewLine + ("{0,3}: " -f ($r0 + $i - 1)) + ($cells -join " | "))
+    }
+    if ([int]$used.Rows.Count -gt $nr) { [void]$sb.Append([Environment]::NewLine + "... $([int]$used.Rows.Count - $nr) more rows") }
+    return $sb.ToString()
+  } catch { return "" }
+}
+
 # The UI Automation element for a window; a UWP frame whose content is still a separate window reads that.
 function Get-UiaWindowElement([IntPtr]$h) {
   [void][UniversalNativeInput]::ResumeIfSuspended($h)
@@ -2148,10 +2177,14 @@ function Take-UiaSnapshot([string]$appFilter, [int]$maxDepth, [int]$maxNodes, [s
     } catch {}
   }
 
+  $sheetText = ""
+  if ([string]::IsNullOrWhiteSpace($query)) { try { $sheetText = Get-ExcelSheetText ([IntPtr][long]$target.Current.NativeWindowHandle) } catch {} }
+
   return @{
     ok = $true
     gen = $script:uiaGen
     windowTitle = $winTitle
+    sheet = $sheetText
     statusBar = ($statusBarTexts -join " | ")
     totalCount = $allElements.Count
     truncated = ($queue.Count -gt 0)

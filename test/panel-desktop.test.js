@@ -267,3 +267,14 @@ test("a batch step that throws is that step's failure; Windows PowerShell 5.1-sa
   // Split-Path -LiteralPath ... -Parent has no parameter set in PowerShell 5.1.
   assert.doesNotMatch(ps, /Split-Path -LiteralPath [^\r\n]*-Parent/);
 });
+
+test("an Excel window's snapshot carries the sheet's cells", async () => {
+  const { formatDesktopSnapshot } = await import("../src/browser/snapshot.js");
+  const txt = formatDesktopSnapshot({ windowTitle: "sales - Excel", sheet: "Sheet 'Sheet1' A1:B3\n     A | B\n  1: Region | Sales\n  2: North | 4200", elements: [] });
+  assert.match(txt, /Cells: Sheet 'Sheet1'/);
+  assert.match(txt, /2: North \| 4200/);
+  const ps = readFileSync(new URL("../src/os/win32-uia-worker.ps1", import.meta.url), "utf8");
+  assert.ok(ps.includes("function Get-ExcelSheetText([IntPtr]$hwnd) {"));
+  assert.ok(ps.includes("sheet = $sheetText"));
+  assert.match(DESKTOP_TOOLS_DOC, /Cells:/);
+});

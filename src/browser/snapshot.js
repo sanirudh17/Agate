@@ -126,6 +126,10 @@ export function formatDesktopSnapshot(snapshot) {
   if (snapshot.statusBar) {
     lines.push(`StatusBar: ${snapshot.statusBar}`);
   }
+  // An Excel sheet's cells (Value2: raw numbers, no thousands separators), read from the workbook.
+  if (snapshot.sheet) {
+    lines.push(`Cells: ${snapshot.sheet}`);
+  }
   if (snapshot.diff?.isDiff) {
     lines.push(
       `Diff vs previous: +${snapshot.diff.addedCount} added, ~${snapshot.diff.changedCount} changed, -${snapshot.diff.removedCount} removed`,
