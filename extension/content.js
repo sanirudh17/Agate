@@ -19,9 +19,20 @@
 
   // ---- JS dialogs: answered by dialog-guard.js (MAIN world) while the agent acts; reported here ----
   const recentDialogs = [];
+  // The page can dispatch this event too, so a report is only taken while Agate itself is acting
+  // (its stamp is fresh), only in the known shape, and a few per action. The message is the page's
+  // own text and is labelled that way, never as Agate's words.
+  let lastStampAt = 0;
+  let reportsSinceStamp = 0;
   window.addEventListener("agate:dialog", (event) => {
     try {
-      recentDialogs.push(JSON.parse(event.detail));
+      if (!lastStampAt || Date.now() - lastStampAt > 20000 || reportsSinceStamp >= 5) return;
+      const d = JSON.parse(event.detail);
+      const type = ["alert", "confirm", "prompt"].includes(d?.type) ? d.type : null;
+      const result = ["acknowledged", "accepted", "dismissed"].includes(d?.result) ? d.result : null;
+      if (!type || !result) return;
+      reportsSinceStamp++;
+      recentDialogs.push({ type, result, pageText: String(d.message ?? "").slice(0, 300), at: Date.now() });
       if (recentDialogs.length > 20) recentDialogs.shift();
     } catch {
       /* ignore malformed */
@@ -30,7 +41,9 @@
   function stampAgentAction(args = {}) {
     const root = document.documentElement;
     if (!root) return;
-    root.setAttribute("data-agate-agent", String(Date.now()));
+    lastStampAt = Date.now();
+    reportsSinceStamp = 0;
+    root.setAttribute("data-agate-agent", String(lastStampAt));
     root.setAttribute("data-agate-dialog", args.dialog === "accept" ? "accept" : "dismiss");
     if (typeof args.promptText === "string") root.setAttribute("data-agate-prompt", args.promptText);
     else root.removeAttribute("data-agate-prompt");
@@ -52,7 +65,7 @@
       ...res,
       dialogs,
       ...(dismissed
-        ? { dialogNote: `A ${dismissed.type}("${dismissed.message.slice(0, 120)}") was DISMISSED for safety; re-run with dialog:"accept" to accept it.` }
+        ? { dialogNote: `A ${dismissed.type}("${dismissed.pageText.slice(0, 120)}") was DISMISSED for safety; re-run with dialog:"accept" to accept it.` }
         : {}),
     };
   }
