@@ -69,3 +69,9 @@ test("app-task detection: Windows apps by explicit name; web tasks that mention 
   // Explicit app wins over a web mention; page + app means both.
   assert.deepEqual(detect("Copy the total from this page into the Calculator app"), { app: "calc", pageNeeded: true });
 });
+
+test("custom drop-down never picks a look-alike outside it (a nav link with the option's text)", () => {
+  const content = src("extension/content.js");
+  assert.match(content, /optionCandidates\(box, \{ page: false \}\)/);
+  assert.match(content, /match = pick\(optionCandidates\(box\)\.filter\(fresh\)\);/);
+});

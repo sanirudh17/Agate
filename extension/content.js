@@ -1724,7 +1724,7 @@
     node.dispatchEvent(new MouseEvent("click", { ...o, buttons: 0 }));
   }
   const norm = (s) => String(s || "").replace(/\s+/g, " ").trim().toLowerCase();
-  function optionCandidates(box) {
+  function optionCandidates(box, { page = true } = {}) {
     const scopes = [];
     for (const attr of ["aria-controls", "aria-owns"]) {
       for (const id of String(box.getAttribute(attr) || "").split(/\s+/).filter(Boolean)) {
@@ -1732,7 +1732,8 @@
         if (t) scopes.push(t);
       }
     }
-    scopes.push(box, document);
+    scopes.push(box);
+    if (page) scopes.push(document);
     const seen = new Set();
     const out = [];
     for (const sc of scopes) {
@@ -1755,8 +1756,14 @@
       list.find((n) => norm(n.innerText || n.textContent).includes(want));
     // A type-to-filter combobox (an input) narrows its list from the typed text.
     const input = box instanceof HTMLInputElement ? box : box.querySelector?.("input:not([type=hidden])");
-    let match = pick(optionCandidates(box).filter((n) => n !== box && !n.contains(box)));
+    // Closed: only the drop-down's own (or aria-controls) options count, never a look-alike elsewhere.
+    let match = pick(optionCandidates(box, { page: false }).filter((n) => n !== box && !n.contains(box)));
     if (!match) {
+      // Opened: page-wide (pop-ups render in portals), but only real options or items that appeared
+      // with the opening, so a nav link with the same text is never picked.
+      const before = new Set(optionCandidates(box));
+      const isOption = (n) => /^(option|menuitem|menuitemradio|treeitem)$/.test(n.getAttribute("role") || "");
+      const fresh = (n) => n !== box && !n.contains(box) && (isOption(n) || !before.has(n));
       fireClick(box);
       if (input) {
         input.focus({ preventScroll: true });
@@ -1766,7 +1773,7 @@
       }
       for (let i = 0; i < 12 && !match; i++) {
         await sleep(100);
-        match = pick(optionCandidates(box).filter((n) => n !== box && !n.contains(box)));
+        match = pick(optionCandidates(box).filter(fresh));
       }
     }
     if (!match) {
