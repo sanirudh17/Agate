@@ -11,7 +11,7 @@ test("a failed action tells the model why (code and message), not just 'error'",
 
 test("a click reports the text it made appear, and the no-op check keeps that and failure reasons", () => {
   const content = src("extension/content.js");
-  assert.match(content, /if \(tool === "page\.click"\) \{\r?\n      startChangeWatch\(el\);/);
+  assert.match(content, /const intercepted = Boolean\(cover\);\r?\n      cx = ax;\r?\n      cy = ay;\r?\n      startChangeWatch\(el\);/);
   assert.match(content, /function takeChanges\(\)/);
   assert.match(content, /message\?\.type === "UA_TAKE_CHANGES"/);
   const bg = src("extension/background.js");
@@ -23,7 +23,7 @@ test("a click reports the text it made appear, and the no-op check keeps that an
 
 test("password and card fields: never typed, not even key by key; the run hands the field to the user", () => {
   const content = src("extension/content.js");
-  assert.match(content, /if \(key\.length === 1 && target instanceof HTMLInputElement && target\.type === "password"\) \{/);
+  assert.match(content, /if \(key\.length === 1 && isPrivateInput\(target\)\) \{/);
   const bg = src("extension/background.js");
   assert.match(bg, /if \(result\.code === "PRIVATE_FIELD" && !run\.stopped\) \{/);
   assert.match(bg, /Agate never types passwords or card numbers\. Type it in the field yourself, then press Resume\./);
@@ -41,7 +41,7 @@ test("same-origin frames are part of the page: walked, positioned in page coordi
   assert.match(content, /if \(el\.tagName === "IFRAME" \|\| el\.tagName === "FRAME"\) \{/);
   assert.match(content, /function rectOf\(el\)/);
   assert.match(content, /const r = rectOf\(el\);/);
-  assert.match(content, /document\.hidden \|\| el\.ownerDocument !== document \? null : document\.elementFromPoint\(cx, cy\)/);
+  assert.match(content, /if \(document\.hidden \|\| el\.ownerDocument !== document\) return "";/);
 });
 
 test("app-task detection: Windows apps by explicit name; web tasks that mention an app's name stay web tasks", () => {
@@ -74,4 +74,23 @@ test("custom drop-down never picks a look-alike outside it (a nav link with the 
   const content = src("extension/content.js");
   assert.match(content, /optionCandidates\(box, \{ page: false \}\)/);
   assert.match(content, /match = pick\(optionCandidates\(box\)\.filter\(fresh\)\);/);
+});
+
+test("secret fields: card numbers and one-time codes are masked like passwords; card fields refused like passwords", () => {
+  const content = src("extension/content.js");
+  assert.match(content, /function isSecretField\(el\)/);
+  assert.match(content, /t\.startsWith\("cc-"\) \|\| t === "one-time-code"/);
+  assert.match(content, /\? isSecretField\(el\)\r?\n\s+\? el\.value \? "••••" : ""/);
+  assert.match(content, /if \(key\.length === 1 && isPrivateInput\(target\)\) \{/);
+  assert.match(content, /if \(isPrivateInput\(el\)\) \{/);
+});
+
+test("clicks (from Orbit): shadow-aware cover check, label counts as the control, covers named, disabled waited for", () => {
+  const content = src("extension/content.js");
+  assert.match(content, /while \(hit\.shadowRoot\) \{/);
+  assert.match(content, /if \(labels\.some\(\(l\) => inside\(l, hit\)\)\) \{/);
+  assert.match(content, /suspected_noop: covered by \$\{cover\}/);
+  assert.match(content, /code: "COVERED", error: `Not clicked: covered by/);
+  assert.match(content, /async function stillDisabled\(el\)/);
+  assert.match(content, /code: "DISABLED"/);
 });

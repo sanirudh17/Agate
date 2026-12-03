@@ -429,6 +429,79 @@
     return el;
   }
 
+  // Password, card and one-time-code fields: their values are never shown to a model, and Agate
+  // never types into password or card fields (the user does).
+  const SECRET_TOKEN = (t) => t.startsWith("cc-") || t === "one-time-code" || t === "current-password" || t === "new-password";
+  function isSecretField(el) {
+    if (!el || el.tagName !== "INPUT") return false;
+    if (String(el.type).toLowerCase() === "password") return true;
+    return String(el.getAttribute("autocomplete") || "").toLowerCase().split(/\s+/).some(SECRET_TOKEN);
+  }
+  function isPrivateInput(el) {
+    if (!el || el.tagName !== "INPUT") return false;
+    if (String(el.type).toLowerCase() === "password") return true;
+    const fill = String(el.getAttribute("autocomplete") || "").toLowerCase().split(/\s+/);
+    if (fill.some((t) => t.startsWith("cc-") || t === "current-password" || t === "new-password")) return true;
+    const meta = `${el.getAttribute("name") || ""} ${el.id || ""} ${labelFor(el) || ""}`.toLowerCase();
+    return /\b(card\s*number|cc-?(?:number|csc|exp)|cvv|cvc|security code|credit\s*card)\b/i.test(meta);
+  }
+
+  // What a click at (x, y) would land on instead of el, described for the model ("div#cookie
+  // "We use cookies…""); "" when the click reaches el. Looks into shadow roots (the page answers
+  // with the outermost host), and a click on the element's own label reaches the element.
+  function coverAt(el, x, y) {
+    // A hidden page (Agate's background window) still hit-tests; a minimized one has no viewport.
+    if (el.ownerDocument !== document || innerWidth < 120 || innerHeight < 120) return "";
+    if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) return "outside the view";
+    let hit = document.elementFromPoint(x, y);
+    if (!hit) return "outside the view";
+    while (hit.shadowRoot) {
+      const inner = hit.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === hit) break;
+      hit = inner;
+    }
+    const inside = (outer, inner) => {
+      for (let n = inner; n; n = n.parentNode || n.host) if (n === outer) return true;
+      return false;
+    };
+    if (inside(el, hit) || inside(hit, el)) return "";
+    if (hit.closest?.("#__ua_ext_overlay, #__ua_ext_highlights")) return "";
+    const labels = el.labels ? [...el.labels] : [];
+    if (labels.some((l) => inside(l, hit))) {
+      const control = hit.closest?.("a[href], button, input, select, textarea, [role=button], [role=link]");
+      if (!control || control === el || !labels.some((l) => inside(l, control))) return "";
+    }
+    const text = clean(hit.innerText || hit.getAttribute?.("aria-label") || "").slice(0, 80);
+    const name = hit.tagName.toLowerCase() + (hit.id ? `#${hit.id}` : "");
+    return text ? `${name} "${text}"` : name;
+  }
+  // The element's middle once nothing covers it: a bar that slides away as the page scrolls gets
+  // about half a second. Returns the point and what still covers it, if anything.
+  async function aimAt(el, rectFn = (e) => e.getBoundingClientRect()) {
+    let r = rectFn(el);
+    let x = r.left + r.width / 2;
+    let y = r.top + r.height / 2;
+    let cover = coverAt(el, x, y);
+    // Wall-clock deadline: a hidden page's timers can be slowed to one a second.
+    const until = Date.now() + 600;
+    for (let i = 0; cover && Date.now() < until; i++) {
+      await sleep(120);
+      if (cover === "outside the view" || i === 0) el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+      r = rectFn(el);
+      x = r.left + r.width / 2;
+      y = r.top + r.height / 2;
+      cover = coverAt(el, x, y);
+    }
+    return { x, y, cover };
+  }
+  // A form often turns on its next button a moment after the step before: give it about a second.
+  async function stillDisabled(el) {
+    const until = Date.now() + 1000;
+    while (el.matches?.(":disabled") && Date.now() < until) await sleep(100);
+    return Boolean(el.matches?.(":disabled"));
+  }
+  const DISABLED_ERROR = "That element is disabled, so clicking it does nothing. The page may want something chosen or filled in first: look again.";
+
   // An element's box in this page's coordinates, also for elements inside same-origin frames.
   function rectOf(el) {
     const r = el.getBoundingClientRect();
@@ -477,7 +550,11 @@
       if (isFileInput) {
         if (el.disabled || el.closest?.("template")) continue;
       } else if (r.width <= 1 || r.height <= 1 || s.display === "none" || s.visibility === "hidden" || s.opacity === "0") {
-        continue;
+        // A styled checkbox or radio: the real input is invisible (opacity 0, 1px) and its label,
+        // with a drawn box, is what people click. Keep it while that label shows.
+        const lab = (type === "checkbox" || type === "radio") && s.display !== "none" && !el.disabled ? el.labels?.[0] : null;
+        const lr = lab ? lab.getBoundingClientRect() : null;
+        if (!lr || lr.width <= 1 || lr.height <= 1) continue;
       }
 
       const isBtnInput = tag === "input" && ["submit", "button", "reset"].includes(type);
@@ -517,7 +594,7 @@
       const controlValue = isFileInput
         ? Array.from(el.files || []).map((f) => f.name).join(", ").slice(0, 140)
         : "value" in el
-          ? type === "password"
+          ? isSecretField(el)
             ? el.value ? "••••" : ""
             : String(el.value ?? "").slice(0, 140)
           : el.isContentEditable
@@ -538,7 +615,7 @@
         href: tag === "a" ? el.getAttribute("href") : null,
         checked: checkedState,
         required: Boolean(el.required) || el.getAttribute("aria-required") === "true",
-        sensitive: type === "password",
+        sensitive: isSecretField(el),
         disabled: Boolean(el.disabled) || el.getAttribute("aria-disabled") === "true",
         readonly: Boolean(el.readOnly),
         options:
@@ -1414,7 +1491,7 @@
       const target = document.activeElement || document.body;
       const key = String(args.key || "Enter");
       // Same rule as page.type: no characters into password fields, not even one key at a time.
-      if (key.length === 1 && target instanceof HTMLInputElement && target.type === "password") {
+      if (key.length === 1 && isPrivateInput(target)) {
         return { ok: false, code: "PRIVATE_FIELD", error: "Refused typing into a password field — user input required." };
       }
       if (pillLabel) pillLabel.textContent = `Pressing ${key}`;
@@ -1535,14 +1612,17 @@
     const verb = tool === "page.click" ? "Clicking" : tool === "page.type" ? "Typing in" : "Selecting";
     await glideCursorToElement(el, targetName ? `${verb} ${targetName}` : `${verb} element`, { fast: Boolean(args.fast) });
     const r = el.getBoundingClientRect();
-    const cx = r.left + r.width / 2;
-    const cy = r.top + r.height / 2;
+    let cx = r.left + r.width / 2;
+    let cy = r.top + r.height / 2;
 
     if (tool === "page.click") {
+      if (await stillDisabled(el)) return { ok: false, code: "DISABLED", error: DISABLED_ERROR };
+      // (Inside a frame the point belongs to the frame's own document: coverAt says "" there.)
+      const { cover, x: ax, y: ay } = await aimAt(el);
+      const intercepted = Boolean(cover);
+      cx = ax;
+      cy = ay;
       startChangeWatch(el);
-      // (Inside a frame the point belongs to the frame's own document: no interception check there.)
-      const hit = document.hidden || el.ownerDocument !== document ? null : document.elementFromPoint(cx, cy);
-      const intercepted = Boolean(hit && hit !== el && !el.contains(hit) && !hit.contains(el) && !hit.closest?.("#__ua_ext_overlay"));
       const beforeChecked = typeof el.checked === "boolean" ? el.checked : null;
       if (typeof el.focus === "function") el.focus({ preventScroll: true });
       const btnName = String(args.button || "left").toLowerCase();
@@ -1585,19 +1665,16 @@
         el.dispatchEvent(new MouseEvent("dblclick", opts));
       }
       const afterChecked = typeof el.checked === "boolean" ? el.checked : null;
-      const verdict =
-        intercepted || (beforeChecked !== null && beforeChecked === afterChecked && el.type === "checkbox")
+      const verdict = intercepted
+        ? `suspected_noop: covered by ${cover}; the click was sent to the element anyway, so check whether it worked before clicking again`
+        : beforeChecked !== null && beforeChecked === afterChecked && el.type === "checkbox"
           ? "suspected_noop"
           : "confirmed";
       return { ok: true, verdict, clicked: args.elementId || args.target, button: btnName, clickCount, x: Math.round(cx), y: Math.round(cy) };
     }
 
     if (tool === "page.type") {
-      const sensitiveMeta = `${el.getAttribute("autocomplete") || ""} ${el.getAttribute("name") || ""} ${labelFor(el) || ""}`.toLowerCase();
-      if (
-        el.type === "password" ||
-        /\b(cc-number|cc-csc|cc-exp|card\s*number|cvv|cvc|credit\s*card)\b/i.test(sensitiveMeta)
-      ) {
+      if (isPrivateInput(el)) {
         return { ok: false, code: "PRIVATE_FIELD", error: "Refused typing into sensitive password/payment field — user input required." };
       }
       if (typeof el.focus === "function") el.focus({ preventScroll: true });
@@ -1826,20 +1903,22 @@
   async function locateElement(rawId) {
     const el = resolveEl(rawId);
     if (!el) return { ok: false, code: "STALE_REF", error: `STALE_REF: Element ${rawId} not found` };
-    if (el.type === "password") {
-      return { ok: false, code: "PRIVATE_FIELD", error: "Refused interacting with password field — user input required." };
+    if (isPrivateInput(el)) {
+      return { ok: false, code: "PRIVATE_FIELD", error: "Refused interacting with a password or payment field — user input required." };
     }
+    if (await stillDisabled(el)) return { ok: false, code: "DISABLED", error: DISABLED_ERROR };
     el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
     const targetName = (labelFor(el) || clean(el.innerText) || rawId || "").slice(0, 28);
     await glideCursorToElement(el, targetName ? `Acting on ${targetName}` : "Agent acting");
-    // Real input lands on page coordinates: offset elements inside frames.
-    const r = rectOf(el);
-    const cx = Math.round(r.left + r.width / 2);
-    const cy = Math.round(r.top + r.height / 2);
-    const hit = document.elementFromPoint(cx, cy);
-    const intercepted = Boolean(
-      hit && hit !== el && !el.contains(hit) && !hit.contains(el) && !hit.closest?.("#__ua_ext_overlay"),
-    );
+    // Real input lands on page coordinates (offset for frames), and lands on whatever is on top:
+    // never press on a cover (a cookie wall, an ad), say what it is instead.
+    const aim = await aimAt(el, rectOf);
+    if (aim.cover) {
+      return { ok: false, code: "COVERED", error: `Not clicked: covered by ${aim.cover}. Close or dismiss that first, or scroll.` };
+    }
+    const cx = Math.round(aim.x);
+    const cy = Math.round(aim.y);
+    const intercepted = false;
     if (typeof el.focus === "function") el.focus({ preventScroll: true });
     return {
       ok: true,
