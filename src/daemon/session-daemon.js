@@ -63,6 +63,8 @@ export async function startDaemonServer({
 } = {}) {
   const token = randomBytes(16).toString("hex");
   const computerUse = createComputerUseTools({ session });
+  // A desktop session's first command is nearly always right behind the daemon's own start.
+  if (allowOsInput) computerUse.worker.warm?.();
   const osRegistry = new ToolRegistry({ allowOsInput: Boolean(allowOsInput) });
   osRegistry.registerAll(computerUse.tools);
 

@@ -5,7 +5,7 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 
-$nativeDll = Join-Path $env:TEMP "universal-cua-native-v69.dll"
+$nativeDll = Join-Path $env:TEMP "universal-cua-native-v70.dll"
 $nativeCs = @"
 using System;
 using System.Collections.Generic;
@@ -324,6 +324,21 @@ public class UniversalNativeInput {
       .Trim();
   }
 
+  // Process.GetProcessById walks every process on the machine (5-20 ms each, ~0.5 s for one window
+  // search). Ask the process itself for its image path instead: microseconds.
+  [DllImport("kernel32.dll")] private static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern bool QueryFullProcessImageNameW(IntPtr h, int flags, StringBuilder path, ref int size);
+  public static string ProcessNameOf(uint pid) {
+    if (pid == 0) return "";
+    IntPtr h = OpenProcess(0x1000, false, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+    if (h != IntPtr.Zero) {
+      try {
+        var sb = new StringBuilder(1024); int n = sb.Capacity;
+        if (QueryFullProcessImageNameW(h, 0, sb, ref n)) return System.IO.Path.GetFileNameWithoutExtension(sb.ToString(0, n));
+      } finally { CloseHandle(h); }
+    }
+    try { using (var p = Process.GetProcessById((int)pid)) return p.ProcessName ?? ""; } catch { return ""; }
+  }
   private static string GetProcessNameCached(IntPtr hWnd, Dictionary<uint, string> cache) {
     try {
       uint pid;
@@ -331,12 +346,7 @@ public class UniversalNativeInput {
       if (pid == 0) return "";
       string cached;
       if (cache.TryGetValue(pid, out cached)) return cached;
-      string name = "";
-      try {
-        using (var p = Process.GetProcessById((int)pid)) {
-          name = p.ProcessName ?? "";
-        }
-      } catch {}
+      string name = ProcessNameOf(pid);
       cache[pid] = name;
       return name;
     } catch {
@@ -2586,6 +2596,7 @@ function Restore-UserForeground([IntPtr]$prevFg, $res) {
 # Open (or find) an app WITHOUT taking the user's foreground: start it, wait for its window, and hand
 # the foreground straight back if the new window grabbed it. Returns the window handle (0 if none).
 function Start-AppInBackground([string]$app, [string]$title, [bool]$allowLaunch = $true) {
+  $tsw = [Diagnostics.Stopwatch]::StartNew()
   $pair = Resolve-KnownExecutable $app
   $needle = if ($title) { $title } else { [string]$pair[1] }
   $expectedProc = if ($title) { "" } elseif ($pair.Count -ge 3) { [string]$pair[2] } else { "" }
@@ -2613,6 +2624,7 @@ function Start-AppInBackground([string]$app, [string]$title, [bool]$allowLaunch 
       if ($launchedPid -eq 0) { $launchedPid = (Start-Process -FilePath $exe -PassThru).Id }
     }
   }
+  $tStarted = $tsw.ElapsedMilliseconds
   $deadline = [DateTime]::UtcNow.AddMilliseconds(8000)
   while ([DateTime]::UtcNow -lt $deadline) {
     $h = [UniversalNativeInput]::FindWindowByTitle($needle, $expectedProc)
@@ -2631,6 +2643,7 @@ function Start-AppInBackground([string]$app, [string]$title, [bool]$allowLaunch 
   # window behind the user's apps right away, unless the user is already in it.
   if (-not [UniversalNativeInput]::IsForeground($h)) { [UniversalNativeInput]::SendToBack($h) }
   [UniversalDesktopOverlay]::SetTarget([long]$h)
+  $tFound = $tsw.ElapsedMilliseconds
   $r = @{ hwnd = [long]$h; launched = $true; title = $needle }
   # New apps activate themselves a moment after their window appears (UWP apps from a different
   # process than their frame). Hand the foreground back right away if it already happened, then let
@@ -2645,6 +2658,7 @@ function Start-AppInBackground([string]$app, [string]$title, [bool]$allowLaunch 
     }
     [UniversalNativeInput]::GuardForeground($prevFg, $tp, 2000)
   }
+  $r.timing = @{ started = $tStarted; window = $tFound; total = $tsw.ElapsedMilliseconds }
   return $r
 }
 
@@ -2823,6 +2837,7 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
           if ([long]$bg.hwnd -eq 0) { throw "Launched '$exe' but no matching window '$needle' appeared within 8s" }
           $script:lastTargetHwnd = [long]$bg.hwnd
           $res = @{ ok = $true; hwnd = [long]$bg.hwnd; app = $target; launched = [bool]$bg.launched; focused = $false }
+          if ($bg.timing) { $res.timing = $bg.timing }
           if ($bg.foregroundRestored) { $res.foregroundRestored = $true }
           break
         }

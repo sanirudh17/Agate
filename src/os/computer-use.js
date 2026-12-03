@@ -190,6 +190,12 @@ export class PersistentPowerShellWorker {
     return this.#startPromise;
   }
 
+  /** Start PowerShell now (it takes ~1 s) so the first real command doesn't wait for it. */
+  warm() {
+    if (process.platform !== "win32") return;
+    this.#ensureStarted().catch(() => {});
+  }
+
   async call(op, payload = {}, timeoutMs = 15000) {
     await this.#ensureStarted();
     const id = this.#nextId++;

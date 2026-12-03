@@ -434,7 +434,12 @@ chrome.sidePanel?.setPanelBehavior?.({ openPanelOnActionClick: true }).catch(() 
 let panelPort = null;
 let currentRun = null;
 
+// Set while a run started from the bridge (agent.run) is in progress: it receives the same events
+// the side panel does, so the run can be checked end to end without the panel open.
+let runEventTap = null;
+
 function post(event) {
+  try { runEventTap?.(event); } catch { /* ignore */ }
   try {
     panelPort?.postMessage(event);
   } catch {
@@ -1305,6 +1310,7 @@ async function runExtensionTask({
   transport = "fast-dom",
   showVisuals = true,
   autoHighlight = false,
+  tabId: forcedTabId = 0,
 }) {
   const settings = await chrome.storage.local.get([
     "bridgeUrl",
@@ -1342,7 +1348,7 @@ async function runExtensionTask({
     return;
   }
 
-  const tab = await getActiveTab();
+  const tab = forcedTabId ? await chrome.tabs.get(forcedTabId).catch(() => null) : await getActiveTab();
   if (!tab?.id) {
     post({ type: "error", error: "No active browser tab found." });
     return;
@@ -2762,6 +2768,26 @@ async function handleRelayCommand(command, args = {}) {
   if (command === "page.observe") {
     const res = await sendTabMessageWatched(tabId, { type: "UA_OBSERVE" }, 8000);
     return { ok: true, tabId, observation: res?.observation || null };
+  }
+
+  // Runs the side panel's agent on one of Agate's own tabs and returns what the panel would show.
+  if (command === "agent.run") {
+    if (currentRun && !currentRun.stopped && !currentRun.finished) return { ok: false, code: "BUSY", error: "A side-panel run is already in progress." };
+    if (!args.task || !tabId) return { ok: false, error: "agent.run needs task and tabId" };
+    const events = [];
+    const started = Date.now();
+    const finished = new Promise((resolve) => {
+      runEventTap = (ev) => {
+        if (events.length < 200) events.push({ t: Date.now() - started, ...ev });
+        if (ev.type === "done" || ev.type === "error" || ev.type === "stopped") resolve(ev);
+      };
+    });
+    const timeoutMs = Math.min(Number(args.timeoutMs) || 120000, 300000);
+    void runExtensionTask({ task: String(args.task), tabId, provider: args.provider, model: args.model, effort: args.effort, transport: "fast-dom", showVisuals: args.showVisuals !== false });
+    const end = await Promise.race([finished, new Promise((r) => setTimeout(() => r({ type: "timeout" }), timeoutMs))]);
+    runEventTap = null;
+    if (end.type === "timeout" && currentRun) { currentRun.stopped = true; currentRun.abortController?.abort(); }
+    return { ok: end.type === "done", tabId, result: end, totalMs: Date.now() - started, events };
   }
 
   if (command === "page.viewport") {

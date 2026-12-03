@@ -474,3 +474,23 @@ test("Reading and acting: boilerplate stripped, usable-not-complete, real viewpo
   assert.match(content, /observePage\(\{ includeOffscreen: true \}\)/);
   assert.match(content, /tool === "page\.click" \? "action" : "field"/);
 });
+
+test("Instant launch: cheap process lookup, launch timing, worker started with the session", () => {
+  const worker = readFileSync(new URL("../src/os/win32-uia-worker.ps1", import.meta.url), "utf8");
+  const cu = readFileSync(new URL("../src/os/computer-use.js", import.meta.url), "utf8");
+  const daemon = readFileSync(new URL("../src/daemon/session-daemon.js", import.meta.url), "utf8");
+  // Process.GetProcessById walks every process (~0.5 s per window search); only a fallback now.
+  assert.match(worker, /string name = ProcessNameOf\(pid\);/);
+  assert.match(worker, /QueryFullProcessImageNameW\(h, 0, sb, ref n\)/);
+  assert.match(worker, /\$r\.timing = @\{ started = \$tStarted; window = \$tFound; total = \$tsw\.ElapsedMilliseconds \}/);
+  assert.match(cu, /warm\(\) \{/);
+  assert.match(daemon, /if \(allowOsInput\) computerUse\.worker\.warm\?\.\(\);/);
+});
+
+test("Side-panel agent can be run end to end on one of Agate's own tabs", () => {
+  const bg = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
+  assert.match(bg, /if \(command === "agent\.run"\) \{/);
+  assert.match(bg, /code: "BUSY", error: "A side-panel run is already in progress\."/);
+  assert.match(bg, /const tab = forcedTabId \? await chrome\.tabs\.get\(forcedTabId\)/);
+  assert.match(bg, /try \{ runEventTap\?\.\(event\); \} catch/);
+});
