@@ -16,7 +16,7 @@ export const DESKTOP_TOOLS_DOC = [
   '- desktop.click({ target }): Click a control by its name ("Seven", "Save") or @dN ref from DESKTOP APP.',
   '- desktop.fill({ target, text, submit?: false }): Put text into an edit box (name or @dN); submit:true presses Enter (not in store apps: there, fill and then click the suggestion or button).',
   '- desktop.key({ key }): Key or chord ("Enter", "Escape", "Ctrl+S").  desktop.type({ text }): Type at the focused control. Store apps (Calculator, Settings) refuse background keys: use desktop.click / desktop.fill by name there.',
-  '- File Explorer shows the folder under "Folder:" (full names, types, sizes, dates): read it there. Rename: desktop.fill the item (target "notes", text "notes-old.txt").',
+  '- File Explorer shows the folder under "Folder:" (full names, types, sizes, dates): read it there. Rename: desktop.fill the item (target "notes", text "notes-old.txt"). New folder: desktop.key Ctrl+Shift+N, then desktop.type its name, then desktop.key Enter (its New menu opens out of view).',
   '- Excel shows the sheet\'s cells under "Cells:" (row numbers, column letters): read values there; no scrolling or Name Box needed.',
   '- Office in the background: Excel: desktop.fill a cell by its name ("B6", text "=SUM(B2:B5)") or click it, then desktop.type/key (Enter, Tab, arrows) work; Word: desktop.key Ctrl+End then desktop.type text and Enter add text at the cursor. desktop.key Ctrl+S saves in Excel, Word and PowerPoint.',
   '- desktop.scroll({ to }): Bring a control or text into view by name ("About", "Windows specifications"), or "end" / "top". Use it for anything below the visible part of a page; clicking a Pane does not scroll.',
