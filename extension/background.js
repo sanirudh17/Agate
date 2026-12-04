@@ -2266,6 +2266,20 @@ async function runExtensionTask({
           break;
         }
         if (!result.ok) break;
+        if ((action.tool === "page.type" || action.tool === "page.fill") && !action.args?.submit) {
+          // Typing into an autocomplete opens its suggestions and re-renders the form: the rest of the
+          // batch would type into shifted fields (Google Flights: the date went into "Where to?") and no
+          // suggestion would ever be chosen. Stop and show the options, unless the next step picks one.
+          const sug = await sendTabMessage(run.tabId, { type: "UA_SUGGESTIONS" }, 800).catch(() => null);
+          if (sug?.count > 0) {
+            const next = plannedActions[ai + 1];
+            // A click or key (Enter, ArrowDown) planned next is the model choosing a suggestion.
+            const picksOne = /^page\.(click|press)$/.test(String(next?.tool || ""));
+            history[history.length - 1].verdict +=
+              `; a suggestion list opened (${sug.count} options${sug.labels?.length ? `: ${sug.labels.map((l) => `"${l}"`).join(", ")}` : ""}): page.click the right option before the next field`;
+            if (!picksOne && ai < plannedActions.length - 1) break;
+          }
+        }
         if (action.tool === "page.click" || action.tool === "page.press" || action.args?.submit || isNavTool) {
           const beforeUrl = obs?.url || "";
           const tabInfo = await chrome.tabs.get(run.tabId).catch(() => null);

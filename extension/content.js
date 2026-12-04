@@ -2798,6 +2798,17 @@
       sendResponse(takeChanges());
       return false;
     }
+    // Suggestions an autocomplete opened after typing (Google Flights' airports, a site search's
+    // completions): the visible options, so the agent picks one before it moves on.
+    if (message?.type === "UA_SUGGESTIONS") {
+      const shownOpt = (el) => {
+        const r = el.getBoundingClientRect();
+        return r.width > 4 && r.height > 4 && r.bottom > 0 && r.top < (window.innerHeight || 720);
+      };
+      const opts = [...document.querySelectorAll('[role="option"]')].filter(shownOpt);
+      sendResponse({ count: opts.length, labels: opts.slice(0, 4).map((o) => clean(o.getAttribute("aria-label") || o.innerText || "").slice(0, 60)).filter(Boolean) });
+      return false;
+    }
     if (message?.type === "UA_WAIT_SETTLE") {
       // Never block on background-throttled renderer timers when tab is hidden;
       // background.js handles background settle timing inside the service worker!

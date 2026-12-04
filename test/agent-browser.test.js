@@ -352,3 +352,16 @@ test("controls inside a focusable container (Booking's calendar panel) are colle
   assert.ok(content.includes("[Table rows (halves joined):"));
   assert.ok(content.includes("out.push(alt.slice(0, 600));"));
 });
+
+test("pruning keeps a calendar's month arrows next to its 60 day checkboxes; typing that opens suggestions stops the batch", async () => {
+  const { pruneObservationForTask } = await import("../src/daemon/acp-bridge.js");
+  const days = Array.from({ length: 61 }, (_, i) => ({ id: `e${i + 30}`, role: "checkbox", label: `Day ${i + 1}, March 2027`, rect: { x: 500, y: 450 + i, width: 30, height: 30 } }));
+  const els = [{ id: "e1", role: "combobox", label: "Enter destination", rect: { y: 360 } }, { id: "e19", tag: "button", role: "button", label: "Previous month", rect: { y: 460 } }, { id: "e20", tag: "button", role: "button", label: "Next month", rect: { y: 460 } }, ...days, ...Array.from({ length: 20 }, (_, i) => ({ id: `x${i}`, tag: "a", role: "link", label: `Deal ${i}`, rect: { y: 100 } }))];
+  const kept = pruneObservationForTask({ elements: els, text: "" }, "Find a hotel in Paris from February 14-21, 2027").elements.map((e) => e.label);
+  assert.ok(kept.includes("Previous month") && kept.includes("Next month"));
+  const bg = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
+  assert.ok(bg.includes('{ type: "UA_SUGGESTIONS" }'));
+  assert.ok(bg.includes("if (!picksOne && ai < plannedActions.length - 1) break;"));
+  const content = readFileSync(new URL("../extension/content.js", import.meta.url), "utf8");
+  assert.ok(content.includes('message?.type === "UA_SUGGESTIONS"'));
+});

@@ -140,6 +140,9 @@ export function pruneObservationForTask(observation, task = "", maxElements = 65
       if (el.type === "submit" || /\b(create|submit|open\s+issue|save|post|publish|file)\b/i.test(hay)) score += 95;
     }
     if (el.role === "tab" || el.role === "menuitem") score += 24;
+    // Paging controls: a calendar's 60 day checkboxes outscored its "Previous month" arrow, so the
+    // model could never reach December from March (Booking).
+    if (/^(?:previous|prev|next|earlier|later|show more|load more|see more|more results)\b|\b(?:previous|next) (?:month|week|year|page)\b/i.test(String(el.label || el.text || "").trim())) score += 130;
     if (el.tag === "a" || el.role === "link") score += 16;
     if (el.value) score += 25;
 
