@@ -7,14 +7,16 @@ import path from "node:path";
 // database) and use them without asking Agate. With page text in the prompt, a page could get
 // them to act on this computer. So every brain runs in an empty folder of its own, never in the
 // user's project, where each agent's own configuration turns its tools off:
-// - OpenCode: opencode.json denies every permission and disables every tool.
+// - OpenCode: opencode.json denies every permission and disables every tool but "read". OpenCode's
+//   free models refuse a request with no tool at all ("Free usage limit reached", even with quota
+//   left), so read stays on; it reaches only this empty folder (external_directory is denied).
 // - Antigravity (agy): started with its own config folder (`--gemini-dir`), so the user's MCP
 //   servers, hooks and rules are not loaded, and a PreToolUse hook there denies every tool call.
 //   It also makes its prompt about half the size (26.8k -> 12.4k tokens), so it answers faster.
 export const BRAIN_SANDBOX_CONFIG = {
   $schema: "https://opencode.ai/config.json",
-  permission: { "*": "deny" },
-  tools: { "*": false },
+  permission: { "*": "deny", read: "allow" },
+  tools: { "*": false, read: true },
 };
 
 const DENY_REASON = "Agate's model only decides the next step: it has no tools here.";

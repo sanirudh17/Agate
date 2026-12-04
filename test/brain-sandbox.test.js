@@ -8,8 +8,11 @@ import { BRAIN_SANDBOX_CONFIG, prepareBrainSandbox, sandboxAgentArgs } from "../
 test("the model's folder denies every tool of its own (files, code, the user's MCP servers)", () => {
   const dir = prepareBrainSandbox(path.join(mkdtempSync(path.join(os.tmpdir(), "agate-test-")), "brain"));
   const cfg = JSON.parse(readFileSync(path.join(dir, "opencode.json"), "utf8"));
-  assert.deepEqual(cfg.permission, { "*": "deny" });
-  assert.deepEqual(cfg.tools, { "*": false });
+  // Everything denied but reading this (empty) folder: OpenCode's free models refuse a request
+  // that carries no tool at all. external_directory stays denied, so nothing outside is readable.
+  assert.deepEqual(cfg.permission, { "*": "deny", read: "allow" });
+  assert.deepEqual(cfg.tools, { "*": false, read: true });
+  assert.equal(cfg.permission.external_directory, undefined, "outside the folder falls under * = deny");
   assert.deepEqual(cfg, BRAIN_SANDBOX_CONFIG);
 });
 
