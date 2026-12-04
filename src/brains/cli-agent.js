@@ -23,22 +23,22 @@ try {
  */
 export function lastAgentMessage(transcript) {
   const lines = String(transcript || "").replace(/\r/g, "").split("\n");
-  let start = -1;
+  // The latest message that says something: Codex sometimes ends with an empty second "codex"
+  // message after its decision (then stdout is empty too), which hid the decision.
   for (let i = lines.length - 1; i >= 0; i--) {
-    if (lines[i].trim() === "codex") {
-      start = i + 1;
-      break;
+    if (lines[i].trim() !== "codex") continue;
+    let end = lines.length;
+    for (let j = i + 1; j < lines.length; j++) {
+      const t = lines[j].trim();
+      if (t === "tokens used" || t === "codex") {
+        end = j;
+        break;
+      }
     }
+    const msg = lines.slice(i + 1, end).join("\n").trim();
+    if (msg) return msg.slice(0, 4000);
   }
-  if (start < 0) return "";
-  let end = lines.length;
-  for (let i = start; i < lines.length; i++) {
-    if (lines[i].trim() === "tokens used") {
-      end = i;
-      break;
-    }
-  }
-  return lines.slice(start, end).join("\n").trim().slice(0, 4000);
+  return "";
 }
 
 function runCliTurn({ command, args, stdinText, cwd, timeoutMs = 120000 }) {

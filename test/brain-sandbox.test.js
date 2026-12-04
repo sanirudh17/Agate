@@ -83,3 +83,9 @@ test("the Codex note turns off Codex's own tools but says the page actions in th
   assert.match(CODEX_NO_TOOLS_NOTE, /own tools \(shell, code, files, web search\) are off/);
   assert.match(CODEX_NO_TOOLS_NOTE, /through the page\.\* \/ tabs\.\* actions in your JSON decision/);
 });
+
+test("codex transcript: a decision followed by an empty second message is still found", async () => {
+  const { lastAgentMessage } = await import("../src/brains/cli-agent.js");
+  const t = 'user\n<prompt with {"thought":"example"}>\nwarning: Code Mode is unavailable\ncodex\n{"thought":"Search","action":{"tool":"page.type","args":{"elementId":"@e3","text":"speaker"}}}\ncodex\ntokens used\n4,972\n';
+  assert.equal(lastAgentMessage(t), '{"thought":"Search","action":{"tool":"page.type","args":{"elementId":"@e3","text":"speaker"}}}');
+});
