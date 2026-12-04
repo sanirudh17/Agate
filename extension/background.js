@@ -2226,6 +2226,7 @@ async function runExtensionTask({
           // Guard against models re-opening the exact same destination we are already on.
           result = { ok: true, verdict: "confirmed", url: obs?.url || action.args?.url, skippedDuplicate: true };
         } else {
+          resolveLabelRef(action, obs);
           result = await executeBrowserAction(run, action, { transport, showVisuals });
           if (run.stopped) throw new Error("__STOPPED__");
           if (isNavTool && result?.ok) {
@@ -2380,6 +2381,20 @@ function togglePause() {
     for (const r of waiters) r();
   }
   return { ok: true, active: true, paused: currentRun.paused };
+}
+
+// Models sometimes name the element instead of giving its ref ("@Done", "Best Chocolate Chip
+// Cookies"). When exactly one element on the page has that label, use its ref.
+function resolveLabelRef(action, obs) {
+  const id = String(action?.args?.elementId ?? "").trim();
+  if (!id || /^@?e\d+$/i.test(id) || /^\d+\s*,\s*\d+$/.test(id)) return;
+  const want = id.replace(/^@/, "").trim().toLowerCase();
+  if (want.length < 2) return;
+  const labelOf = (e) => String(e.label || e.text || e.placeholder || "").trim().toLowerCase();
+  const els = obs?.elements || [];
+  let hits = els.filter((e) => labelOf(e) === want);
+  if (!hits.length) hits = els.filter((e) => labelOf(e).startsWith(want));
+  if (hits.length === 1) action.args = { ...action.args, elementId: hits[0].ref || `@${hits[0].id}` };
 }
 
 function stopRun(senderTabId = null, stopReason = "Stopped by user") {

@@ -369,3 +369,17 @@ test("pruning keeps a calendar's month arrows next to its 60 day checkboxes; typ
   const content = readFileSync(new URL("../extension/content.js", import.meta.url), "utf8");
   assert.ok(content.includes('message?.type === "UA_SUGGESTIONS"'));
 });
+
+test("an element named by its label instead of its ref is resolved when exactly one element has that label", () => {
+  const bg = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
+  const fn = bg.match(/function resolveLabelRef\(action, obs\) \{[\s\S]*?\n\}/)[0];
+  const resolveLabelRef = new Function(`${fn}; return resolveLabelRef;`)();
+  const obs = { elements: [{ id: "e19", ref: "@e19", label: "Previous month" }, { id: "e44", ref: "@e44", label: "Done" }, { id: "e7", ref: "@e7", label: "Best Chocolate Chip Cookies" }, { id: "e8", ref: "@e8", label: "Best Brownies" }] };
+  const run = (elementId) => { const a = { tool: "page.click", args: { elementId } }; resolveLabelRef(a, obs); return a.args.elementId; };
+  assert.equal(run("@Done"), "@e44");
+  assert.equal(run("Best Chocolate Chip Cookies"), "@e7");
+  assert.equal(run("Best"), "Best", "two elements start with it: left alone");
+  assert.equal(run("@e19"), "@e19");
+  assert.equal(run("640,300"), "640,300");
+  assert.ok(bg.includes("resolveLabelRef(action, obs);"));
+});
