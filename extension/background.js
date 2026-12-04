@@ -1491,7 +1491,13 @@ async function executeBrowserAction(run, action, { transport, showVisuals }) {
     if (/Receiving end does not exist|Could not establish connection/i.test(err?.message || "")) {
       const retryReady = await ensureContentScript(run.tabId).catch(() => ({ restricted: true }));
       if (!retryReady.restricted) {
-        return await sendTabMessage(run.tabId, { type: "UA_ACT", action }, 10000);
+        // A page that still does not answer (frozen) is a failed step the model can recover from, not
+        // the end of the run.
+        return await sendTabMessage(run.tabId, { type: "UA_ACT", action }, 10000).catch((e) => ({
+          ok: false,
+          verdict: "error",
+          error: `The page in this tab is not responding (${String(e?.message || e).slice(0, 80)}). Reload it with page.navigate, or tabs.switch to another tab.`,
+        }));
       }
       return {
         ok: false,
@@ -1964,9 +1970,13 @@ async function runExtensionTask({
       } else {
         try {
           obs = (await sendTabMessage(run.tabId, { type: "UA_OBSERVE" }, 7000)).observation;
-        } catch {
-          // The tab may have navigated to a browser-internal page mid-run.
+        } catch (err) {
+          // The tab may have navigated to a browser-internal page mid-run, or its page is frozen (a tab
+          // left in the background for long): say so, so the model reloads it instead of calling it blank.
           obs = await restrictedObservation(run.tabId);
+          if (/not respond|did not respond|Receiving end|Could not establish/i.test(String(err?.message || "")) && !isRestrictedUrl(obs?.url || "")) {
+            obs = { ...obs, text: `This tab's page is not responding (frozen or busy). Reload it with page.navigate to ${obs?.url || "its URL"}, or tabs.switch back to the previous tab.` };
+          }
         }
       }
       // Agate's window, only ever minimized, gives the page a 0x0 viewport: the site lays out nothing
@@ -2242,7 +2252,14 @@ async function runExtensionTask({
           result = { ok: true, verdict: "confirmed", url: obs?.url || action.args?.url, skippedDuplicate: true };
         } else {
           resolveLabelRef(action, obs);
-          result = await executeBrowserAction(run, action, { transport, showVisuals });
+          try {
+            result = await executeBrowserAction(run, action, { transport, showVisuals });
+          } catch (err) {
+            // One action that throws (a frozen page, a tab closed underneath) is a failed step the model
+            // sees and works around, not the end of the run. A Stop still ends it.
+            if (err?.message === "__STOPPED__" || run.stopped) throw err;
+            result = { ok: false, verdict: "error", error: String(err?.message || err).slice(0, 220) };
+          }
           if (run.stopped) throw new Error("__STOPPED__");
           if (isNavTool && result?.ok) {
             lastNavigatedUrl = result.url || action.args?.url || "";

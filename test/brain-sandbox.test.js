@@ -77,3 +77,9 @@ test("a decision missing its closing braces is completed; the step prompt carrie
   assert.match(todayLine(new Date(2026, 11, 4)), /^TODAY: Friday, December 4, 2026 /);
   assert.match(formatStepUserPrompt({ task: "t", step: 1, tools: "", perception: null, history: [] }), /\nTODAY: /);
 });
+
+test("the Codex note turns off Codex's own tools but says the page actions in the decision are how it acts", async () => {
+  const { CODEX_NO_TOOLS_NOTE } = await import("../src/brains/cli-agent.js");
+  assert.match(CODEX_NO_TOOLS_NOTE, /own tools \(shell, code, files, web search\) are off/);
+  assert.match(CODEX_NO_TOOLS_NOTE, /through the page\.\* \/ tabs\.\* actions in your JSON decision/);
+});

@@ -390,3 +390,10 @@ test("every message to a tab that lost Agate's page script re-injects it once an
   assert.ok(bg.includes('if (message?.type === "UA_PING" || !/Receiving end does not exist|Could not establish connection/i.test(err?.message || "")) throw err;'));
   assert.ok(bg.includes("return sendTabMessageOnce(tabId, message, timeoutMs);"));
 });
+
+test("a frozen tab or an action that throws is a failed step the model sees, not the end of the run", () => {
+  const bg = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
+  assert.ok(bg.includes("This tab's page is not responding (frozen or busy). Reload it with page.navigate"));
+  assert.ok(bg.includes('if (err?.message === "__STOPPED__" || run.stopped) throw err;'));
+  assert.ok(bg.includes("The page in this tab is not responding ("));
+});

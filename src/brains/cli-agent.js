@@ -122,8 +122,10 @@ export const CODEX_BRAIN_FEATURES_OFF = [
 
 // GPT-6 in Codex keeps a code tool that the lockdown can only disable, not remove; every call to it
 // fails, and after a few it ends the turn with no reply. Told up front, it answers at once.
-export const CODEX_NO_TOOLS_NOTE = "You have no tools in this turn: any tool or code call fails. Do not call one. Reply at once with the JSON decision only.";
-const CODEX_NO_TOOLS_ANSWER_NOTE = "You have no tools in this turn: any tool or code call fails. Do not call one. Answer at once from the page text.";
+// Worded so the model knows it still acts: "you have no tools" alone made it answer that it could not
+// use the browser at all.
+export const CODEX_NO_TOOLS_NOTE = "Codex's own tools (shell, code, files, web search) are off in this turn and any call to them fails: do not call one. You act on the page only through the page.* / tabs.* actions in your JSON decision, which Agate carries out. Reply at once with that JSON decision.";
+const CODEX_NO_TOOLS_ANSWER_NOTE = "Codex's own tools (shell, code, files, web search) are off in this turn: do not call one. Answer at once from the page text.";
 
 export function buildCliArgs(providerId, model, effort, cwd) {
   switch (providerId) {
