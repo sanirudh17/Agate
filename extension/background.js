@@ -477,7 +477,18 @@ async function inspectYouTubeOnBridge(bridgeUrl, ytUrl) {
   return null;
 }
 
-async function decideWithBridge({
+// One malformed or empty model reply ("returned invalid decision JSON", "gave no reply") is asked
+// again once instead of ending the run (GPT-6 at low effort now and then garbles a ref).
+async function decideWithBridge(opts) {
+  try {
+    return await decideWithBridgeOnce(opts);
+  } catch (err) {
+    if (err?.message === "__STOPPED__" || !/invalid decision JSON|gave no reply/i.test(String(err?.message || ""))) throw err;
+    return decideWithBridgeOnce(opts);
+  }
+}
+
+async function decideWithBridgeOnce({
   bridgeUrl = DEFAULT_BRIDGE_URL,
   provider = DEFAULT_PROVIDER,
   model = DEFAULT_MODEL,

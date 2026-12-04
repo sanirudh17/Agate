@@ -397,3 +397,10 @@ test("a frozen tab or an action that throws is a failed step the model sees, not
   assert.ok(bg.includes('if (err?.message === "__STOPPED__" || run.stopped) throw err;'));
   assert.ok(bg.includes("The page in this tab is not responding ("));
 });
+
+test("a malformed or empty model reply is asked again once before the run gives up", () => {
+  const bg = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
+  assert.ok(bg.includes("async function decideWithBridge(opts) {"));
+  assert.ok(bg.includes("/invalid decision JSON|gave no reply/i.test("));
+  assert.ok(bg.includes("return decideWithBridgeOnce(opts);"));
+});
