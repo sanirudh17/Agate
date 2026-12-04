@@ -90,7 +90,8 @@ function runCliTurn({ command, args, stdinText, cwd, timeoutMs = 120000 }) {
       const reasoning = stdout.trim() ? "" : lastAgentMessage(stderr);
       if (!stdout.trim() && !reasoning) {
         // No reply at all: say what the CLI reported (a dropped stream, a rate limit) instead of "no text".
-        const said = stderr.split(/\r?\n/).filter((l) => /error|limit|disconnect|timed? ?out|unavailable|overloaded|429|5\d\d/i.test(l)).slice(-3).join(" | ");
+        // Only the CLI's own log lines ("2026-…Z ERROR …", "error: …"), never the echoed page text.
+        const said = stderr.split(/\r?\n/).filter((l) => /^(?:\d{4}-\d\d-\d\dT\S+\s+)?(?:ERROR|WARN|error:|warning:)/.test(l.trim())).slice(-3).join(" | ");
         reject(new BrainError(`${command} gave no reply${said ? `: ${said.slice(0, 300)}` : ""}`));
         return;
       }
@@ -118,6 +119,11 @@ export const CODEX_BRAIN_FEATURES_OFF = [
   "in_app_local_automation", "goals", "view_image", "worktrees", "tool_suggest",
   "code_mode_host", "code_mode", "collaboration_modes", "sleep_tool", "steer", "incremental_tools",
 ];
+
+// GPT-6 in Codex keeps a code tool that the lockdown can only disable, not remove; every call to it
+// fails, and after a few it ends the turn with no reply. Told up front, it answers at once.
+export const CODEX_NO_TOOLS_NOTE = "You have no tools in this turn: any tool or code call fails. Do not call one. Reply at once with the JSON decision only.";
+const CODEX_NO_TOOLS_ANSWER_NOTE = "You have no tools in this turn: any tool or code call fails. Do not call one. Answer at once from the page text.";
 
 export function buildCliArgs(providerId, model, effort, cwd) {
   switch (providerId) {
@@ -214,7 +220,8 @@ export class CliAgentBrain {
   async decide({ task, perception, observation, history, tools, step }) {
     const current = perception ?? observation;
     const stepText = formatStepUserPrompt({ task, step, tools, perception: current, history });
-    const prompt = `${buildDecisionSystemPrompt({ batch: this.batch, product: this.product })}\n\n${stepText}`;
+    const note = this.providerId === "codex" ? `\n\n${CODEX_NO_TOOLS_NOTE}` : "";
+    const prompt = `${buildDecisionSystemPrompt({ batch: this.batch, product: this.product })}\n\n${stepText}${note}`;
     const args = buildCliArgs(this.providerId, this.model, this.effort, this.cwd);
 
     const turn = () => runCliTurn({ command: this.command, args, stdinText: prompt, cwd: this.cwd, timeoutMs: this.timeoutMs });
@@ -250,6 +257,7 @@ export class CliAgentBrain {
       "",
       "PAGE TEXT:",
       String(pageText ?? "").slice(0, 24000),
+      ...(this.providerId === "codex" ? ["", CODEX_NO_TOOLS_ANSWER_NOTE] : []),
     ].join("\n");
 
     const args = buildCliArgs(this.providerId, this.model, this.effort, this.cwd);

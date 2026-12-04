@@ -62,3 +62,10 @@ test("cli brain: no reply at all is retried once and then reported with the CLI'
   assert.ok(src.includes("gave no reply"));
   assert.ok(src.includes("if (!/gave no reply/.test(String(err?.message))) throw err;"));
 });
+
+test("codex brain: every prompt says there are no tools; the no-reply error quotes only the CLI's log lines", () => {
+  const src = readFileSync(new URL("../src/brains/cli-agent.js", import.meta.url), "utf8");
+  assert.ok(src.includes("${stepText}${note}") && /providerId === "codex" \? `[^`]*\$\{CODEX_NO_TOOLS_NOTE\}`/.test(src));
+  assert.ok(src.includes('...(this.providerId === "codex" ? ["", CODEX_NO_TOOLS_ANSWER_NOTE] : []),'));
+  assert.ok(src.includes("(?:ERROR|WARN|error:|warning:)"));
+});
