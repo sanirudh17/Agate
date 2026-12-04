@@ -889,7 +889,18 @@
     const hasCaptchaWidget = visibleWidget(
       'iframe[src*="recaptcha"][src*="anchor"], iframe[src*="recaptcha"][src*="bframe"], iframe[src*="hcaptcha"], .g-recaptcha:not(.grecaptcha-badge), .h-captcha, [data-sitekey]:not(.grecaptcha-badge)',
     );
-    if (hasCaptchaWidget || /\b(i'?m not a robot|complete the captcha|solve the puzzle to verify)\b/i.test(hay)) {
+    // Other bot walls: Amazon's checkpoint and its "characters you see" page (AWS WAF), DataDome,
+    // PerimeterX "Press & Hold", Arkose, Google's "unusual traffic". Their phrases count only on a short
+    // page, so an article that talks about CAPTCHAs is not a wall.
+    const hasWallWidget = visibleWidget(
+      '#captcha-container, awswaf-captcha, [id^="px-captcha"], iframe[src*="captcha-delivery.com"], iframe[src*="arkoselabs"], iframe[src*="funcaptcha"], form[action*="validateCaptcha"]',
+    );
+    const shortPage = String(pageText || "").length < 1800;
+    const wallText =
+      shortPage &&
+      (/\b(i am human|confirm (?:that )?you(?:'re| are) (?:a )?human|are you a (?:robot|human)|enter the characters you see|type the characters you see|press (?:&|and) hold|our systems have detected unusual traffic|unusual traffic from your computer network|sorry, we just need to make sure you'?re not a robot)\b/i.test(hay) ||
+        (/\/checkpoint\b|\/errors\/validatecaptcha|\/sorry\/index/i.test(location.pathname) && /\b(human|robot|captcha|verif)/i.test(hay)));
+    if (hasCaptchaWidget || hasWallWidget || wallText || /\b(i'?m not a robot|complete the captcha|solve the puzzle to verify)\b/i.test(hay)) {
       return {
         required: true,
         kind: "captcha",

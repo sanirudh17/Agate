@@ -302,3 +302,13 @@ test("an answer that gives up on part of the task is pushed back once; quotes an
   // A click that changed nothing in the minimized window: look again while it is shown underneath.
   assert.ok(bg.includes('/^page\\.(click|select|press)$/.test(String(lastEntry?.tool || ""))'));
 });
+
+test("bot walls beyond Cloudflare/reCAPTCHA (Amazon checkpoint, AWS WAF, DataDome, PerimeterX) pause for the user; empty site search ends with a site: web search", async () => {
+  const cs = readFileSync(new URL("../extension/content.js", import.meta.url), "utf8");
+  assert.ok(cs.includes("awswaf-captcha"));
+  assert.ok(cs.includes('iframe[src*="captcha-delivery.com"]'));
+  assert.ok(cs.includes("const shortPage = String(pageText || \"\").length < 1800;"));
+  assert.ok(/enter the characters you see/.test(cs));
+  const { buildDecisionSystemPrompt } = await import("../src/brains/prompt.js");
+  assert.match(String(buildDecisionSystemPrompt({ batch: true })), /one web search restricted to the site/);
+});
