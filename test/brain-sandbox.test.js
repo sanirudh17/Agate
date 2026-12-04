@@ -69,3 +69,11 @@ test("codex brain: every prompt says there are no tools; the no-reply error quot
   assert.ok(src.includes('...(this.providerId === "codex" ? ["", CODEX_NO_TOOLS_ANSWER_NOTE] : []),'));
   assert.ok(src.includes("(?:ERROR|WARN|error:|warning:)"));
 });
+
+test("a decision missing its closing braces is completed; the step prompt carries today's date", async () => {
+  const { extractJson, formatStepUserPrompt, todayLine } = await import("../src/brains/prompt.js");
+  assert.deepEqual(extractJson('{"thought":"Find Big Mac","action":{"tool":"page.find","args":{"query":"Big Mac"}}'), { thought: "Find Big Mac", action: { tool: "page.find", args: { query: "Big Mac" } } });
+  assert.equal(extractJson('{"thought":"cut off in a string'), null);
+  assert.match(todayLine(new Date(2026, 11, 4)), /^TODAY: Friday, December 4, 2026 /);
+  assert.match(formatStepUserPrompt({ task: "t", step: 1, tools: "", perception: null, history: [] }), /\nTODAY: /);
+});

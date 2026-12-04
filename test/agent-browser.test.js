@@ -303,6 +303,7 @@ test("an answer that gives up on part of the task is pushed back once; quotes an
   assert.ok(re.test(gpt("Wolfram|Alpha shows a total-calories comparison, but the calorie values aren’t visible in the current page snapshot.")));
   assert.ok(re.test(gpt("The arXiv physics search found no results for non-commutative geometry John.")));
   assert.ok(re.test(gpt("I haven’t completed the search: the page still shows March 1–7, 2027.")));
+  assert.ok(re.test(gpt("The Stockholm to Toronto search has not been verified, and results have not been sorted by total travel time.")));
   assert.ok(!re.test(gpt("The results are shown below: Hollywood Boulders, 4.7 stars.")));
   assert.ok(!re.test(gpt("Guardians of the Galaxy Vol. 3 premiered on April 22, 2023; wide release May 5, 2023.")));
   // One push back, and a firmer second only when the model answered again without taking a step.

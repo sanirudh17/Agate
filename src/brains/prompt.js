@@ -133,9 +133,16 @@ export function stepBudgetNote(step) {
   return [];
 }
 
+// "December 20th", "the latest game", "this month": a date without a year means its next occurrence.
+export function todayLine(now = new Date()) {
+  const day = now.toLocaleDateString("en-US", { weekday: "long", year: "numeric", month: "long", day: "numeric" });
+  return `TODAY: ${day} (a date in the task without a year means its next occurrence from today)`;
+}
+
 export function formatStepUserPrompt({ task, step, tools, perception, history }) {
   return [
     `TASK: ${task}`,
+    todayLine(),
     `STEP: ${step}`,
     ...stepBudgetNote(step),
     "",
@@ -195,6 +202,15 @@ export function extractJson(text) {
           return null;
         }
       }
+    }
+  }
+  // The reply ended with its closing braces missing (GPT-6 at low effort drops the last "}"):
+  // complete it when the rest is whole.
+  if (depth > 0 && depth <= 4 && !inString) {
+    try {
+      return JSON.parse(candidate.slice(start).trimEnd() + "}".repeat(depth));
+    } catch {
+      return null;
     }
   }
   return null;

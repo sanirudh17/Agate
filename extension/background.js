@@ -9,7 +9,7 @@
  */
 const DEFAULT_BRIDGE_URL = "http://127.0.0.1:49200";
 // A final answer that gives up on part of the task (see the agent loop's one-time push back).
-const ANSWER_GAP = /\b(?:does not|doesn't|did not|didn't|could not|couldn't|cannot|can't|unable to|no longer|not (?:include|provide|list|mention|show|found|available|exist|retriev|visible|display|confirm|verif|load|select|appl|complet)\w*|(?:isn't|aren't|wasn't|weren't|haven't|hasn't) (?:yet )?(?:been )?(?:shown|visible|display|listed|loaded|select|appl|complet|set|found|confirm|verif|available)\w*|found no|no results|still needs?|no [^.\n]{0,140}?(?:was|were) found|none (?:was |were )?found|not on (?:this|the) page)\b/i;
+const ANSWER_GAP = /\b(?:does not|doesn't|did not|didn't|could not|couldn't|cannot|can't|unable to|no longer|not (?:yet )?(?:been )?(?:include|provide|list|mention|show|found|available|exist|retriev|visible|display|confirm|verif|load|select|appl|complet|sort)\w*|(?:isn't|aren't|wasn't|weren't|haven't|hasn't) (?:yet )?(?:been )?(?:shown|visible|display|listed|loaded|select|appl|complet|set|found|confirm|verif|available)\w*|found no|no results|still needs?|no [^.\n]{0,140}?(?:was|were) found|none (?:was |were )?found|not on (?:this|the) page)\b/i;
 const DEFAULT_PROVIDER = "opencode";
 const DEFAULT_MODEL = "opencode/deepseek-v4.1-flash-free";
 const DEFAULT_EFFORT = "low";
