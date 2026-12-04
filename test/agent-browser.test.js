@@ -309,6 +309,7 @@ test("an answer that gives up on part of the task is pushed back once; quotes an
   assert.ok(re.test(gpt("The arXiv physics search found no results for non-commutative geometry John.")));
   assert.ok(re.test(gpt("I haven’t completed the search: the page still shows March 1–7, 2027.")));
   assert.ok(re.test(gpt("The Stockholm to Toronto search has not been verified, and results have not been sorted by total travel time.")));
+  assert.ok(re.test(gpt("Paris is set for Feb 14–21, 2027, for 2 adults. I haven’t searched for available hotels yet.")));
   assert.ok(!re.test(gpt("The results are shown below: Hollywood Boulders, 4.7 stars.")));
   assert.ok(!re.test(gpt("Guardians of the Galaxy Vol. 3 premiered on April 22, 2023; wide release May 5, 2023.")));
   // One push back, and a firmer second only when the model answered again without taking a step.
@@ -360,7 +361,7 @@ test("pruning keeps a calendar's month arrows next to its 60 day checkboxes; typ
   const kept = pruneObservationForTask({ elements: els, text: "" }, "Find a hotel in Paris from February 14-21, 2027").elements.map((e) => e.label);
   assert.ok(kept.includes("Previous month") && kept.includes("Next month"));
   const bg = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
-  assert.ok(bg.includes('{ type: "UA_SUGGESTIONS" }'));
+  assert.ok(bg.includes('{ type: "UA_SUGGESTIONS", waitMs: autocomplete ? 1200 : 0 }'));
   assert.ok(bg.includes("if (!picksOne && ai < plannedActions.length - 1) break;"));
   const content = readFileSync(new URL("../extension/content.js", import.meta.url), "utf8");
   assert.ok(content.includes('message?.type === "UA_SUGGESTIONS"'));

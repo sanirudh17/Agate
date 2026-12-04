@@ -9,7 +9,7 @@
  */
 const DEFAULT_BRIDGE_URL = "http://127.0.0.1:49200";
 // A final answer that gives up on part of the task (see the agent loop's one-time push back).
-const ANSWER_GAP = /\b(?:does not|doesn't|did not|didn't|could not|couldn't|cannot|can't|unable to|no longer|not (?:yet )?(?:been )?(?:include|provide|list|mention|show|found|available|exist|retriev|visible|display|confirm|verif|load|select|appl|complet|sort)\w*|(?:isn't|aren't|wasn't|weren't|haven't|hasn't) (?:yet )?(?:been )?(?:shown|visible|display|listed|loaded|select|appl|complet|set|found|confirm|verif|available)\w*|found no|no results|still needs?|no [^.\n]{0,140}?(?:was|were) found|none (?:was |were )?found|not on (?:this|the) page)\b/i;
+const ANSWER_GAP = /\b(?:does not|doesn't|did not|didn't|could not|couldn't|cannot|can't|unable to|no longer|not (?:yet )?(?:been )?(?:include|provide|list|mention|show|found|available|exist|retriev|visible|display|confirm|verif|load|select|appl|complet|sort)\w*|(?:isn't|aren't|wasn't|weren't|haven't|hasn't) (?:yet )?(?:been )?(?:shown|visible|display|listed|loaded|select|appl|complet|set|found|confirm|verif|available)\w*|found no|no results|still needs?|I (?:haven't|have not)|no [^.\n]{0,140}?(?:was|were) found|none (?:was |were )?found|not on (?:this|the) page)\b/i;
 const DEFAULT_PROVIDER = "opencode";
 const DEFAULT_MODEL = "opencode/deepseek-v4.1-flash-free";
 const DEFAULT_EFFORT = "low";
@@ -2270,7 +2270,10 @@ async function runExtensionTask({
           // Typing into an autocomplete opens its suggestions and re-renders the form: the rest of the
           // batch would type into shifted fields (Google Flights: the date went into "Where to?") and no
           // suggestion would ever be chosen. Stop and show the options, unless the next step picks one.
-          const sug = await sendTabMessage(run.tabId, { type: "UA_SUGGESTIONS" }, 800).catch(() => null);
+          const ref = String(action.args?.elementId || "").replace(/^@/, "");
+          const typedInto = (obs?.elements || []).find((e) => String(e.ref || e.id || "").replace(/^@/, "") === ref);
+          const autocomplete = /combobox|searchbox/.test(String(typedInto?.role || ""));
+          const sug = await sendTabMessage(run.tabId, { type: "UA_SUGGESTIONS", waitMs: autocomplete ? 1200 : 0 }, 2500).catch(() => null);
           if (sug?.count > 0) {
             const next = plannedActions[ai + 1];
             // A click or key (Enter, ArrowDown) planned next is the model choosing a suggestion.

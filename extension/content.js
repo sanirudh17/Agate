@@ -2805,9 +2805,18 @@
         const r = el.getBoundingClientRect();
         return r.width > 4 && r.height > 4 && r.bottom > 0 && r.top < (window.innerHeight || 720);
       };
-      const opts = [...document.querySelectorAll('[role="option"]')].filter(shownOpt);
-      sendResponse({ count: opts.length, labels: opts.slice(0, 4).map((o) => clean(o.getAttribute("aria-label") || o.innerText || "").slice(0, 60)).filter(Boolean) });
-      return false;
+      // The list comes after the site fetches it (Google Flights: a few hundred ms): wait for it a little.
+      (async () => {
+        const deadline = Date.now() + Math.max(0, Math.min(2000, Number(message.waitMs) || 0));
+        let opts = [];
+        do {
+          opts = [...document.querySelectorAll('[role="option"]')].filter(shownOpt);
+          if (opts.length || Date.now() >= deadline) break;
+          await sleep(120);
+        } while (true);
+        sendResponse({ count: opts.length, labels: opts.slice(0, 4).map((o) => clean(o.getAttribute("aria-label") || o.innerText || "").slice(0, 60)).filter(Boolean) });
+      })();
+      return true;
     }
     if (message?.type === "UA_WAIT_SETTLE") {
       // Never block on background-throttled renderer timers when tab is hidden;
