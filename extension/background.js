@@ -8,6 +8,8 @@
  * can control your real logged-in Chromium tabs seamlessly.
  */
 const DEFAULT_BRIDGE_URL = "http://127.0.0.1:49200";
+// A final answer that gives up on part of the task (see the agent loop's one-time push back).
+const ANSWER_GAP = /\b(does not|doesn't|did not|didn't|could not|couldn't|cannot|can't|unable to|no longer|not (?:include|provide|list|mention|show|found|available|exist|retriev)|no [^.\n]{0,140}?(?:was|were) found|none (?:was |were )?found|not on (?:this|the) page)\b/i;
 const DEFAULT_PROVIDER = "opencode";
 const DEFAULT_MODEL = "opencode/deepseek-v4.1-flash-free";
 const DEFAULT_EFFORT = "low";
@@ -2005,8 +2007,37 @@ async function runExtensionTask({
       }
       const observeMs = Math.round(performance.now() - tObs);
 
-      const fingerprint = `${computeObsFingerprint(obs)}::${run.desktop.snapshot}`;
+      let fingerprint = `${computeObsFingerprint(obs)}::${run.desktop.snapshot}`;
       const lastEntry = history[history.length - 1];
+      // A click that changed nothing, in Agate's minimized window: many pages redraw a list or open a
+      // menu only while drawn (Google Maps kept its old reviews after "Lowest rating"). Show the window
+      // underneath the user's apps for a moment and look again before calling it a no-op.
+      if (
+        prevFingerprint !== null &&
+        fingerprint === prevFingerprint &&
+        !run.desktop.only &&
+        /^page\.(click|select|press)$/.test(String(lastEntry?.tool || "")) &&
+        /^confirmed/.test(String(lastEntry?.verdict || "")) &&
+        (run.renderPeeks || 0) < 4 &&
+        !run.stopped
+      ) {
+        const tab = await chrome.tabs.get(run.tabId).catch(() => null);
+        const win = tab ? await chrome.windows.get(tab.windowId).catch(() => null) : null;
+        if (tab?.title && win?.state === "minimized") {
+          run.renderPeeks = (run.renderPeeks || 0) + 1;
+          await fetch(`${String(bridgeUrl).replace(/\/+$/, "")}/os/browser-peek`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ windowTitle: tab.title, ms: 1600 }),
+            signal: combineSignal(run.abortController.signal, 8000),
+          }).catch(() => null);
+          const again = await sendTabMessage(run.tabId, { type: "UA_OBSERVE" }, 7000).catch(() => null);
+          if (again?.observation) {
+            obs = again.observation;
+            fingerprint = `${computeObsFingerprint(obs)}::${run.desktop.snapshot}`;
+          }
+        }
+      }
       // Same visible page as before the last action. Not a no-op when the action reported new text
       // (added off-screen, e.g. below a long table) or failed with its own reason: keep that verdict.
       if (
@@ -2126,6 +2157,29 @@ async function runExtensionTask({
         detail: decisionDetail,
       });
 
+      // An answer that gives up on part of the task ("the page does not include storage tips", "no
+      // guided project was found", "unable to retrieve") gets one push back per run while steps
+      // remain: look once more (find the keyword, open the next qualifying result, a related query).
+      if (
+        decision.done &&
+        !run.gapChecked &&
+        !run.desktop.only &&
+        step < 22 &&
+        // Quoted text (a review, a post) is the site's words, not the answer giving up.
+        ANSWER_GAP.test(String(decision.summary || "").replace(/"[^"]*"|“[^”]*”|^\s*>.*$/gm, "")) &&
+        !/captcha|verification|sign.?in|log.?in|password|payment/i.test(String(decision.summary || ""))
+      ) {
+        run.gapChecked = true;
+        history.push({
+          step,
+          tool: "agate.check",
+          args: {},
+          verdict:
+            "Not done yet: your answer says part of the task is missing or not found. Look once more first: page.find its keyword on this page (it loads hidden/lazy parts), open the next qualifying result that has it, or try a related query with the same filters. Then answer done:true with what you found.",
+        });
+        post({ type: "decision", step, thought: "Checking the missing part once more", detail: `Answer held back: ${String(decision.summary || "").slice(0, 300)}` });
+        continue;
+      }
       if (decision.done) {
         completedCleanly = true;
         const totalMs = Math.round(performance.now() - runStart);

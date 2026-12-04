@@ -287,3 +287,18 @@ test("a stuck scroll or find in the minimized agent window is retried once while
   assert.ok(bg.includes('win?.state !== "minimized"'));
   assert.ok(bg.includes("(run.renderPeeks || 0) >= 4"));
 });
+
+test("an answer that gives up on part of the task is pushed back once; quotes and CAPTCHA handoffs are not", () => {
+  const bg = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
+  const re = eval(bg.match(/const ANSWER_GAP = (\/.*\/i);/)[1]);
+  const strip = (s) => s.replace(/"[^"]*"|“[^”]*”|^\s*>.*$/gm, "");
+  assert.ok(re.test(strip("How to Store: This recipe page does not include storage instructions.")));
+  assert.ok(re.test(strip("No Coursera Guided Project related to Astrophysics suitable for advanced learners was found:")));
+  assert.ok(re.test(strip("One-star review: Unable to retrieve a 1-star review")));
+  assert.ok(!re.test(strip('The latest review says: > "Easy to make. I didn\'t change a thing."')));
+  assert.ok(!re.test(strip("The most popular tool is OpenCV with 91.8k stars")));
+  assert.ok(bg.includes("!run.gapChecked &&"));
+  assert.ok(bg.includes('tool: "agate.check",'));
+  // A click that changed nothing in the minimized window: look again while it is shown underneath.
+  assert.ok(bg.includes('/^page\\.(click|select|press)$/.test(String(lastEntry?.tool || ""))'));
+});
