@@ -12,3 +12,14 @@ test("a request to an ACP process that has exited fails at once instead of waiti
   await assert.rejects(client.request("session/set_config_option", {}), /exited/);
   assert.ok(Date.now() - t0 < 1000, "rejected quickly");
 });
+
+test("a provider's short-lived limit is retried (5 s, then 15 s) before the decision fails", async () => {
+  const { RATE_LIMITED, RATE_LIMIT_WAITS_MS } = await import("../src/brains/acp.js");
+  assert.match("ACP session/prompt failed: Internal error: Free usage limit reached. Connect a provider", RATE_LIMITED);
+  assert.match("429 Too Many Requests", RATE_LIMITED);
+  assert.match("RESOURCE_EXHAUSTED: quota", RATE_LIMITED);
+  assert.doesNotMatch("The ACP agent refused the turn", RATE_LIMITED);
+  assert.deepEqual(RATE_LIMIT_WAITS_MS, [5000, 15000]);
+  const src = (await import("node:fs")).readFileSync(new URL("../src/brains/acp.js", import.meta.url), "utf8");
+  assert.ok(src.includes("if (attempt >= RATE_LIMIT_WAITS_MS.length || !RATE_LIMITED.test(String(err?.message || err))) throw err;"));
+});

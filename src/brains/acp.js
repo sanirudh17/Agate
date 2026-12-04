@@ -7,6 +7,10 @@ import {
   resolveDecisionWithRepair,
 } from "./prompt.js";
 
+// A provider's short-lived refusal (a burst limit), worth one or two retries.
+export const RATE_LIMITED = /usage limit reached|rate.?limit|too many requests|\b429\b|resource.?exhausted|overloaded/i;
+export const RATE_LIMIT_WAITS_MS = [5000, 15000];
+
 /**
  * OpenCode ACP speaks newline-delimited JSON-RPC over stdio (verified against
  * `opencode acp` v2.4.0).
@@ -589,10 +593,24 @@ export class AcpBrain {
     this.#isFreshSession = false;
     this.#chunks = [];
     this.#thoughts = [];
-    const response = await this.#client.request("session/prompt", {
-      sessionId: this.#sessionId,
-      prompt: blocks,
-    });
+    // Free tiers answer a burst of requests with "usage limit reached" / "rate limit" for a few
+    // seconds (OpenCode's free models did, then answered again): wait and try twice more before
+    // failing the task. A quota that is really used up still fails, after ~20 s.
+    let response;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        response = await this.#client.request("session/prompt", {
+          sessionId: this.#sessionId,
+          prompt: blocks,
+        });
+        break;
+      } catch (err) {
+        if (attempt >= RATE_LIMIT_WAITS_MS.length || !RATE_LIMITED.test(String(err?.message || err))) throw err;
+        await new Promise((resolve) => setTimeout(resolve, RATE_LIMIT_WAITS_MS[attempt]));
+        this.#chunks = [];
+        this.#thoughts = [];
+      }
+    }
     if (response?.stopReason === "cancelled") {
       throw new BrainError("The ACP agent cancelled the turn");
     }
