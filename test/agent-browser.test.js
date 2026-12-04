@@ -219,3 +219,10 @@ test("a CAPTCHA/challenge pause ends by itself once the page no longer shows the
   assert.match(src("src/daemon/acp-bridge.js"), /text: String\(observation\.text \?\? ""\)\.slice\(0, 3000\),/);
   assert.match(src("src/brains/prompt.js"), /text: String\(perception\.text \?\? ""\)\.slice\(0, 3200\),/);
 });
+
+test("planner: number conditions count ratings as reviews and answer with the closest item, never only 'none'", async () => {
+  const { buildDecisionSystemPrompt } = await import("../src/brains/prompt.js");
+  const prompt = String(buildDecisionSystemPrompt({}));
+  assert.match(prompt, /sites count "ratings" and "reviews" separately/);
+  assert.match(prompt, /never only "none"/);
+});

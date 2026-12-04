@@ -278,3 +278,16 @@ test("an Excel window's snapshot carries the sheet's cells", async () => {
   assert.ok(ps.includes("sheet = $sheetText"));
   assert.match(DESKTOP_TOOLS_DOC, /Cells:/);
 });
+
+test("Explorer acts only on the folder it was asked to open: the shown tab, the right path, never another folder", () => {
+  const ps = readFileSync(new URL("../src/os/win32-uia-worker.ps1", import.meta.url), "utf8");
+  // Windows 11 tabs share one window handle: the shown tab is matched by the window's title.
+  assert.ok(ps.includes("function Get-ExplorerShellView([long]$hwnd) {"));
+  assert.equal((ps.match(/\[long\]\$w\.HWND -eq/g) || []).length, 0, "no tab picked by handle alone");
+  // A new window that shows another folder is navigated, or refused.
+  assert.ok(ps.includes('code = "WRONG_FOLDER"'));
+  // An open window is reused only if it shows that folder ("Program Files" is not "files").
+  assert.ok(ps.includes("if ($p0 -ne $file.TrimEnd('\\', '/')) { $h = [IntPtr]::Zero }"));
+  // Doubled separators from JSON escaping are collapsed before Explorer sees the path.
+  assert.ok(ps.includes("$file = [IO.Path]::GetFullPath($file)"));
+});

@@ -2793,14 +2793,12 @@ function Send-PostedKey($mods, [uint16]$vk) {
     $dest = [Environment]::ExpandEnvironmentVariables(([string]$lf.text).Trim().Trim('"'))
     if ($dest -match '^shell:' -or (($dest -match '^([a-zA-Z]:\\|\\\\)') -and (Test-Path -LiteralPath $dest -PathType Container))) {
       try {
-        $shellApp = New-Object -ComObject Shell.Application
-        foreach ($w in @($shellApp.Windows())) {
-          if ($null -ne $w -and [long]$w.HWND -eq [long]$lf.win) {
-            $w.Navigate2($dest)
-            $script:lastFill = $null
-            Start-Sleep -Milliseconds 120
-            return @{ ok = $true; mode = "shell-navigate" }
-          }
+        $w = Get-ExplorerShellView ([long]$lf.win)
+        if ($null -ne $w) {
+          $w.Navigate2($dest)
+          $script:lastFill = $null
+          Start-Sleep -Milliseconds 120
+          return @{ ok = $true; mode = "shell-navigate" }
         }
       } catch {}
     }
@@ -2921,6 +2919,24 @@ function Invoke-OfficeInput([string]$kind, $mods, [uint16]$vk, [string]$text) {
   return $null
 }
 
+# The Shell view of the folder an Explorer window SHOWS. Windows 11 Explorer has tabs, and every tab
+# reports the same window handle: the shown tab is the one whose folder the window's title names
+# ("files - File Explorer"). $null when that can't be told apart: never act on another tab's folder.
+function Get-ExplorerShellView([long]$hwnd) {
+  $cands = @()
+  foreach ($w in @((New-Object -ComObject Shell.Application).Windows())) {
+    if ($null -eq $w) { continue }
+    $wh = 0; try { $wh = [long]$w.HWND } catch {}
+    if ($wh -eq $hwnd) { $cands += $w }
+  }
+  if ($cands.Count -eq 0) { return $null }
+  $title = ([UniversalNativeInput]::GetTitleSafe([IntPtr]$hwnd) -replace '\s+-\s+File Explorer.*$', '').Trim()
+  $hits = @($cands | Where-Object { ([string]$_.LocationName).Trim() -eq $title })
+  if ($hits.Count -eq 1) { return $hits[0] }
+  if ($cands.Count -eq 1 -and -not $title) { return $cands[0] }
+  return $null
+}
+
 # File Explorer in the background, through the Shell's own window object (the target window only):
 # Ctrl+Shift+N makes "New folder", and typing right after it names it, as in Explorer; F2 then typing
 # renames the selected item; Enter accepts. Returns $null when this doesn't apply.
@@ -2936,15 +2952,13 @@ function Invoke-ExplorerInput([string]$kind, $mods, [uint16]$vk, [string]$text) 
     # Made with a click (New > Folder, New > Text Document): Explorer waits in rename mode for its
     # name. Take the item of that kind just created in this window's folder.
     try {
-      foreach ($w in @((New-Object -ComObject Shell.Application).Windows())) {
-        if ($null -eq $w -or [long]$w.HWND -ne [long]$root) { continue }
-        $dir = [string]$w.Document.Folder.Self.Path
-        if (-not (Test-Path -LiteralPath $dir -PathType Container)) { break }
+      $w = Get-ExplorerShellView ([long]$root)
+      $dir = if ($null -ne $w) { [string]$w.Document.Folder.Self.Path } else { "" }
+      if ($dir -and (Test-Path -LiteralPath $dir -PathType Container)) {
         $fresh = Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue |
           Where-Object { $_.Name -match '^New (folder|.+)( \(\d+\))?' -and $_.CreationTimeUtc -gt [DateTime]::UtcNow.AddSeconds(-30) -and $script:lastClickAt -and $_.CreationTimeUtc -gt $script:lastClickAt.AddMilliseconds(-300) } |
           Sort-Object CreationTimeUtc -Descending | Select-Object -First 1
         if ($fresh) { $pending = @{ win = [long]$root; path = $fresh.FullName; at = [DateTime]::UtcNow }; $script:explorerRename = $pending }
-        break
       }
     } catch {}
   }
@@ -2963,7 +2977,7 @@ function Invoke-ExplorerInput([string]$kind, $mods, [uint16]$vk, [string]$text) 
   }
   $m = @($mods | ForEach-Object { [uint16]$_ })
   $shellWin = $null
-  try { foreach ($w in @((New-Object -ComObject Shell.Application).Windows())) { if ($null -ne $w -and [long]$w.HWND -eq [long]$root) { $shellWin = $w } } } catch {}
+  try { $shellWin = Get-ExplorerShellView ([long]$root) } catch {}
   if ($null -eq $shellWin) { return $null }
   if ($vk -eq 0x4E -and $m.Count -eq 2 -and ($m -contains 0x11) -and ($m -contains 0x10)) {
     $dir = [string]$shellWin.Document.Folder.Self.Path
@@ -3006,6 +3020,8 @@ function Invoke-ExcelCell([string]$addr, [string]$purpose, [string]$text) {
         # the check is that the cell now holds something, and the model sees what it shows.
         $back = [string]$cell.Formula
         $shown = [string]$cell.Text
+        # "#####": the column is too narrow to show it; say what the cell holds instead.
+        if ($shown -match '^#+$') { $shown = "$([string]$cell.Value2) (column too narrow to display it)" }
         if ($text -and -not $back) {
           return @{ ok = $false; code = "NOT_SET"; error = "NOT_SET: $a is still empty after writing '$text'"; target = $a }
         }
@@ -3108,6 +3124,9 @@ function Start-AppInBackground([string]$app, [string]$title, [bool]$allowLaunch 
     # A document or folder opens in a window titled by its name ("Budget.xlsx - Excel", "Reports"):
     # find that window, not some other window of the same app.
     $file = [Environment]::ExpandEnvironmentVariables($file.Trim('"'))
+    # A doubled separator ("dq\\files", from JSON escaping) or "a\..\b": Explorer can't open those and
+    # falls back to Documents. Use the plain full path.
+    if ($file -match '^([a-zA-Z]:|\\\\)') { try { $file = [IO.Path]::GetFullPath($file) -replace '(?<!^)\\{2,}', '\' } catch {} }
     $leaf = [IO.Path]::GetFileName($file.TrimEnd('\', '/'))
     $needle = [regex]::Replace($leaf, '\.[A-Za-z0-9]{1,5}$', '')
     $expectedProc = ""
@@ -3118,6 +3137,12 @@ function Start-AppInBackground([string]$app, [string]$title, [bool]$allowLaunch 
   # A hidden or cloaked window (a suspended UWP app such as Settings after it was closed, Explorer's
   # pre-made window) has no usable UI: open the app properly instead of driving an empty window.
   if ($h -ne [IntPtr]::Zero -and -not [UniversalNativeInput]::IsLiveAppWindow($h)) { $h = [IntPtr]::Zero }
+  # An open Explorer window is reused only if it SHOWS that folder ("Program Files" is not "files").
+  if ($h -ne [IntPtr]::Zero -and $file -and [string]$pair[0] -eq "explorer.exe") {
+    $v0 = $null; try { $v0 = Get-ExplorerShellView ([long][UniversalNativeInput]::RootOf($h)) } catch {}
+    $p0 = if ($null -ne $v0) { ([string]$v0.Document.Folder.Self.Path).TrimEnd('\', '/') } else { "" }
+    if ($p0 -ne $file.TrimEnd('\', '/')) { $h = [IntPtr]::Zero }
+  }
   if ($h -ne [IntPtr]::Zero) { return @{ hwnd = [long]$h; launched = $false; title = $needle } }
   if (-not $allowLaunch) { return @{ hwnd = 0; launched = $false; title = $needle } }
   $prevFg = [UniversalNativeInput]::GetForegroundWindow()
@@ -3178,6 +3203,26 @@ function Start-AppInBackground([string]$app, [string]$title, [bool]$allowLaunch 
     # After 3 s, a window of the new process that isn't the one we expect is a dialog it opened first.
     if ($launchedPid -and [DateTime]::UtcNow -gt $otherAfter -and @([UniversalNativeInput]::ListWindows() | Where-Object { [uint32][UniversalNativeInput]::PidOf([IntPtr][long]$_.hwnd) -eq [uint32]$launchedPid }).Count -gt 0) { break }
     Start-Sleep -Milliseconds 50
+  }
+  # File Explorer started without the shell (CreateProcess) can ignore the folder and open at its
+  # default place (Documents). The NEW window we opened must show the folder asked for: navigate it
+  # there, and never act on another folder.
+  if ($h -ne [IntPtr]::Zero -and $file -and [string]$pair[0] -eq "explorer.exe" -and (Test-Path -LiteralPath $file -PathType Container)) {
+    $xRoot = [long][UniversalNativeInput]::RootOf($h)
+    $want = $file.TrimEnd('\', '/')
+    for ($t = 0; $t -lt 3; $t++) {
+      $view = $null; try { $view = Get-ExplorerShellView $xRoot } catch {}
+      $shown = if ($null -ne $view) { ([string]$view.Document.Folder.Self.Path).TrimEnd('\', '/') } else { "" }
+      if ($shown -and $shown -eq $want) { break }
+      if ($null -ne $view -and -not $winsBefore.ContainsKey($xRoot)) { try { $view.Navigate2($want) } catch {} }
+      Start-Sleep -Milliseconds 400
+    }
+    $view = $null; try { $view = Get-ExplorerShellView $xRoot } catch {}
+    $shown = if ($null -ne $view) { ([string]$view.Document.Folder.Self.Path).TrimEnd('\', '/') } else { "" }
+    if ($shown -ne $want) {
+      return @{ hwnd = 0; launched = $true; title = $needle; code = "WRONG_FOLDER"; error = "WRONG_FOLDER: File Explorer opened '$shown' instead of '$want'; not acting on it" }
+    }
+    $needle = [IO.Path]::GetFileName($want)
   }
   if ($h -eq [IntPtr]::Zero -and $launchedPid) {
     # The new process shows something else first (VLC's first-run privacy dialog, a license or
@@ -3588,11 +3633,8 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
           try {
             if ($target.Current.ClassName -eq "CabinetWClass") {
               $hw = [long]$target.Current.NativeWindowHandle
-              $shell = New-Object -ComObject Shell.Application
-              foreach ($w in @($shell.Windows())) {
-                $whw = 0
-                try { $whw = [long]$w.HWND } catch {}
-                if ($whw -ne $hw) { continue }
+              foreach ($w in @(Get-ExplorerShellView $hw)) {
+                if ($null -eq $w) { continue }
                 foreach ($it in @($w.Document.Folder.Items())) {
                   $nm = [string]$it.Name
                   # Key by full path: with extensions hidden, foo.dll and foo.exe share the display name "foo".

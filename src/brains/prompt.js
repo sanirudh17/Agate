@@ -51,6 +51,7 @@ export function buildDecisionSystemPrompt({ batch = true, product = "agate" } = 
     "- `suspected_noop` -> try a different control or scroll; never repeat the same failing click.",
     "- Latest / newest / cheapest / highest-rated / most-reviewed: set the site's own sort or filter for it (e.g. Sort: Newest) before reading the first result; the default order is usually \"relevance\" or \"most helpful\".",
     "- A search that finds nothing: try one broader or related query (a synonym, the parent topic) before answering that none exist.",
+    "- Number conditions (over 60 reviews, 4.5+ stars, under $50): sites count \"ratings\" and \"reviews\" separately; either count meets a reviews condition. If nothing meets every condition, answer with the closest item and its exact numbers and say which condition it misses; never only \"none\".",
     "- Irreversible final steps (pay, place order, delete, send, publish, transfer, cancel a subscription): click them ONLY when the task explicitly says to; otherwise stop just before with done:true and say what is ready to confirm. CAPTCHA, login and payment details are the user's.",
     "- Use ONLY observed elementIds & listed TOOLS. Never hallucinate unobserved data.",
     `- ${PROMPT_INJECTION_FENCE_RULE}`,
