@@ -291,3 +291,17 @@ test("Explorer acts only on the folder it was asked to open: the shown tab, the 
   // Doubled separators from JSON escaping are collapsed before Explorer sees the path.
   assert.ok(ps.includes("$file = [IO.Path]::GetFullPath($file)"));
 });
+
+test("File Explorer: the snapshot lists the folder (sizes, extensions) and a fill on an item renames it for real", async () => {
+  const { formatDesktopSnapshot } = await import("../src/browser/snapshot.js");
+  const txt = formatDesktopSnapshot({ windowTitle: "files", folder: "C:/x/files (2 items) - name | type | size | modified\n- draft.txt | Text Document | 5002 bytes | 2026-12-04 13:43", elements: [] });
+  assert.match(txt, /Folder: C:\/x\/files/);
+  assert.match(txt, /draft\.txt \| Text Document \| 5002 bytes/);
+  const ps = readFileSync(new URL("../src/os/win32-uia-worker.ps1", import.meta.url), "utf8");
+  assert.ok(ps.includes("function Get-ExplorerFolderText([IntPtr]$hwnd) {"));
+  assert.ok(ps.includes("folder = $folderText"));
+  assert.ok(ps.includes("function Invoke-ExplorerItemRename([string]$target, [string]$text) {"));
+  // The in-place name box still holds the old name: refresh so it is dropped, not committed.
+  assert.ok(ps.includes("try { $view.Refresh() } catch {}"));
+  assert.match(DESKTOP_TOOLS_DOC, /under "Folder:"/);
+});

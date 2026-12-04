@@ -127,6 +127,10 @@ export function formatDesktopSnapshot(snapshot) {
     lines.push(`StatusBar: ${snapshot.statusBar}`);
   }
   // An Excel sheet's cells (Value2: raw numbers, no thousands separators), read from the workbook.
+  // The folder a File Explorer window shows, from the Shell: names with extensions, sizes, dates.
+  if (snapshot.folder) {
+    lines.push(`Folder: ${snapshot.folder}`);
+  }
   if (snapshot.sheet) {
     lines.push(`Cells: ${snapshot.sheet}`);
   }

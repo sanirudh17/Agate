@@ -1823,6 +1823,35 @@ function Get-ExcelSheetText([IntPtr]$hwnd) {
   } catch { return "" }
 }
 
+# The contents of the folder an Explorer window shows (up to 80 items): full names with extensions,
+# type, size and date, from the Shell itself. The accessibility tree hides extensions and holds only
+# the rows on screen, often without their sizes. "" if the window is not Explorer.
+function Get-ExplorerFolderText([IntPtr]$hwnd) {
+  try {
+    $root = [UniversalNativeInput]::RootOf($hwnd)
+    if ([UniversalNativeInput]::GetClassNameSafe($root) -ne "CabinetWClass") { return "" }
+    $view = Get-ExplorerShellView ([long]$root)
+    if ($null -eq $view) { return "" }
+    $folder = $view.Document.Folder
+    $items = @($folder.Items())
+    $nl = [Environment]::NewLine
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append("$([string]$folder.Self.Path) ($($items.Count) items) - name | type | size | modified")
+    $n = 0
+    foreach ($it in $items) {
+      if ($n -ge 80) { [void]$sb.Append($nl + "... $($items.Count - 80) more"); break }
+      $p = [string]$it.Path
+      $nm = if ($p -and -not $p.StartsWith("::")) { [IO.Path]::GetFileName($p) } else { [string]$it.Name }
+      $size = if ($it.IsFolder) { "" } else { "$([long]$it.Size) bytes" }
+      $when = ""; try { $when = ([DateTime]$it.ModifyDate).ToString("yyyy-MM-dd HH:mm") } catch {}
+      $type = if ($it.IsFolder) { "folder" } else { [string]$it.Type }
+      [void]$sb.Append($nl + "- $nm | $type | $size | $when")
+      $n++
+    }
+    return $sb.ToString()
+  } catch { return "" }
+}
+
 # The UI Automation element for a window; a UWP frame whose content is still a separate window reads that.
 function Get-UiaWindowElement([IntPtr]$h) {
   [void][UniversalNativeInput]::ResumeIfSuspended($h)
@@ -2179,12 +2208,15 @@ function Take-UiaSnapshot([string]$appFilter, [int]$maxDepth, [int]$maxNodes, [s
 
   $sheetText = ""
   if ([string]::IsNullOrWhiteSpace($query)) { try { $sheetText = Get-ExcelSheetText ([IntPtr][long]$target.Current.NativeWindowHandle) } catch {} }
+  $folderText = ""
+  if ([string]::IsNullOrWhiteSpace($query)) { try { $folderText = Get-ExplorerFolderText ([IntPtr][long]$target.Current.NativeWindowHandle) } catch {} }
 
   return @{
     ok = $true
     gen = $script:uiaGen
     windowTitle = $winTitle
     sheet = $sheetText
+    folder = $folderText
     statusBar = ($statusBarTexts -join " | ")
     totalCount = $allElements.Count
     truncated = ($queue.Count -gt 0)
@@ -2510,6 +2542,11 @@ function Invoke-TargetAction([string]$target, [string]$appFilter, [string]$purpo
   if ($target -match '^\$?[A-Za-z]{1,3}\$?\d{1,7}$' -and $delivery -ne "foreground") {
     $cellRes = @(Invoke-ExcelCell $target $purpose $text) | Where-Object { $_ -is [hashtable] } | Select-Object -Last 1
     if ($null -ne $cellRes) { return $cellRes }
+  }
+  # A fill on a file or folder in File Explorer renames it (committed, unlike the in-place box).
+  if ($purpose -eq "fill" -and $delivery -ne "foreground") {
+    $rnRes = @(Invoke-ExplorerItemRename $target $text) | Where-Object { $_ -is [hashtable] } | Select-Object -Last 1
+    if ($null -ne $rnRes) { return $rnRes }
   }
   $r = Resolve-TargetRef $target $appFilter $purpose
   # Pages and dialogs that are still loading (Electron/web apps rebuild their tree after each
@@ -3037,6 +3074,41 @@ function Invoke-ExcelCell([string]$addr, [string]$purpose, [string]$text) {
     }
   }
   return $null
+}
+
+# Fill on an item of the folder an Explorer window shows ("notes" -> "notes-old.txt"): rename the
+# file itself. Filling Explorer's in-place name box sets its text but never commits the rename.
+# $null when this doesn't apply (not Explorer, no item of that exact name, text not a file name).
+function Invoke-ExplorerItemRename([string]$target, [string]$text) {
+  $th = [IntPtr][long]$script:lastTargetHwnd
+  if ($th -eq [IntPtr]::Zero) { return $null }
+  $root = [UniversalNativeInput]::RootOf($th)
+  if ([UniversalNativeInput]::GetClassNameSafe($root) -ne "CabinetWClass") { return $null }
+  $name = $target
+  if ($target -match '^@?e?d\d+$') {
+    $ref = "@" + ($target.TrimStart('@') -replace '^e', '')
+    $known = $script:uiaRefName[$ref]
+    if ($null -eq $known) { return $null }
+    $name = [string]$known.name
+  }
+  $new = $text.Trim()
+  if (-not $name -or -not $new -or $new -match '[\\/:*?"<>|]') { return $null }
+  $view = Get-ExplorerShellView ([long]$root)
+  if ($null -eq $view) { return $null }
+  $dir = [string]$view.Document.Folder.Self.Path
+  if (-not (Test-Path -LiteralPath $dir -PathType Container)) { return $null }
+  $match = @(Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq $name -or ((-not $_.PSIsContainer) -and $_.BaseName -eq $name) })
+  if ($match.Count -ne 1) { return $null }
+  $item = $match[0]
+  # Explorer edits only the base name of a file: a name typed without an extension keeps it.
+  if (-not $item.PSIsContainer -and $item.Extension -and -not [IO.Path]::GetExtension($new)) { $new = $new + $item.Extension }
+  if ($item.Name -eq $new) { return $null }
+  if (Test-Path -LiteralPath (Join-Path $dir $new)) { return @{ ok = $false; code = "NAME_TAKEN"; error = "NAME_TAKEN: '$new' already exists in this folder"; target = $name } }
+  try { Rename-Item -LiteralPath $item.FullName -NewName $new -ErrorAction Stop } catch { return @{ ok = $false; code = "RENAME_FAILED"; error = "RENAME_FAILED: $($_.Exception.Message)"; target = $name } }
+  # Close any open in-place name box without committing it (it still holds the old name).
+  try { $view.Refresh() } catch {}
+  $script:explorerRename = $null
+  return @{ ok = $true; verdict = "confirmed"; mode = "shell"; target = $name; note = "renamed '$($item.Name)' to '$new'" }
 }
 
 # Office first, then File Explorer.
