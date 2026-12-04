@@ -360,6 +360,9 @@ test("pruning keeps a calendar's month arrows next to its 60 day checkboxes; typ
   const els = [{ id: "e1", role: "combobox", label: "Enter destination", rect: { y: 360 } }, { id: "e19", tag: "button", role: "button", label: "Previous month", rect: { y: 460 } }, { id: "e20", tag: "button", role: "button", label: "Next month", rect: { y: 460 } }, ...days, ...Array.from({ length: 20 }, (_, i) => ({ id: `x${i}`, tag: "a", role: "link", label: `Deal ${i}`, rect: { y: 100 } }))];
   const kept = pruneObservationForTask({ elements: els, text: "" }, "Find a hotel in Paris from February 14-21, 2027").elements.map((e) => e.label);
   assert.ok(kept.includes("Previous month") && kept.includes("Next month"));
+  // With the calendar open, the form's Search button is still there to press.
+  const withSearch = [...els, { id: "e99", tag: "button", role: "button", label: "Search", rect: { y: 340 } }, ...Array.from({ length: 30 }, (_, i) => ({ id: `f${i}`, role: "checkbox", label: `Day ${i + 1}, February 2027`, rect: { y: 500 } }))];
+  assert.ok(pruneObservationForTask({ elements: withSearch, text: "" }, "Find a hotel in Paris from February 14-21, 2027").elements.some((e) => e.label === "Search"));
   const bg = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
   assert.ok(bg.includes('{ type: "UA_SUGGESTIONS", waitMs: autocomplete ? 1200 : 0 }'));
   assert.ok(bg.includes("if (!picksOne && ai < plannedActions.length - 1) break;"));

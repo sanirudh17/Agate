@@ -138,6 +138,9 @@ export function pruneObservationForTask(observation, task = "", maxElements = 65
     if (el.tag === "button" || el.role === "button" || el.type === "submit") {
       score += 28;
       if (el.type === "submit" || /\b(create|submit|open\s+issue|save|post|publish|file)\b/i.test(hay)) score += 95;
+      // The button that runs a form (Booking's and Google Flights' "Search", a date picker's "Done"):
+      // with a calendar open, its days crowded it out and the model could not submit the search.
+      if (/^(?:search|done|apply|submit|continue|confirm|update|find|go|ok|explore|show results)$/i.test(String(el.label || el.text || "").trim())) score += 220;
     }
     if (el.role === "tab" || el.role === "menuitem") score += 24;
     // Paging controls: a calendar's 60 day checkboxes outscored its "Previous month" arrow, so the
