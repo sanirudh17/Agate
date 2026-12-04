@@ -49,3 +49,10 @@ test("codex brain: no user config (MCP servers, plugins, hooks) and its own PC/w
   assert.ok(args.includes('web_search="disabled"'));
   assert.equal(args[args.indexOf("-C") + 1], "SANDBOX");
 });
+
+test("codex transcript fallback reads only the agent's last message, never the echoed prompt", async () => {
+  const { lastAgentMessage } = await import("../src/brains/cli-agent.js");
+  const t = 'model: gpt-6-luna\n--------\nuser\nShapes: {"thought":"short reason","done":true,"summary":"what happened"}\n\ncodex\n{"thought":"go","action":{"tool":"page.click","args":{"elementId":"e3"}}}\ntokens used\n16,177\n';
+  assert.equal(lastAgentMessage(t), '{"thought":"go","action":{"tool":"page.click","args":{"elementId":"e3"}}}');
+  assert.equal(lastAgentMessage('user\n{"thought":"x","done":true,"summary":"y"}\n'), "");
+});

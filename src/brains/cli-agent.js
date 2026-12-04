@@ -17,6 +17,30 @@ try {
   mkdirSync(FAST_CLI_CWD, { recursive: true });
 } catch {}
 
+/**
+ * The agent's own last message in a Codex transcript ("codex" line … "tokens used"), never the echoed
+ * prompt, whose example JSON must not pass for a decision. "" when there is none.
+ */
+export function lastAgentMessage(transcript) {
+  const lines = String(transcript || "").replace(/\r/g, "").split("\n");
+  let start = -1;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (lines[i].trim() === "codex") {
+      start = i + 1;
+      break;
+    }
+  }
+  if (start < 0) return "";
+  let end = lines.length;
+  for (let i = start; i < lines.length; i++) {
+    if (lines[i].trim() === "tokens used") {
+      end = i;
+      break;
+    }
+  }
+  return lines.slice(start, end).join("\n").trim().slice(0, 4000);
+}
+
 function runCliTurn({ command, args, stdinText, cwd, timeoutMs = 120000 }) {
   return new Promise((resolve, reject) => {
     const isWindows = process.platform === "win32";
@@ -61,7 +85,9 @@ function runCliTurn({ command, args, stdinText, cwd, timeoutMs = 120000 }) {
         reject(new BrainError(`${command} exited with code ${code}: ${stderr.trim() || "(no output)"}`));
         return;
       }
-      resolve({ text: stdout.trim(), reasoning: "" });
+      // Nothing on stdout (Codex ended its turn without a final message): its transcript is on stderr,
+      // where a decision may still be found, and the error then says what happened.
+      resolve({ text: stdout.trim(), reasoning: stdout.trim() ? "" : lastAgentMessage(stderr) });
     });
 
     try {
