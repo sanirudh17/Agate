@@ -47,6 +47,7 @@ export function buildDecisionSystemPrompt({ batch = true, product = "agate" } = 
     "- Already loaded with elements -> NEVER waste a step on `page.wait`.",
     "- NEVER return done:true until EVERY requested browser action (search, click, navigate, fill) has actually executed on the page — never answer from memory instead of searching/acting.",
     "- Task complete on current page -> `done:true` immediately with a crisp formatted `summary`.",
+    "- A task to find a hotel, flight, product, paper, recipe or similar: the summary names at least one specific item from the results with its key details (price, rating, times, date). A loaded results page alone is not an answer.",
     "- Windows app task -> `desktop.launch` it (or act on DESKTOP APP if it is already shown), batch the clicks/fills by control NAME, and read the result from DESKTOP APP before `done:true`. Every fact in the summary must appear in DESKTOP APP; if it does not, desktop.read({ query }) for it. Never answer an app task from memory.",
     "- `suspected_noop` -> try a different control or scroll; never repeat the same failing click.",
     "- Latest / newest / cheapest / highest-rated / lowest-rated (a one-star review) / most-reviewed: set the site's own sort or filter for it (e.g. Sort: Newest) before reading the first result; the default order is usually \"relevance\" or \"most helpful\".",
@@ -139,11 +140,42 @@ export function todayLine(now = new Date()) {
   return `TODAY: ${day} (a date in the task without a year means its next occurrence from today)`;
 }
 
+// Searches some sites take whole in the URL: one page.navigate instead of 10-20 steps of form filling,
+// date pickers and steppers (the steps that ran out a run's time). Each template was opened and its
+// page checked to show the requested search. Shown only while the current page is on that site.
+const SITE_SEARCH_URLS = [
+  {
+    host: /(^|\.)booking\.com$/i,
+    hint: "https://www.booking.com/searchresults.html?ss=<place>&checkin=YYYY-MM-DD&checkout=YYYY-MM-DD&group_adults=<adults>&no_rooms=<rooms>&group_children=0 (then sort and filter on the results page)",
+  },
+  {
+    host: /(^|\.)arxiv\.org$/i,
+    hint: "https://arxiv.org/search/advanced?advanced=&terms-0-operator=AND&terms-0-term=<words>&terms-0-field=<all|title|author|abstract>&classification-include_cross_list=include&date-filter_by=<all_dates|date_range>&date-from_date=YYYY-MM-DD&date-to_date=YYYY-MM-DD&abstracts=show&size=50&order=<-announced_date_first for newest|announced_date_first for oldest> (a second condition: add terms-1-operator=AND&terms-1-term=<words>&terms-1-field=<field>)",
+  },
+  {
+    host: /(^|\.)google\.[a-z.]+$/i,
+    path: /^\/travel\/flights/i,
+    hint: "https://www.google.com/travel/flights?q=Flights%20from%20<origin>%20to%20<destination>%20on%20YYYY-MM-DD%20through%20YYYY-MM-DD (one way: q=One%20way%20flights%20from%20<origin>%20to%20<destination>%20on%20YYYY-MM-DD); then check the fields and set the sort or filters the task asks for",
+  },
+];
+
+export function siteSearchHint(url) {
+  let u;
+  try {
+    u = new URL(String(url || ""));
+  } catch {
+    return [];
+  }
+  const site = SITE_SEARCH_URLS.find((s) => s.host.test(u.hostname) && (!s.path || s.path.test(u.pathname)));
+  return site ? [`SITE SHORTCUT: to search this site in one step, page.navigate to ${site.hint}`] : [];
+}
+
 export function formatStepUserPrompt({ task, step, tools, perception, history }) {
   return [
     `TASK: ${task}`,
     todayLine(),
     `STEP: ${step}`,
+    ...(perception?.desktopOnly ? [] : siteSearchHint(perception?.url)),
     ...stepBudgetNote(step),
     "",
     "TOOLS:",

@@ -89,3 +89,18 @@ test("codex transcript: a decision followed by an empty second message is still 
   const t = 'user\n<prompt with {"thought":"example"}>\nwarning: Code Mode is unavailable\ncodex\n{"thought":"Search","action":{"tool":"page.type","args":{"elementId":"@e3","text":"speaker"}}}\ncodex\ntokens used\n4,972\n';
   assert.equal(lastAgentMessage(t), '{"thought":"Search","action":{"tool":"page.type","args":{"elementId":"@e3","text":"speaker"}}}');
 });
+
+test("site shortcut: a one-step search URL is shown only on Booking, arXiv and Google Flights; results must name an item", async () => {
+  const { siteSearchHint, formatStepUserPrompt, buildDecisionSystemPrompt } = await import("../src/brains/prompt.js");
+  assert.match(siteSearchHint("https://www.booking.com/index.html")[0], /searchresults\.html\?ss=<place>&checkin=YYYY-MM-DD/);
+  assert.match(siteSearchHint("https://arxiv.org/")[0], /search\/advanced\?advanced=&terms-0-operator=AND/);
+  assert.match(siteSearchHint("https://www.google.com/travel/flights/")[0], /travel\/flights\?q=Flights%20from%20<origin>/);
+  assert.deepEqual(siteSearchHint("https://www.google.com/search?q=x"), []);
+  assert.deepEqual(siteSearchHint("https://www.allrecipes.com/"), []);
+  assert.deepEqual(siteSearchHint("not a url"), []);
+  const p = formatStepUserPrompt({ task: "t", step: 1, tools: "", perception: { url: "https://arxiv.org/list/cs", elements: [] }, history: [] });
+  assert.match(p, /SITE SHORTCUT/);
+  const q = formatStepUserPrompt({ task: "t", step: 1, tools: "", perception: { url: "https://github.com/", elements: [] }, history: [] });
+  assert.doesNotMatch(q, /SITE SHORTCUT/);
+  assert.match(buildDecisionSystemPrompt(), /names at least one specific item/);
+});
