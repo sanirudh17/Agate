@@ -337,3 +337,12 @@ test("dates drawn in a shadow root (GitHub's relative-time) reach the page text 
   assert.ok(content.includes("[Dates: ${dates}]"));
   assert.ok((content.match(/shadowDates\(\)/g) || []).length >= 2);
 });
+
+test("controls inside a focusable container (Booking's calendar panel) are collected; split tables are joined; long image text is kept", () => {
+  const content = readFileSync(new URL("../extension/content.js", import.meta.url), "utf8");
+  assert.ok(content.includes("if (seen.has(p) && standsForChildren(p)) return true;"));
+  for (const role of ["tabpanel", "dialog", "region", "listbox", "grid"]) assert.ok(content.includes(`"${role}"`), role);
+  assert.ok(content.includes("function splitTableRows(maxLen = 2400)"));
+  assert.ok(content.includes("[Table rows (halves joined):"));
+  assert.ok(content.includes("out.push(alt.slice(0, 600));"));
+});

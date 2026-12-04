@@ -305,11 +305,28 @@
     return clean(el.getAttribute?.("name")).slice(0, 120);
   }
 
+  // A focusable container (a tabpanel, dialog or scroll region with tabindex="0") is collected, but it
+  // does not stand for the controls inside it: Booking's calendar panel hid its month arrows that way.
+  // Only a real control (a link, a button, an option, a small clickable card) does.
+  const CONTAINER_ROLES = new Set([
+    "tabpanel", "dialog", "alertdialog", "region", "group", "list", "listbox", "grid", "tree", "treegrid",
+    "menu", "menubar", "toolbar", "tablist", "main", "article", "document", "application", "feed", "form",
+    "navigation", "complementary", "banner", "contentinfo", "presentation", "none", "table", "rowgroup",
+  ]);
+  function standsForChildren(p) {
+    const tag = p.tagName?.toLowerCase();
+    if (tag === "a" || tag === "button" || tag === "summary") return true;
+    const role = String(p.getAttribute?.("role") || "").toLowerCase();
+    if (role) return !CONTAINER_ROLES.has(role);
+    // No role, picked up for its tabindex or as a card: a container when it is large.
+    const r = p.getBoundingClientRect();
+    return r.height <= 200 && r.width <= (window.innerWidth || 1280) * 0.88;
+  }
   function hasCapturedAncestor(el, seen) {
     let p = el.parentElement;
     let hops = 0;
     while (p && hops < 8) {
-      if (seen.has(p)) return true;
+      if (seen.has(p) && standsForChildren(p)) return true;
       p = p.parentElement;
       hops += 1;
     }
@@ -503,10 +520,12 @@
   function extractDeepText(maxLen = 4000) {
     // Results some sites draw as images (Wolfram|Alpha, charts, formula renders) carry their text in
     // alt: without it the model sees an answer page with no answer on it.
-    const alts = imageAltText(900);
+    const alts = imageAltText(1300);
     const dates = shadowDates();
-    const budget = maxLen - (alts ? alts.length + 20 : 0) - (dates ? dates.length + 12 : 0);
-    const withAlts = (s) => `${s}${alts ? `\n[Image text: ${alts}]` : ""}${dates ? `\n[Dates: ${dates}]` : ""}`;
+    const rows = splitTableRows(2400);
+    const extras = `${alts ? `\n[Image text: ${alts}]` : ""}${dates ? `\n[Dates: ${dates}]` : ""}${rows ? `\n[Table rows (halves joined):\n${rows}]` : ""}`;
+    const budget = Math.max(1200, maxLen - extras.length);
+    const withAlts = (s) => `${s}${extras}`;
     const top = extractDeepTextFromTop(budget);
     let sy = window.scrollY || document.scrollingElement?.scrollTop || 0;
     let topEdge = 0;
@@ -536,8 +555,10 @@
       const r = img.getBoundingClientRect();
       if (r.width < 24 || r.height < 10 || img.closest("a, button, nav, header, footer")) continue;
       seen.add(alt);
-      out.push(alt.slice(0, 200));
-      total += Math.min(alt.length, 200) + 3;
+      // One image can hold a whole comparison (Wolfram|Alpha: three burgers' calories in one pod);
+      // 200 characters cut the third one off.
+      out.push(alt.slice(0, 600));
+      total += Math.min(alt.length, 600) + 3;
     }
     return out.join(" | ").slice(0, maxLen);
   }
@@ -559,6 +580,38 @@
       total += item.length + 3;
     }
     return out.join(" | ").slice(0, maxLen);
+  }
+
+  // A table a site draws as two halves side by side (ESPN's box score: names left, stats right) reads
+  // as all the names and then all the numbers, so whose 8 assists those are is lost. Rows of the two
+  // halves at the same height are joined into one line.
+  function splitTableRows(maxLen = 2400) {
+    const tables = [...document.querySelectorAll("table")].filter((t) => t.rows.length >= 3 && t.getClientRects().length);
+    if (tables.length < 2) return "";
+    const out = [];
+    let total = 0;
+    const used = new Set();
+    for (const left of tables) {
+      if (used.has(left) || total >= maxLen) continue;
+      const lr = left.getBoundingClientRect();
+      const right = tables.find((t) => {
+        if (t === left || used.has(t) || t.rows.length !== left.rows.length) return false;
+        const r = t.getBoundingClientRect();
+        return Math.abs(r.top - lr.top) < 4 && r.left >= lr.right - 4 && r.left - lr.right < 40;
+      });
+      if (!right) continue;
+      used.add(left);
+      used.add(right);
+      for (let i = 0; i < left.rows.length && total < maxLen; i++) {
+        const a = clean(left.rows[i].innerText || "");
+        const b = clean(right.rows[i].innerText || "");
+        if (!a && !b) continue;
+        const line = b ? `${a} | ${b}` : a;
+        out.push(line);
+        total += line.length + 1;
+      }
+    }
+    return out.join("\n").slice(0, maxLen);
   }
 
   function textFromView(maxLen, topEdge = 0) {
@@ -1109,7 +1162,8 @@
     const all = extractFullUnrestrictedText(start + size + 1) || clean(main?.innerText || obs.text);
     const alts = start === 0 ? imageAltText(1500) : "";
     const dates = start === 0 ? shadowDates() : "";
-    const fullText = all.slice(start, start + size) + (alts ? `\n[Image text: ${alts}]` : "") + (dates ? `\n[Dates: ${dates}]` : "");
+    const rows = start === 0 ? splitTableRows(6000) : "";
+    const fullText = all.slice(start, start + size) + (alts ? `\n[Image text: ${alts}]` : "") + (dates ? `\n[Dates: ${dates}]` : "") + (rows ? `\n[Table rows (halves joined):\n${rows}]` : "");
     const truncated = all.length > start + size;
     return {
       url: obs.url,
