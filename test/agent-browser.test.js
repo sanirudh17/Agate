@@ -297,7 +297,16 @@ test("an answer that gives up on part of the task is pushed back once; quotes an
   assert.ok(re.test(strip("One-star review: Unable to retrieve a 1-star review")));
   assert.ok(!re.test(strip('The latest review says: > "Easy to make. I didn\'t change a thing."')));
   assert.ok(!re.test(strip("The most popular tool is OpenCV with 91.8k stars")));
-  assert.ok(bg.includes("!run.gapChecked &&"));
+  // GPT-6 phrasings from the fresh benchmark (curly apostrophes made straight first).
+  const gpt = (s) => strip(s.replace(/[’‘]/g, "'"));
+  assert.ok(re.test(gpt("- Version: v45.6.1 - Date: Not shown in the current page snapshot.")));
+  assert.ok(re.test(gpt("Wolfram|Alpha shows a total-calories comparison, but the calorie values aren’t visible in the current page snapshot.")));
+  assert.ok(re.test(gpt("The arXiv physics search found no results for non-commutative geometry John.")));
+  assert.ok(re.test(gpt("I haven’t completed the search: the page still shows March 1–7, 2027.")));
+  assert.ok(!re.test(gpt("The results are shown below: Hollywood Boulders, 4.7 stars.")));
+  assert.ok(!re.test(gpt("Guardians of the Galaxy Vol. 3 premiered on April 22, 2023; wide release May 5, 2023.")));
+  // One push back, and a firmer second only when the model answered again without taking a step.
+  assert.ok(bg.includes("(gapChecks === 0 || (gapChecks === 1 && idleSinceCheck)) &&"));
   assert.ok(bg.includes('tool: "agate.check",'));
   // A click that changed nothing in the minimized window: look again while it is shown underneath.
   assert.ok(bg.includes('/^page\\.(click|select|press)$/.test(String(lastEntry?.tool || ""))'));
@@ -320,4 +329,11 @@ test("a run whose tab was closed never blocks the next one; finished is set as s
   assert.ok((bg.match(/run\.finished = true;/g) || []).length >= 3);
   assert.ok(bg.includes("await Promise.race([chrome.debugger.detach({ tabId: run.tabId }).catch(() => {}), new Promise((r) => setTimeout(r, 2000))]);"));
   assert.ok(bg.includes('.replace(/[’‘]/g, "\'")'));
+});
+
+test("dates drawn in a shadow root (GitHub's relative-time) reach the page text the model reads", () => {
+  const content = readFileSync(new URL("../extension/content.js", import.meta.url), "utf8");
+  assert.ok(content.includes('document.querySelectorAll("relative-time, time-ago, local-time")'));
+  assert.ok(content.includes("[Dates: ${dates}]"));
+  assert.ok((content.match(/shadowDates\(\)/g) || []).length >= 2);
 });

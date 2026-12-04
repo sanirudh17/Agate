@@ -504,8 +504,9 @@
     // Results some sites draw as images (Wolfram|Alpha, charts, formula renders) carry their text in
     // alt: without it the model sees an answer page with no answer on it.
     const alts = imageAltText(900);
-    const budget = maxLen - (alts ? alts.length + 20 : 0);
-    const withAlts = (s) => (alts ? `${s}\n[Image text: ${alts}]` : s);
+    const dates = shadowDates();
+    const budget = maxLen - (alts ? alts.length + 20 : 0) - (dates ? dates.length + 12 : 0);
+    const withAlts = (s) => `${s}${alts ? `\n[Image text: ${alts}]` : ""}${dates ? `\n[Dates: ${dates}]` : ""}`;
     const top = extractDeepTextFromTop(budget);
     let sy = window.scrollY || document.scrollingElement?.scrollTop || 0;
     let topEdge = 0;
@@ -537,6 +538,25 @@
       seen.add(alt);
       out.push(alt.slice(0, 200));
       total += Math.min(alt.length, 200) + 3;
+    }
+    return out.join(" | ").slice(0, maxLen);
+  }
+
+  // Dates drawn inside a shadow root (GitHub's <relative-time>): innerText skips them, so a release
+  // page reads "released this v45.6.1" with no date. Each one with the text just before it.
+  function shadowDates(maxLen = 420) {
+    const out = [];
+    let total = 0;
+    for (const el of document.querySelectorAll("relative-time, time-ago, local-time")) {
+      if (out.length >= 8 || total >= maxLen) break;
+      if (!el.shadowRoot || !el.getClientRects().length) continue;
+      const shown = clean(el.shadowRoot.textContent || "");
+      const when = clean(el.getAttribute("title") || el.getAttribute("datetime") || "");
+      if (!shown && !when) continue;
+      const before = clean(el.parentElement?.innerText || "").slice(0, 70);
+      const item = `${before ? `${before} ` : ""}${shown}${when && when !== shown ? ` (${when})` : ""}`.slice(0, 140);
+      out.push(item);
+      total += item.length + 3;
     }
     return out.join(" | ").slice(0, maxLen);
   }
@@ -1088,7 +1108,8 @@
     // Read one character past the window so we know whether more remains.
     const all = extractFullUnrestrictedText(start + size + 1) || clean(main?.innerText || obs.text);
     const alts = start === 0 ? imageAltText(1500) : "";
-    const fullText = all.slice(start, start + size) + (alts ? `\n[Image text: ${alts}]` : "");
+    const dates = start === 0 ? shadowDates() : "";
+    const fullText = all.slice(start, start + size) + (alts ? `\n[Image text: ${alts}]` : "") + (dates ? `\n[Dates: ${dates}]` : "");
     const truncated = all.length > start + size;
     return {
       url: obs.url,

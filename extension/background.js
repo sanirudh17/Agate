@@ -9,7 +9,7 @@
  */
 const DEFAULT_BRIDGE_URL = "http://127.0.0.1:49200";
 // A final answer that gives up on part of the task (see the agent loop's one-time push back).
-const ANSWER_GAP = /\b(does not|doesn't|did not|didn't|could not|couldn't|cannot|can't|unable to|no longer|not (?:include|provide|list|mention|show|found|available|exist|retriev)|no [^.\n]{0,140}?(?:was|were) found|none (?:was |were )?found|not on (?:this|the) page)\b/i;
+const ANSWER_GAP = /\b(?:does not|doesn't|did not|didn't|could not|couldn't|cannot|can't|unable to|no longer|not (?:include|provide|list|mention|show|found|available|exist|retriev|visible|display|confirm|verif|load|select|appl|complet)\w*|(?:isn't|aren't|wasn't|weren't|haven't|hasn't) (?:yet )?(?:been )?(?:shown|visible|display|listed|loaded|select|appl|complet|set|found|confirm|verif|available)\w*|found no|no results|still needs?|no [^.\n]{0,140}?(?:was|were) found|none (?:was |were )?found|not on (?:this|the) page)\b/i;
 const DEFAULT_PROVIDER = "opencode";
 const DEFAULT_MODEL = "opencode/deepseek-v4.1-flash-free";
 const DEFAULT_EFFORT = "low";
@@ -2160,9 +2160,13 @@ async function runExtensionTask({
       // An answer that gives up on part of the task ("the page does not include storage tips", "no
       // guided project was found", "unable to retrieve") gets one push back per run while steps
       // remain: look once more (find the keyword, open the next qualifying result, a related query).
+      // A second push back only when the model answered again without taking any step after the first.
+      const lastCheck = history.map((h) => h.tool).lastIndexOf("agate.check");
+      const idleSinceCheck = lastCheck >= 0 && !history.slice(lastCheck + 1).some((h) => h.tool && h.tool !== "agate.check");
+      const gapChecks = run.gapChecks || 0;
       if (
         decision.done &&
-        !run.gapChecked &&
+        (gapChecks === 0 || (gapChecks === 1 && idleSinceCheck)) &&
         !run.desktop.only &&
         step < 22 &&
         // Quoted text (a review, a post) is the site's words, not the answer giving up.
@@ -2170,13 +2174,15 @@ async function runExtensionTask({
         ANSWER_GAP.test(String(decision.summary || "").replace(/[’‘]/g, "'").replace(/"[^"]*"|“[^”]*”|^\s*>.*$/gm, "")) &&
         !/captcha|verification|sign.?in|log.?in|password|payment/i.test(String(decision.summary || ""))
       ) {
-        run.gapChecked = true;
+        run.gapChecks = gapChecks + 1;
         history.push({
           step,
           tool: "agate.check",
           args: {},
           verdict:
-            "Not done yet: your answer says part of the task is missing or not found. Look once more first: page.find its keyword on this page (it loads hidden/lazy parts), open the next qualifying result that has it, or try a related query with the same filters. Then answer done:true with what you found.",
+            gapChecks === 0
+              ? "Not done yet: your answer says part of the task is missing or not found. Look once more first: page.find its keyword on this page (it loads hidden/lazy parts), open the next qualifying result that has it, or try a related query with the same filters. Then answer done:true with what you found."
+              : "You answered again without taking a step. Take one concrete action now on the missing part: set the field or date that is still unset (a calendar's previous/next month button reaches other months), open the qualifying result, page.find the value, or scroll to it. Answer only after that step.",
         });
         post({ type: "decision", step, thought: "Checking the missing part once more", detail: `Answer held back: ${String(decision.summary || "").slice(0, 300)}` });
         continue;
