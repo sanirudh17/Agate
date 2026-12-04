@@ -310,6 +310,7 @@ test("an answer that gives up on part of the task is pushed back once; quotes an
   assert.ok(re.test(gpt("I haven’t completed the search: the page still shows March 1–7, 2027.")));
   assert.ok(re.test(gpt("The Stockholm to Toronto search has not been verified, and results have not been sorted by total travel time.")));
   assert.ok(re.test(gpt("Paris is set for Feb 14–21, 2027, for 2 adults. I haven’t searched for available hotels yet.")));
+  assert.ok(re.test(gpt("It’s a Mediterranean-style grilled fish recipe; the listed ingredients don’t include olives.")));
   assert.ok(!re.test(gpt("The results are shown below: Hollywood Boulders, 4.7 stars.")));
   assert.ok(!re.test(gpt("Guardians of the Galaxy Vol. 3 premiered on April 22, 2023; wide release May 5, 2023.")));
   // One push back, and a firmer second only when the model answered again without taking a step.
@@ -403,4 +404,39 @@ test("a malformed or empty model reply is asked again once before the run gives 
   assert.ok(bg.includes("async function decideWithBridge(opts) {"));
   assert.ok(bg.includes("/invalid decision JSON|gave no reply/i.test("));
   assert.ok(bg.includes("return decideWithBridgeOnce(opts);"));
+});
+
+test("loop breaker: a step that failed twice or a third identical find is skipped; scrolls and successful repeats are not; five read-only steps on a page get one note", () => {
+  const bg = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
+  const pick = (name) => bg.match(new RegExp(`function ${name}\\([^)]*\\) \\{[\\s\\S]*?\\n\\}`))[0];
+  const api = new Function(`${pick("loopKey")}\n${pick("loopGuard")}\n${pick("recordTried")}\n${pick("noteStall")}\nreturn { loopGuard, recordTried, noteStall };`)();
+  const run = {};
+  const obs = { url: "https://www.booking.com/?x=1", elements: [{ id: "e39", ref: "@e39", label: "Increase Adults (now 2)" }] };
+  const click = { tool: "page.click", args: { elementId: "@e39" } };
+  api.recordTried(run, click, obs, { ok: true, verdict: "confirmed" });
+  api.recordTried(run, click, obs, { ok: true, verdict: "confirmed" });
+  assert.equal(api.loopGuard(run, click, obs), null, "a + pressed again is fine");
+  const bad = { tool: "page.click", args: { elementId: "@e7" } };
+  api.recordTried(run, bad, obs, { ok: false, error: "not clickable" });
+  assert.equal(api.loopGuard(run, bad, obs), null);
+  api.recordTried(run, bad, obs, { ok: false, error: "not clickable" });
+  assert.equal(api.loopGuard(run, bad, obs).verdict, "skipped_repeat");
+  const find = { tool: "page.find", args: { query: "sentiment" } };
+  api.recordTried(run, find, obs, { ok: true, verdict: "not found" });
+  api.recordTried(run, find, obs, { ok: true, verdict: "not found" });
+  assert.equal(api.loopGuard(run, find, obs).verdict, "skipped_repeat");
+  const scroll = { tool: "page.scroll", args: { dy: 600 } };
+  for (let i = 0; i < 4; i++) api.recordTried(run, scroll, obs, { ok: false });
+  assert.equal(api.loopGuard(run, scroll, obs), null);
+  const history = [];
+  for (let s = 1; s <= 6; s++) api.noteStall(run, history, s, { url: "https://hf.co/docs/x" }, ["page.find"]);
+  assert.equal(history.filter((h) => h.tool === "agate.note").length, 1);
+  assert.ok(bg.includes("result = loopGuard(run, action, obs);") && bg.includes("noteStall(run, history, step, obs, stepTools);"));
+});
+
+test("an icon-only stepper button is named from its row (Booking's guest counts)", () => {
+  const content = readFileSync(new URL("../extension/content.js", import.meta.url), "utf8");
+  assert.ok(content.includes("function iconButtonName(el) {"));
+  assert.ok(content.includes("lbl = iconButtonName(el);"));
+  assert.ok(content.includes('return `${kind}${ctx ? ` ${ctx}` : ""}${value ? ` (now ${value})` : ""}`.trim();'));
 });

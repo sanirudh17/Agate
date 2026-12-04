@@ -563,6 +563,44 @@
     return out.join(" | ").slice(0, maxLen);
   }
 
+  // A name for a button that has none: its icon's title or a plus/minus/close hint in its class or
+  // test id, and for a stepper (two unnamed buttons around a number) "Decrease"/"Increase" with the
+  // row's label and current value: "Increase Adults (now 2)".
+  function iconButtonName(el) {
+    const tag = el.tagName?.toLowerCase();
+    if (tag !== "button" && el.getAttribute?.("role") !== "button") return "";
+    const svgTitle = clean(el.querySelector?.("svg title")?.textContent || "");
+    const cls = typeof el.className === "string" ? el.className : el.className?.baseVal || "";
+    const hint = `${cls} ${el.getAttribute("data-testid") || ""} ${el.getAttribute("data-action") || ""} ${el.getAttribute("name") || ""} ${svgTitle}`.toLowerCase();
+    let kind = /\b(?:plus|increase|increment)\b|-plus|plus-|increase/.test(hint) ? "Increase" : /\b(?:minus|decrease|decrement|subtract)\b|-minus|minus-|decrease/.test(hint) ? "Decrease" : "";
+    const unnamed = (b) => !clean(b.innerText || "") && !b.getAttribute("aria-label") && !b.getAttribute("title") && !b.getAttribute("aria-labelledby");
+    // The stepper row: the nearest ancestor holding exactly two buttons, both unnamed, around a single
+    // number and little else ("2"). Carousels, pagers and toolbars do not qualify.
+    let row = el.parentElement;
+    for (let hops = 0; row && hops < 3; hops++, row = row.parentElement) {
+      const btns = row.querySelectorAll("button, [role='button']");
+      if (btns.length > 2) {
+        row = null;
+        break;
+      }
+      const t = clean(row.innerText || "");
+      if (btns.length === 2 && [...btns].every(unnamed) && t.length <= 12 && (t.match(/-?\d+/g) || []).length === 1) break;
+    }
+    if (row && row.querySelectorAll("button, [role='button']").length === 2) {
+      const btns = [...row.querySelectorAll("button, [role='button']")];
+      if (!kind) kind = btns[0] === el ? "Decrease" : "Increase";
+      const value = (clean(row.innerText).match(/-?\d+/) || [""])[0];
+      // The row's label: text of the stepper's surroundings without its number ("Adults").
+      let ctx = "";
+      for (let a = row, hops = 0; a && hops < 3 && !ctx; a = a.parentElement, hops++) {
+        ctx = clean(a.innerText || "").replace(/-?\d+/g, " ").replace(/[+−–-]/g, " ").replace(/\s+/g, " ").trim().slice(0, 40);
+      }
+      return `${kind}${ctx ? ` ${ctx}` : ""}${value ? ` (now ${value})` : ""}`.trim();
+    }
+    // Not a stepper: only the icon's own title names it.
+    return svgTitle.length >= 2 ? svgTitle.slice(0, 60) : "";
+  }
+
   // Dates drawn inside a shadow root (GitHub's <relative-time>): innerText skips them, so a release
   // page reads "released this v45.6.1" with no date. Each one with the text just before it.
   function shadowDates(maxLen = 420) {
@@ -860,10 +898,14 @@
 
       const isTextControl = (tag === "input" && !isBtnInput) || tag === "textarea" || tag === "select" || el.isContentEditable;
       const text = isTextControl ? "" : rawBtnText;
-      const lbl = labelFor(el) || (isFileInput ? "Attach file" : "");
+      let lbl = labelFor(el) || (isFileInput ? "Attach file" : "");
       const ph = clean(el.getAttribute("placeholder")) || null;
-      // Drop empty non-input wrappers that carry zero semantic text/label
-      if (!isField && !text && !lbl && !ph && !el.getAttribute("title")) continue;
+      // An icon-only button (Booking's guest steppers: an SVG "+" with no text or label) is named from
+      // its context, or the model could never change the number of adults or rooms.
+      if (!isField && !text && !lbl && !ph && !el.getAttribute("title")) {
+        lbl = iconButtonName(el);
+        if (!lbl) continue; // an empty wrapper with nothing to say
+      }
 
       idx += 1;
       const id = `e${idx}`;

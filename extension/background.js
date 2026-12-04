@@ -9,7 +9,7 @@
  */
 const DEFAULT_BRIDGE_URL = "http://127.0.0.1:49200";
 // A final answer that gives up on part of the task (see the agent loop's one-time push back).
-const ANSWER_GAP = /\b(?:does not|doesn't|did not|didn't|could not|couldn't|cannot|can't|unable to|no longer|not (?:yet )?(?:been )?(?:include|provide|list|mention|show|found|available|exist|retriev|visible|display|confirm|verif|load|select|appl|complet|sort)\w*|(?:isn't|aren't|wasn't|weren't|haven't|hasn't) (?:yet )?(?:been )?(?:shown|visible|display|listed|loaded|select|appl|complet|set|found|confirm|verif|available)\w*|found no|no results|still needs?|I (?:haven't|have not)|no [^.\n]{0,140}?(?:was|were) found|none (?:was |were )?found|not on (?:this|the) page)\b/i;
+const ANSWER_GAP = /\b(?:does not|doesn't|did not|didn't|could not|couldn't|cannot|can't|unable to|no longer|not (?:yet )?(?:been )?(?:include|provide|list|mention|show|found|available|exist|retriev|visible|display|confirm|verif|load|select|appl|complet|sort)\w*|(?:isn't|aren't|wasn't|weren't|haven't|hasn't) (?:yet )?(?:been )?(?:shown|visible|display|listed|loaded|select|appl|complet|set|found|confirm|verif|available)\w*|found no|no results|still needs?|I (?:haven't|have not)|(?:don't|do not) (?:include|list|show|mention|contain|have)\w*|no [^.\n]{0,140}?(?:was|were) found|none (?:was |were )?found|not on (?:this|the) page)\b/i;
 const DEFAULT_PROVIDER = "opencode";
 const DEFAULT_MODEL = "opencode/deepseek-v4.1-flash-free";
 const DEFAULT_EFFORT = "low";
@@ -2240,6 +2240,7 @@ async function runExtensionTask({
       }
 
       const plannedActions = decision.actions || [];
+      const stepTools = [];
       for (let ai = 0; ai < plannedActions.length; ai++) {
         const action = plannedActions[ai];
         await checkpoint();
@@ -2263,14 +2264,19 @@ async function runExtensionTask({
           result = { ok: true, verdict: "confirmed", url: obs?.url || action.args?.url, skippedDuplicate: true };
         } else {
           resolveLabelRef(action, obs);
-          try {
-            result = await executeBrowserAction(run, action, { transport, showVisuals });
-          } catch (err) {
-            // One action that throws (a frozen page, a tab closed underneath) is a failed step the model
-            // sees and works around, not the end of the run. A Stop still ends it.
-            if (err?.message === "__STOPPED__" || run.stopped) throw err;
-            result = { ok: false, verdict: "error", error: String(err?.message || err).slice(0, 220) };
+          result = loopGuard(run, action, obs);
+          if (!result) {
+            try {
+              result = await executeBrowserAction(run, action, { transport, showVisuals });
+            } catch (err) {
+              // One action that throws (a frozen page, a tab closed underneath) is a failed step the model
+              // sees and works around, not the end of the run. A Stop still ends it.
+              if (err?.message === "__STOPPED__" || run.stopped) throw err;
+              result = { ok: false, verdict: "error", error: String(err?.message || err).slice(0, 220) };
+            }
+            recordTried(run, action, obs, result);
           }
+          stepTools.push(action.tool);
           if (run.stopped) throw new Error("__STOPPED__");
           if (isNavTool && result?.ok) {
             lastNavigatedUrl = result.url || action.args?.url || "";
@@ -2362,6 +2368,7 @@ async function runExtensionTask({
           }
         }
       }
+      noteStall(run, history, step, obs, stepTools);
     }
 
     if (run.stopped) throw new Error("__STOPPED__");
@@ -2424,6 +2431,67 @@ function togglePause() {
     for (const r of waiters) r();
   }
   return { ok: true, active: true, paused: currentRun.paused };
+}
+
+// Loops. The same step tried again and again (Booking: one failing click five times; Hugging Face:
+// the same page.find) used up the run's time. A step that already failed twice, or a third identical
+// page.find, is not run again; the model is told to change approach. Scrolls, waits, key presses and
+// repeated successful clicks (a "+" pressed twice) are never blocked.
+function loopKey(action, obs) {
+  let page = "";
+  try {
+    const u = new URL(obs?.url || "");
+    page = u.origin + u.pathname;
+  } catch { /* no URL */ }
+  const a = action.args || {};
+  const ref = String(a.elementId || "");
+  const el = (obs?.elements || []).find((e) => e.ref === ref || e.id === ref || `@${e.id}` === ref);
+  const target = el ? String(el.label || el.text || ref).slice(0, 60) : ref;
+  return `${page}|${action.tool}|${target}|${a.text ?? a.query ?? a.value ?? a.url ?? ""}`.toLowerCase();
+}
+function loopGuard(run, action, obs) {
+  if (/^page\.(scroll|wait|press)$/.test(String(action.tool))) return null;
+  const seen = run.triedSteps?.get(loopKey(action, obs));
+  if (!seen) return null;
+  if (seen.failed >= 2 || (action.tool === "page.find" && seen.count >= 2)) {
+    return {
+      ok: false,
+      verdict: "skipped_repeat",
+      error: `Not run again: this exact step was already tried ${seen.count} times (last result: ${seen.last}). Change approach: a different control or field, another page or result, or a URL that carries the search.`,
+    };
+  }
+  return null;
+}
+function recordTried(run, action, obs, result) {
+  run.triedSteps = run.triedSteps || new Map();
+  const key = loopKey(action, obs);
+  const s = run.triedSteps.get(key) || { count: 0, failed: 0, last: "" };
+  s.count += 1;
+  if (!result?.ok) s.failed += 1;
+  s.last = String(result?.ok ? result.verdict || "confirmed" : result?.error || result?.verdict || "error").slice(0, 120);
+  run.triedSteps.set(key, s);
+}
+// Five steps in a row on one page that only searched, scrolled or read (Hugging Face: "find sentiment
+// example" over and over): one note per page to change approach.
+function noteStall(run, history, step, obs, stepTools) {
+  const url = String(obs?.url || "");
+  const readOnly = stepTools.length > 0 && stepTools.every((t) => /^page\.(find|scroll|read|wait|extract|copyAll)$/.test(String(t)));
+  if (readOnly && url === run.stallUrl) run.stallSteps = (run.stallSteps || 0) + 1;
+  else {
+    run.stallUrl = url;
+    run.stallSteps = readOnly ? 1 : 0;
+  }
+  run.stallNoted = run.stallNoted || new Set();
+  if (run.stallSteps >= 5 && !run.stallNoted.has(url)) {
+    run.stallNoted.add(url);
+    history.push({
+      step,
+      tool: "agate.note",
+      args: {},
+      verdict:
+        "Five steps on this page only searched and scrolled without finding it. Change approach: open a different page (the site's own search, the next result, a related page) or a URL that targets it; if this page cannot have it, answer with what you found.",
+    });
+  }
 }
 
 // Models sometimes name the element instead of giving its ref ("@Done", "Best Chocolate Chip
