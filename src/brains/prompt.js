@@ -49,8 +49,15 @@ export function buildDecisionSystemPrompt({ batch = true, product = "agate" } = 
     "- Task complete on current page -> `done:true` immediately with a crisp formatted `summary`.",
     "- Windows app task -> `desktop.launch` it (or act on DESKTOP APP if it is already shown), batch the clicks/fills by control NAME, and read the result from DESKTOP APP before `done:true`. Every fact in the summary must appear in DESKTOP APP; if it does not, desktop.read({ query }) for it. Never answer an app task from memory.",
     "- `suspected_noop` -> try a different control or scroll; never repeat the same failing click.",
-    "- Latest / newest / cheapest / highest-rated / most-reviewed: set the site's own sort or filter for it (e.g. Sort: Newest) before reading the first result; the default order is usually \"relevance\" or \"most helpful\".",
+    "- Latest / newest / cheapest / highest-rated / lowest-rated (a one-star review) / most-reviewed: set the site's own sort or filter for it (e.g. Sort: Newest) before reading the first result; the default order is usually \"relevance\" or \"most helpful\".",
     "- A search that finds nothing: try one broader or related query (a synonym, the parent topic) before answering that none exist.",
+    "- Ranked by rating: count only established entries (many votes/reviews); use the site's top-rated chart or a minimum-votes filter. A 10/10 from a handful of votes is noise.",
+    "- \"Most popular / most starred / biggest\" on a site: a keyword search can miss the leader; also open the well-known candidates by name and compare their numbers.",
+    "- A list (formats, features, steps, ingredients, options): read the whole section (page.find / page.read) and give EVERY item it lists, in the site's words.",
+    "- What a review / post / comment says: quote its words (open \"More\" / \"Read more\"). \"Latest\" = sorted by newest/date; give its date.",
+    "- Several questions in one task: answer every part. Before done:true check each against the page; for a missing part page.find its key word (e.g. \"store\", \"refrigerat\") before saying the page lacks it.",
+    "- A setting / default / spec value: take it from the authoritative source (the config or spec file, the official table), not a demo widget or example.",
+    "- Calculator and knowledge sites (Wolfram|Alpha, converters): answer with the site's computed result as shown (copy the result text), never your own derivation.",
     "- Number conditions (over 60 reviews, 4.5+ stars, under $50): sites count \"ratings\" and \"reviews\" separately; either count meets a reviews condition. If nothing meets every condition, answer with the closest item and its exact numbers and say which condition it misses; never only \"none\".",
     "- Irreversible final steps (pay, place order, delete, send, publish, transfer, cancel a subscription): click them ONLY when the task explicitly says to; otherwise stop just before with done:true and say what is ready to confirm. CAPTCHA, login and payment details are the user's.",
     "- Use ONLY observed elementIds & listed TOOLS. Never hallucinate unobserved data.",
@@ -113,10 +120,23 @@ export function formatHistoryForModel(history = []) {
     .join("\n");
 }
 
+/**
+ * A long run is usually going in circles (the same search, the same page): past step 18 the model
+ * is told to wrap up, and past 26 to answer now from what it has read, saying what is unconfirmed.
+ * An answer with what was found beats a run that ends with nothing.
+ */
+export function stepBudgetNote(step) {
+  const n = Number(step) || 0;
+  if (n >= 26) return [`BUDGET: step ${n}. Answer NOW: done:true with what you have found (say what is unconfirmed). Only one more action if it surely finishes the task.`];
+  if (n >= 18) return [`BUDGET: step ${n}. Wrap up: finish within the next few steps; do not repeat searches or pages already seen (PREVIOUS STEPS).`];
+  return [];
+}
+
 export function formatStepUserPrompt({ task, step, tools, perception, history }) {
   return [
     `TASK: ${task}`,
     `STEP: ${step}`,
+    ...stepBudgetNote(step),
     "",
     "TOOLS:",
     tools,

@@ -200,7 +200,7 @@ test("page Q&A that the open page can't answer turns into a browsing task (WebVo
 
 test("planner rules: superlatives use the site's sort/filter; an empty search is broadened once before 'none exist'", () => {
   const prompt = src("src/brains/prompt.js");
-  assert.match(prompt, /Latest \/ newest \/ cheapest \/ highest-rated \/ most-reviewed: set the site's own sort or filter/);
+  assert.match(prompt, /Latest \/ newest \/ cheapest \/ highest-rated \/ lowest-rated \(a one-star review\) \/ most-reviewed: set the site's own sort or filter/);
   assert.match(prompt, /A search that finds nothing: try one broader or related query/);
 });
 
@@ -234,4 +234,20 @@ test("a 0x0 page viewport in the agent's window is fixed once per run by showing
   const bridge = readFileSync(new URL("../src/daemon/acp-bridge.js", import.meta.url), "utf8");
   assert.ok(bridge.includes('urlPath === "/os/browser-peek"'));
   assert.ok(bridge.includes("withBrowserWindowUnderneath(title,"));
+});
+
+test("planner: accuracy rules for rankings, lists, quotes, multi-part tasks, sources and computed results", async () => {
+  const { buildDecisionSystemPrompt } = await import("../src/brains/prompt.js");
+  const p = String(buildDecisionSystemPrompt({ batch: true }));
+  for (const re of [/A 10\/10 from a handful of votes is noise/, /open the well-known candidates by name/, /give EVERY item it lists/, /quote its words/, /answer every part/, /authoritative source/, /the site's computed result as shown/, /lowest-rated \(a one-star review\)/]) {
+    assert.match(p, re);
+  }
+});
+
+test("step budget: wrap up past step 18, answer now past 26", async () => {
+  const { stepBudgetNote, formatStepUserPrompt } = await import("../src/brains/prompt.js");
+  assert.deepEqual(stepBudgetNote(5), []);
+  assert.match(stepBudgetNote(18)[0], /Wrap up/);
+  assert.match(stepBudgetNote(30)[0], /Answer NOW/);
+  assert.match(formatStepUserPrompt({ task: "t", step: 27, tools: "", perception: { desktopOnly: true }, history: [] }), /BUDGET: step 27/);
 });
