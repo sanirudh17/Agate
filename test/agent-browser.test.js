@@ -383,3 +383,10 @@ test("an element named by its label instead of its ref is resolved when exactly 
   assert.equal(run("640,300"), "640,300");
   assert.ok(bg.includes("resolveLabelRef(action, obs);"));
 });
+
+test("every message to a tab that lost Agate's page script re-injects it once and is sent again", () => {
+  const bg = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
+  assert.ok(bg.includes("async function sendTabMessage(tabId, message, timeoutMs = 8000) {"));
+  assert.ok(bg.includes('if (message?.type === "UA_PING" || !/Receiving end does not exist|Could not establish connection/i.test(err?.message || "")) throw err;'));
+  assert.ok(bg.includes("return sendTabMessageOnce(tabId, message, timeoutMs);"));
+});

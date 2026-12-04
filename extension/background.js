@@ -14,7 +14,22 @@ const DEFAULT_PROVIDER = "opencode";
 const DEFAULT_MODEL = "opencode/deepseek-v4.1-flash-free";
 const DEFAULT_EFFORT = "low";
 
-function sendTabMessage(tabId, message, timeoutMs = 8000) {
+// A tab without Agate's page script (opened before the extension was reloaded, or a document that
+// replaced it) gets it injected once and the message sent again, for every message, not only actions:
+// otherwise a run that switched to such a tab saw a blank page and then failed with "Receiving end
+// does not exist".
+async function sendTabMessage(tabId, message, timeoutMs = 8000) {
+  try {
+    return await sendTabMessageOnce(tabId, message, timeoutMs);
+  } catch (err) {
+    if (message?.type === "UA_PING" || !/Receiving end does not exist|Could not establish connection/i.test(err?.message || "")) throw err;
+    const ready = await ensureContentScript(tabId).catch(() => ({ restricted: true }));
+    if (ready.restricted || ready.blocked) throw err;
+    return sendTabMessageOnce(tabId, message, timeoutMs);
+  }
+}
+
+function sendTabMessageOnce(tabId, message, timeoutMs = 8000) {
   // The deadline travels with the message: if the page is frozen (native dialog, hung script) the
   // message must expire instead of running late after we already reported failure.
   if (message && typeof message === "object" && !message.deadline) message = { ...message, deadline: Date.now() + timeoutMs };
