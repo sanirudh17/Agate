@@ -226,3 +226,12 @@ test("planner: number conditions count ratings as reviews and answer with the cl
   assert.match(prompt, /sites count "ratings" and "reviews" separately/);
   assert.match(prompt, /never only "none"/);
 });
+
+test("a 0x0 page viewport in the agent's window is fixed once per run by showing it underneath", () => {
+  const bg = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
+  assert.ok(bg.includes("if (vp && (vp.width < 120 || vp.height < 120) && !run.viewportPeeked && !run.stopped) {"));
+  assert.ok(bg.includes("/os/browser-peek`"));
+  const bridge = readFileSync(new URL("../src/daemon/acp-bridge.js", import.meta.url), "utf8");
+  assert.ok(bridge.includes('urlPath === "/os/browser-peek"'));
+  assert.ok(bridge.includes("withBrowserWindowUnderneath(title,"));
+});

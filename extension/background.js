@@ -1911,6 +1911,24 @@ async function runExtensionTask({
           obs = await restrictedObservation(run.tabId);
         }
       }
+      // Agate's window, only ever minimized, gives the page a 0x0 viewport: the site lays out nothing
+      // below the fold (Apple's configurator showed only its logo). Once per run, have the bridge
+      // show the window underneath the user's apps so the page takes a real size, then look again.
+      const vp = obs?.viewport;
+      if (vp && (vp.width < 120 || vp.height < 120) && !run.viewportPeeked && !run.stopped) {
+        run.viewportPeeked = true;
+        const tab = await chrome.tabs.get(run.tabId).catch(() => null);
+        if (tab?.title) {
+          await fetch(`${String(bridgeUrl).replace(/\/+$/, "")}/os/browser-peek`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ windowTitle: tab.title, ms: 900 }),
+            signal: combineSignal(run.abortController.signal, 8000),
+          }).catch(() => null);
+          const again = await sendTabMessage(run.tabId, { type: "UA_OBSERVE" }, 7000).catch(() => null);
+          if (again?.observation) obs = again.observation;
+        }
+      }
       // On non-HTML/canvas/PDF pages with 0 elements, enrich with screenshot + silent Windows UIA.
       // Skip slow UIA on blank/newtab pages (edge://newtab, chrome://newtab, about:blank) so the
       // model navigates immediately instead of reasoning over 55 browser toolbar buttons!

@@ -12,6 +12,7 @@ import { extractYouTubeVideoId, fetchYouTubeTranscript, findYouTubeUrlInText } f
 import { PersistentPowerShellWorker, prewarmDesktopWorker } from "../os/computer-use.js";
 import { DESKTOP_TOOLS_DOC, desktopStopState, observeDesktop, requestSharedStop, runDesktopActions } from "../os/panel-desktop.js";
 import { dismissNativeBrowserDialog } from "../os/browser-dialog.js";
+import { withBrowserWindowUnderneath } from "../os/window-peek.js";
 import { recalledRelayBrowser, rememberRelayBrowser } from "../core/agate-browser.js";
 import { discoverProviders, getProviderSpec } from "./provider-registry.js";
 
@@ -1269,6 +1270,17 @@ export async function startAcpBridge({
           sendJson(req, res, 200, out);
           return;
         }
+      }
+
+      // Agate's agent window, minimized since it was made, gives its pages a 0x0 viewport (sites then
+      // lay out nothing below the fold, or a phone layout). Show it once underneath the user's apps,
+      // never activated, long enough for the page to take a real size; it stays that size after.
+      if (req.method === "POST" && urlPath === "/os/browser-peek") {
+        const title = String(body.windowTitle || "").trim();
+        const ms = Math.max(200, Math.min(2500, Number(body.ms) || 900));
+        const done = await withBrowserWindowUnderneath(title, () => new Promise((r) => setTimeout(() => r(true), ms))).catch(() => null);
+        sendJson(req, res, 200, { ok: Boolean(done) });
+        return;
       }
 
       if (req.method === "POST" && urlPath === "/os/browser-observe") {
