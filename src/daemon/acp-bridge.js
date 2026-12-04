@@ -380,6 +380,9 @@ export async function startAcpBridge({
   brainFactory = null,
   providersFactory = null,
   warmOnStart = true,
+  // A model process (opencode acp with its MCP server: 100-300 MB) unused this long is closed and
+  // started again on the next request (a few seconds). /decide and /qa keep no chat state in it.
+  brainIdleMs = Number(process.env.AGATE_BRAIN_IDLE_MS) || 15 * 60 * 1000,
   logger = console,
 } = {}) {
   let activeProvider = provider;
@@ -571,8 +574,28 @@ export async function startAcpBridge({
     });
   };
 
+  // Idle brains give their memory back. One per provider used would otherwise stay for the bridge's
+  // whole life (switching between OpenCode, Gemini and others kept each one running).
+  const brainUsedAt = new Map();
+  const closeBrain = (b) => Promise.resolve().then(() => b?.close?.()).catch(() => {});
+  function reapIdleBrains(now = Date.now()) {
+    if (busy) return 0;
+    let closed = 0;
+    for (const [id, b] of brainPool) {
+      if (now - (brainUsedAt.get(id) ?? 0) < brainIdleMs) continue;
+      brainPool.delete(id);
+      brainUsedAt.delete(id);
+      closeBrain(b);
+      closed += 1;
+    }
+    return closed;
+  }
+  const brainSweep = setInterval(reapIdleBrains, Math.max(1000, Math.min(60000, brainIdleMs)));
+  brainSweep.unref?.();
+
   async function ensureBrain(requestedProvider, requestedModel, requestedEffort) {
     const nextProvider = requestedProvider || activeProvider;
+    brainUsedAt.set(nextProvider, Date.now());
     const info = findProviderInfo(nextProvider);
     const nextModel = requestedModel || (nextProvider === activeProvider ? activeModel : info.defaultModel);
     const nextEffort = requestedEffort || activeEffort;
@@ -1464,6 +1487,7 @@ export async function startAcpBridge({
         pending.reject(new Error("Agate bridge shutting down"));
         relayPending.delete(id);
       }
+      clearInterval(brainSweep);
       await new Promise((resolve) => server.close(() => resolve()));
       osWorker?.close?.();
       panelOsWorker?.close?.();

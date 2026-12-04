@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { killTree } from "../core/kill-tree.js";
 import { mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -41,8 +42,19 @@ export function lastAgentMessage(transcript) {
   return "";
 }
 
-function runCliTurn({ command, args, stdinText, cwd, timeoutMs = 120000 }) {
-  return new Promise((resolve, reject) => {
+// `turns`: the brain's set of running turns; Stop (cancelTurn) ends each one's process tree at once
+// instead of letting it run on (spending quota, holding the bridge's queue) for up to two minutes.
+function runCliTurn({ command, args, stdinText, cwd, timeoutMs = 120000, turns = null }) {
+  return new Promise((resolveTurn, rejectTurn) => {
+    let cancel = null;
+    const resolve = (v) => {
+      turns?.delete(cancel);
+      resolveTurn(v);
+    };
+    const reject = (e) => {
+      turns?.delete(cancel);
+      rejectTurn(e);
+    };
     const isWindows = process.platform === "win32";
     const quote = (v) => `"${String(v).replace(/"/g, '\\"')}"`;
     const child = isWindows
@@ -61,9 +73,17 @@ function runCliTurn({ command, args, stdinText, cwd, timeoutMs = 120000 }) {
     const timer = setTimeout(() => {
       if (finished) return;
       finished = true;
-      try { child.kill(); } catch {}
+      killTree(child);
       reject(new BrainError(`${command} timed out after ${timeoutMs}ms`));
     }, timeoutMs);
+    cancel = () => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      killTree(child);
+      reject(new BrainError(`${command} turn cancelled by user`));
+    };
+    turns?.add(cancel);
 
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (d) => { stdout += d; });
@@ -172,6 +192,9 @@ export function buildCliArgs(providerId, model, effort, cwd) {
  */
 export class CliAgentBrain {
   name = "cli-agent";
+  #turns = new Set();
+  // Bumped by Stop: a retry or repair turn of a decision that was stopped never starts.
+  #generation = 0;
 
   constructor({
     providerId,
@@ -226,7 +249,12 @@ export class CliAgentBrain {
     const prompt = `${buildDecisionSystemPrompt({ batch: this.batch, product: this.product })}\n\n${stepText}${note}`;
     const args = buildCliArgs(this.providerId, this.model, this.effort, this.cwd);
 
-    const turn = () => runCliTurn({ command: this.command, args, stdinText: prompt, cwd: this.cwd, timeoutMs: this.timeoutMs });
+    const gen = this.#generation;
+    const run = (stdinText) => {
+      if (gen !== this.#generation) return Promise.reject(new BrainError(`${this.command} turn cancelled by user`));
+      return runCliTurn({ command: this.command, args, stdinText, cwd: this.cwd, timeoutMs: this.timeoutMs, turns: this.#turns });
+    };
+    const turn = () => run(prompt);
     // A turn with no reply at all is usually a dropped stream: one more try before the run fails.
     const first = await turn().catch(async (err) => {
       if (!/gave no reply/.test(String(err?.message))) throw err;
@@ -236,14 +264,7 @@ export class CliAgentBrain {
 
     return resolveDecisionWithRepair(
       first,
-      (repairPrompt) =>
-        runCliTurn({
-          command: this.command,
-          args,
-          stdinText: `${prompt}\n\nPrevious reply:\n${first.text.slice(0, 1200)}\n\n${repairPrompt}`,
-          cwd: this.cwd,
-          timeoutMs: this.timeoutMs,
-        }),
+      (repairPrompt) => run(`${prompt}\n\nPrevious reply:\n${first.text.slice(0, 1200)}\n\n${repairPrompt}`),
       `${this.providerId} CLI (${this.model || "default"})`,
     );
   }
@@ -269,9 +290,18 @@ export class CliAgentBrain {
       stdinText: prompt,
       cwd: this.cwd,
       timeoutMs: this.timeoutMs,
+      turns: this.#turns,
     });
     return out.text || "(the model returned no text)";
   }
 
-  async close() {}
+  // Stop: end every running turn's process tree now.
+  cancelTurn() {
+    this.#generation += 1;
+    for (const cancel of [...this.#turns]) cancel();
+  }
+
+  async close() {
+    this.cancelTurn();
+  }
 }

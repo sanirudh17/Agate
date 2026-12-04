@@ -334,3 +334,39 @@ test("ACP bridge automatically rejects false 'browser tools not exposed' refusal
     await bridge.close();
   }
 });
+
+test("an idle brain process is closed after brainIdleMs and started again on the next request", async () => {
+  let made = 0;
+  let closed = 0;
+  const brainFactory = () => {
+    made += 1;
+    return {
+      model: "opencode/beam-free",
+      effort: "low",
+      async start() {},
+      async decide() { return { thought: "ok", done: true, summary: "fine" }; },
+      async close() { closed += 1; },
+    };
+  };
+  const bridge = await startAcpBridge({
+    port: 0,
+    warmOnStart: true,
+    brainIdleMs: 300,
+    brainFactory,
+    providersFactory: async () => [{ id: "opencode", name: "OpenCode", protocol: "acp", installed: true, defaultModel: "opencode/beam-free", models: [] }],
+  });
+  try {
+    assert.equal(made, 1);
+    await new Promise((r) => setTimeout(r, 1600));
+    assert.equal(closed, 1, "the idle brain was closed");
+    const res = await fetch(`${bridge.url}/decide`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ task: "t", observation: { url: "https://a.test", elements: [] }, step: 1, reflex: false }),
+    });
+    assert.equal(res.status, 200);
+    assert.equal(made, 2, "a new brain was started for the request");
+  } finally {
+    await bridge.close();
+  }
+});

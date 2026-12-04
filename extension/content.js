@@ -118,11 +118,15 @@
         clearTimeout(timer);
         resolve({ matched, waitedMs: Math.round(performance.now() - t0) });
       };
+      // matches() reads the page's text (a full layout). A busy page mutates hundreds of times a
+      // second, so a mutation checks at most every 100 ms; the 120 ms poll catches the rest.
+      let lastCheck = 0;
       const check = () => {
+        lastCheck = performance.now();
         if (matches()) finish(true);
       };
       const observer = new MutationObserver(() => {
-        if (queued) return;
+        if (queued || performance.now() - lastCheck < 100) return;
         queued = true;
         queueMicrotask(() => {
           queued = false;
@@ -579,7 +583,9 @@
     let row = el.parentElement;
     for (let hops = 0; row && hops < 3; hops++, row = row.parentElement) {
       const btns = row.querySelectorAll("button, [role='button']");
-      if (btns.length > 2) {
+      // A stepper row holds a number and little else; anything with more text (checked without a
+      // layout) is not one, and its ancestors only hold more.
+      if (btns.length > 2 || (row.textContent || "").length > 200) {
         row = null;
         break;
       }
@@ -2820,12 +2826,31 @@
         settled = true;
         clearTimeout(maxTimer);
         clearTimeout(quietTimer);
+        clearTimeout(checkTimer);
         observer.disconnect();
         sendResponse({ ok: true, matched, waitedMs: Math.round(performance.now() - t0), observation: observePage() });
       };
+      // A text check reads the whole page (a layout): at most one every 100 ms on a busy page, and
+      // always one after the last change so a match is never missed.
+      let lastCheck = 0;
+      let checkTimer = null;
+      const checkSoon = () => {
+        const wait = 100 - (performance.now() - lastCheck);
+        if (wait <= 0) {
+          lastCheck = performance.now();
+          if (matchesNow()) finish(true);
+        } else if (!checkTimer) {
+          checkTimer = setTimeout(() => {
+            checkTimer = null;
+            if (settled) return;
+            lastCheck = performance.now();
+            if (matchesNow()) finish(true);
+          }, wait);
+        }
+      };
       const observer = new MutationObserver(() => {
         if (wantText || wantSelector) {
-          if (matchesNow()) finish(true);
+          checkSoon();
         } else {
           clearTimeout(quietTimer);
           quietTimer = setTimeout(() => finish(true), quietMs);

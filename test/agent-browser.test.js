@@ -440,3 +440,16 @@ test("an icon-only stepper button is named from its row (Booking's guest counts)
   assert.ok(content.includes("lbl = iconButtonName(el);"));
   assert.ok(content.includes('return `${kind}${ctx ? ` ${ctx}` : ""}${value ? ` (now ${value})` : ""}`.trim();'));
 });
+
+test("an answer that says the item lacks what the task excludes is not a give-up; a real give-up still is", () => {
+  const bg = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
+  const gap = bg.match(/^const ANSWER_GAP = .*;$/m)[0];
+  const fn = bg.match(/function answerGivesUp\([^)]*\) \{[\s\S]*?\n\}/)[0];
+  const answerGivesUp = new Function(`${gap}\n${fn}\nreturn answerGivesUp;`)();
+  assert.equal(answerGivesUp("Easy Banana Bread: 4.7 stars, 1,200 reviews; it doesn’t contain nuts.", "Find a banana bread recipe without nuts"), false);
+  assert.equal(answerGivesUp("This salad does not include meat.", "a vegetarian salad that does not include meat"), false);
+  assert.equal(answerGivesUp("I couldn’t find a nut-free option with 4 stars.", "Find a nut-free banana bread"), true);
+  assert.equal(answerGivesUp("The listed ingredients don’t include olives.", "Find a Mediterranean recipe with olives"), true);
+  assert.equal(answerGivesUp("Reviewers wrote \"it does not work\" but the top pick is X.", "best mouse"), false);
+  assert.ok(bg.includes("answerGivesUp(decision.summary, task) &&"));
+});

@@ -2207,7 +2207,7 @@ async function runExtensionTask({
         step < 22 &&
         // Quoted text (a review, a post) is the site's words, not the answer giving up.
         // Curly apostrophes ("couldn’t", as GPT models write it) count as straight ones.
-        ANSWER_GAP.test(String(decision.summary || "").replace(/[’‘]/g, "'").replace(/"[^"]*"|“[^”]*”|^\s*>.*$/gm, "")) &&
+        answerGivesUp(decision.summary, task) &&
         !/captcha|verification|sign.?in|log.?in|password|payment/i.test(String(decision.summary || ""))
       ) {
         run.gapChecks = gapChecks + 1;
@@ -2431,6 +2431,17 @@ function togglePause() {
     for (const r of waiters) r();
   }
   return { ok: true, active: true, paused: currentRun.paused };
+}
+
+// Whether an answer gives up on part of the task. Quoted text (a review, a post) is the site's words,
+// and curly apostrophes count as straight ones. When the task asks for something to be absent ("a
+// recipe without nuts", "nut-free", "excluding fees"), "it doesn't contain nuts" is the answer, not a gap.
+function answerGivesUp(summary, task = "") {
+  let s = String(summary || "").replace(/[’‘]/g, "'").replace(/"[^"]*"|“[^”]*”|^\s*>.*$/gm, "");
+  if (/\b(?:without|exclud\w*|free of|\w+-free|avoid\w*|(?:does|do|did)(?: not|n't) (?:include|contain|have|use))\b|\bno [a-z]/i.test(String(task).replace(/[’‘]/g, "'"))) {
+    s = s.replace(/\b(?:does not|doesn't|do not|don't|did not|didn't)\s+(?:include|contain|have|use|call for|need|require)\w*/gi, "");
+  }
+  return ANSWER_GAP.test(s);
 }
 
 // Loops. The same step tried again and again (Booking: one failing click five times; Hugging Face:

@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { killTree } from "../core/kill-tree.js";
 import { BrainError } from "../core/errors.js";
 import {
   QA_NEEDS_BROWSING_RULE,
@@ -103,11 +104,7 @@ export function spawnAcpTransport({
       } catch {
         /* ignore */
       }
-      try {
-        child.kill();
-      } catch {
-        /* ignore */
-      }
+      killTree(child);
     },
   };
 }
