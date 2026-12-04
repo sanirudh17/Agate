@@ -36,3 +36,16 @@ test("Antigravity gets its own config folder (no user MCP servers) where a hook 
   const bridge = readFileSync(new URL("../src/daemon/acp-bridge.js", import.meta.url), "utf8");
   assert.match(bridge, /sandboxAgentArgs\(providerId, brainCwd\)/);
 });
+
+test("codex brain: no user config (MCP servers, plugins, hooks) and its own PC/web tools off", async () => {
+  const { buildCliArgs, CODEX_BRAIN_FEATURES_OFF } = await import("../src/brains/cli-agent.js");
+  const args = buildCliArgs("codex", "gpt-6-luna", "low", "SANDBOX");
+  assert.ok(args.includes("--ignore-user-config"));
+  assert.equal(args[args.indexOf("-s") + 1], "read-only");
+  for (const f of ["computer_use", "browser_use", "shell_tool", "apps", "plugins", "hooks", "code_mode_host"]) {
+    assert.ok(CODEX_BRAIN_FEATURES_OFF.includes(f), f);
+    assert.ok(args.includes(`features.${f}=false`), f);
+  }
+  assert.ok(args.includes('web_search="disabled"'));
+  assert.equal(args[args.indexOf("-C") + 1], "SANDBOX");
+});

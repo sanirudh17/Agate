@@ -77,7 +77,16 @@ function runCliTurn({ command, args, stdinText, cwd, timeoutMs = 120000 }) {
   });
 }
 
-function buildCliArgs(providerId, model, effort, cwd) {
+// Codex features that act on the PC, the web or other agents (codex 0.173 `codex features list`).
+export const CODEX_BRAIN_FEATURES_OFF = [
+  "apps", "browser_use", "browser_use_external", "browser_use_full_cdp_access", "computer_use",
+  "hooks", "plugins", "remote_plugin", "plugin_sharing", "shell_tool", "unified_exec", "multi_agent",
+  "memories", "image_generation", "skill_search", "skill_mcp_dependency_install", "in_app_browser",
+  "in_app_local_automation", "goals", "view_image", "worktrees", "tool_suggest",
+  "code_mode_host", "code_mode", "collaboration_modes", "sleep_tool", "steer", "incremental_tools",
+];
+
+export function buildCliArgs(providerId, model, effort, cwd) {
   switch (providerId) {
     case "claude": {
       const args = ["-p", "--output-format", "text", "--tools", "", "--no-session-persistence"];
@@ -86,7 +95,12 @@ function buildCliArgs(providerId, model, effort, cwd) {
       return args;
     }
     case "codex": {
-      const args = ["exec", "--ephemeral", "--skip-git-repo-check", "-s", "read-only", "--ignore-rules"];
+      // Page text is in the prompt, so the model must have nothing to act with: no user config (its
+      // MCP servers such as open-computer-use, plugins, hooks), and Codex's own built-in tools off
+      // (computer use, browser, shell, apps, plugins, memories). Login still comes from CODEX_HOME.
+      const args = ["exec", "--ephemeral", "--skip-git-repo-check", "-s", "read-only", "--ignore-rules", "--ignore-user-config"];
+      for (const f of CODEX_BRAIN_FEATURES_OFF) args.push("-c", `features.${f}=false`);
+      args.push("-c", "web_search=\"disabled\"", "-c", "tools.web_search=false");
       if (cwd) args.push("-C", cwd);
       if (model) args.push("-m", model);
       if (effort) args.push("-c", `model_reasoning_effort=${effort}`);
