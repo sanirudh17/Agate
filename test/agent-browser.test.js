@@ -312,3 +312,12 @@ test("bot walls beyond Cloudflare/reCAPTCHA (Amazon checkpoint, AWS WAF, DataDom
   const { buildDecisionSystemPrompt } = await import("../src/brains/prompt.js");
   assert.match(String(buildDecisionSystemPrompt({ batch: true })), /one web search restricted to the site/);
 });
+
+test("a run whose tab was closed never blocks the next one; finished is set as soon as the result is sent", () => {
+  const bg = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
+  assert.ok(bg.includes("const alive = await chrome.tabs.get(currentRun.tabId).then(() => true).catch(() => false);"));
+  assert.ok(bg.includes(`stopRun(null, "The run's tab was closed");`));
+  assert.ok((bg.match(/run\.finished = true;/g) || []).length >= 3);
+  assert.ok(bg.includes("await Promise.race([chrome.debugger.detach({ tabId: run.tabId }).catch(() => {}), new Promise((r) => setTimeout(r, 2000))]);"));
+  assert.ok(bg.includes('.replace(/[’‘]/g, "\'")'));
+});

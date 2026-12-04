@@ -2166,7 +2166,8 @@ async function runExtensionTask({
         !run.desktop.only &&
         step < 22 &&
         // Quoted text (a review, a post) is the site's words, not the answer giving up.
-        ANSWER_GAP.test(String(decision.summary || "").replace(/"[^"]*"|“[^”]*”|^\s*>.*$/gm, "")) &&
+        // Curly apostrophes ("couldn’t", as GPT models write it) count as straight ones.
+        ANSWER_GAP.test(String(decision.summary || "").replace(/[’‘]/g, "'").replace(/"[^"]*"|“[^”]*”|^\s*>.*$/gm, "")) &&
         !/captcha|verification|sign.?in|log.?in|password|payment/i.test(String(decision.summary || ""))
       ) {
         run.gapChecked = true;
@@ -2184,7 +2185,8 @@ async function runExtensionTask({
         completedCleanly = true;
         const totalMs = Math.round(performance.now() - runStart);
         const doneTabId = run.tabId;
-        await chrome.tabs.sendMessage(doneTabId, { type: "UA_OVERLAY_STATE", state: "done", message: "Task complete" }).catch(() => {});
+        run.finished = true;
+        await sendTabMessage(doneTabId, { type: "UA_OVERLAY_STATE", state: "done", message: "Task complete" }, 1500).catch(() => {});
         // Service-Worker guaranteed cleanup after 600ms (even if the tab is backgrounded where renderer timers throttle!)
         setTimeout(() => {
           if (!currentRun || currentRun.tabId !== doneTabId) {
@@ -2299,10 +2301,11 @@ async function runExtensionTask({
     await chrome.tabs.sendMessage(run.tabId, { type: "UA_OVERLAY_STOP" }).catch(() => {});
     post({ type: "error", error: `Reached step limit (${maxSteps}).` });
   } catch (err) {
+    run.finished = true;
     const isStillOwner = !currentRun || currentRun === run;
     if (err.message === "__STOPPED__" || run.stopped) {
       if (isStillOwner) {
-        await chrome.tabs.sendMessage(run.tabId, { type: "UA_OVERLAY_STOP" }).catch(() => {});
+        await sendTabMessage(run.tabId, { type: "UA_OVERLAY_STOP" }, 1500).catch(() => {});
       }
       if (!run.stopEmitted) {
         run.stopEmitted = true;
@@ -2310,7 +2313,7 @@ async function runExtensionTask({
       }
     } else {
       if (isStillOwner) {
-        await chrome.tabs.sendMessage(run.tabId, { type: "UA_OVERLAY_STOP" }).catch(() => {});
+        await sendTabMessage(run.tabId, { type: "UA_OVERLAY_STOP" }, 1500).catch(() => {});
       }
       post({ type: "error", error: err.message });
     }
@@ -2324,8 +2327,9 @@ async function runExtensionTask({
       }
     }
     if (run.cdpAttached && isStillOwner) {
-      await chrome.debugger.detach({ tabId: run.tabId }).catch(() => {});
+      await Promise.race([chrome.debugger.detach({ tabId: run.tabId }).catch(() => {}), new Promise((r) => setTimeout(r, 2000))]);
     }
+    run.finished = true;
     if (currentRun === run) currentRun = null;
     // Only pre-warm a fresh ACP session if a newer run hasn't already taken over!
     if (isStillOwner) {
@@ -3199,7 +3203,12 @@ async function handleRelayCommand(command, args = {}) {
 
   // Runs the side panel's agent on one of Agate's own tabs and returns what the panel would show.
   if (command === "agent.run") {
-    if (currentRun && !currentRun.stopped && !currentRun.finished) return { ok: false, code: "BUSY", error: "A side-panel run is already in progress." };
+    if (currentRun && !currentRun.stopped && !currentRun.finished) {
+      // A run whose tab was closed (its caller gave up and closed it) can never finish: stop it.
+      const alive = await chrome.tabs.get(currentRun.tabId).then(() => true).catch(() => false);
+      if (alive) return { ok: false, code: "BUSY", error: "A side-panel run is already in progress." };
+      stopRun(null, "The run's tab was closed");
+    }
     if (!args.task || !tabId) return { ok: false, error: "agent.run needs task and tabId" };
     const events = [];
     const started = Date.now();

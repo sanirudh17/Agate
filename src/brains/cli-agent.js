@@ -87,7 +87,14 @@ function runCliTurn({ command, args, stdinText, cwd, timeoutMs = 120000 }) {
       }
       // Nothing on stdout (Codex ended its turn without a final message): its transcript is on stderr,
       // where a decision may still be found, and the error then says what happened.
-      resolve({ text: stdout.trim(), reasoning: stdout.trim() ? "" : lastAgentMessage(stderr) });
+      const reasoning = stdout.trim() ? "" : lastAgentMessage(stderr);
+      if (!stdout.trim() && !reasoning) {
+        // No reply at all: say what the CLI reported (a dropped stream, a rate limit) instead of "no text".
+        const said = stderr.split(/\r?\n/).filter((l) => /error|limit|disconnect|timed? ?out|unavailable|overloaded|429|5\d\d/i.test(l)).slice(-3).join(" | ");
+        reject(new BrainError(`${command} gave no reply${said ? `: ${said.slice(0, 300)}` : ""}`));
+        return;
+      }
+      resolve({ text: stdout.trim(), reasoning });
     });
 
     try {
@@ -210,12 +217,12 @@ export class CliAgentBrain {
     const prompt = `${buildDecisionSystemPrompt({ batch: this.batch, product: this.product })}\n\n${stepText}`;
     const args = buildCliArgs(this.providerId, this.model, this.effort, this.cwd);
 
-    const first = await runCliTurn({
-      command: this.command,
-      args,
-      stdinText: prompt,
-      cwd: this.cwd,
-      timeoutMs: this.timeoutMs,
+    const turn = () => runCliTurn({ command: this.command, args, stdinText: prompt, cwd: this.cwd, timeoutMs: this.timeoutMs });
+    // A turn with no reply at all is usually a dropped stream: one more try before the run fails.
+    const first = await turn().catch(async (err) => {
+      if (!/gave no reply/.test(String(err?.message))) throw err;
+      await new Promise((r) => setTimeout(r, 2000));
+      return turn();
     });
 
     return resolveDecisionWithRepair(

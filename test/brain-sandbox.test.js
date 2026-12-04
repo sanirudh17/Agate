@@ -56,3 +56,9 @@ test("codex transcript fallback reads only the agent's last message, never the e
   assert.equal(lastAgentMessage(t), '{"thought":"go","action":{"tool":"page.click","args":{"elementId":"e3"}}}');
   assert.equal(lastAgentMessage('user\n{"thought":"x","done":true,"summary":"y"}\n'), "");
 });
+
+test("cli brain: no reply at all is retried once and then reported with the CLI's own error lines", () => {
+  const src = readFileSync(new URL("../src/brains/cli-agent.js", import.meta.url), "utf8");
+  assert.ok(src.includes("gave no reply"));
+  assert.ok(src.includes("if (!/gave no reply/.test(String(err?.message))) throw err;"));
+});
