@@ -12,6 +12,8 @@
     '[role="button"]', '[role="link"]', '[role="checkbox"]', '[role="radio"]',
     '[role="tab"]', '[role="menuitem"]', '[role="option"]', '[role="textbox"]',
     '[role="combobox"]', '[role="switch"]', '[role="searchbox"]',
+    // Menus of choices (Google Maps' review sort: "Newest", "Lowest rating") and other ARIA widgets.
+    '[role="menuitemradio"]', '[role="menuitemcheckbox"]', '[role="treeitem"]', '[role="slider"]', '[role="spinbutton"]',
     '[contenteditable="true"]', '[tabindex]:not([tabindex="-1"])',
   ].join(",");
 
@@ -314,6 +316,10 @@
     return false;
   }
 
+  // Candidates are gathered from the whole page and only then pruned to what is on screen: a cap here
+  // of a few hundred in page order hid everything below a long menu (Allrecipes: its review Sort
+  // button, scrolled into view, never reached the agent). The observation keeps its own cap of 180.
+  const MAX_COLLECT = 3000;
   function collectDeepInteractiveNodes() {
     const found = [];
     const seen = new Set();
@@ -321,13 +327,13 @@
     const vh = window.innerHeight || 720;
 
     const visitRoot = (root, depth = 0) => {
-      if (!root || depth > 5 || found.length >= 200) return;
+      if (!root || depth > 5 || found.length >= MAX_COLLECT) return;
 
       // Pass 1: Semantic interactive elements (buttons, links, inputs, roles)
       let direct = [];
       try { direct = root.querySelectorAll(INTERACTIVE_SELECTOR); } catch { /* ignore */ }
       for (const el of direct) {
-        if (found.length >= 200) break;
+        if (found.length >= MAX_COLLECT) break;
         if (seen.has(el)) continue;
         if (el.id === "__ua_ext_overlay" || el.id === "__ua_ext_highlights") continue;
         if (el.closest?.("#__ua_ext_overlay") || el.closest?.("#__ua_ext_highlights")) continue;
@@ -344,7 +350,7 @@
       let all = [];
       try { all = root.querySelectorAll("*"); } catch { /* ignore */ }
       for (const el of all) {
-        if (found.length >= 200) break;
+        if (found.length >= MAX_COLLECT) break;
         if (el.id === "__ua_ext_overlay" || el.id === "__ua_ext_highlights") continue;
         if (el.shadowRoot) {
           visitRoot(el.shadowRoot, depth + 1);
@@ -390,12 +396,63 @@
 
   // Case-insensitive search of the page's text (open shadow roots included). Returns each match with
   // the text around it, and scrolls the first match's element into view.
+  // What a scroll moves. The window, when the page scrolls as a whole; otherwise the page's main
+  // scrolling panel (Google Maps' side panel, where reviews load as it scrolls; web apps with a fixed
+  // body). With an element: the nearest panel around it that scrolls.
+  function canScrollY(el) {
+    if (!el || el.scrollHeight <= el.clientHeight + 20) return false;
+    const oy = getComputedStyle(el).overflowY;
+    return oy === "auto" || oy === "scroll" || oy === "overlay";
+  }
+  function scrollTarget(fromEl, dy = 1) {
+    for (let e = fromEl; e && e !== document.body && e !== document.documentElement; e = e.parentElement) {
+      if (canScrollY(e)) return e;
+    }
+    const se = document.scrollingElement || document.documentElement;
+    // The window, if it can move that way by more than a sliver (Google Maps' window scrolls 4px; its
+    // reviews panel is what moves).
+    const room = dy < 0 ? window.scrollY : se.scrollHeight - (window.innerHeight || 0) - window.scrollY;
+    if (room > 40 && getComputedStyle(document.body).overflowY !== "hidden" && getComputedStyle(document.documentElement).overflowY !== "hidden") return null;
+    let best = null;
+    let bestArea = 0;
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 720;
+    for (const el of document.querySelectorAll("div, main, section, article, ul, ol")) {
+      if (el.clientHeight < 120 || el.scrollHeight <= el.clientHeight + 20) continue;
+      const r = el.getBoundingClientRect();
+      const w = Math.min(r.right, vw) - Math.max(r.left, 0);
+      const h = Math.min(r.bottom, vh) - Math.max(r.top, 0);
+      if (w <= 0 || h <= 0 || w * h <= bestArea || !canScrollY(el)) continue;
+      best = el;
+      bestArea = w * h;
+    }
+    return best;
+  }
+  // Scroll by dy (and dx) the window or panel; returns where it is now and whether it moved.
+  function scrollPageBy(dy, dx = 0, fromEl = null, smooth = false) {
+    const el = scrollTarget(fromEl, dy);
+    const before = el ? el.scrollTop : window.scrollY;
+    const opts = { left: dx, top: dy, behavior: smooth ? "smooth" : "instant" };
+    if (el) el.scrollBy(opts);
+    else window.scrollBy(opts);
+    return { el, before, now: () => (el ? el.scrollTop : window.scrollY) };
+  }
+
   function findOnPage(query, max = 5) {
     const q = query.toLowerCase();
-    const matches = [];
+    // A match in a closed menu or dialog (display:none, 0x0) can't be scrolled to: it is listed after
+    // the visible ones, marked hidden, and the page scrolls to the first match that shows.
+    const shown = (el) => {
+      try {
+        const r = el.getBoundingClientRect();
+        return r.width > 1 && r.height > 1;
+      } catch {
+        return false;
+      }
+    };
+    const found = [];
     let total = 0;
     let scanned = 0;
-    let firstNode = null;
     const roots = [document.body || document.documentElement];
     for (let i = 0; i < roots.length && i < 50; i++) {
       for (const el of roots[i].querySelectorAll("*")) if (el.shadowRoot) roots.push(el.shadowRoot);
@@ -422,19 +479,22 @@
         let at = lower.indexOf(q);
         while (at >= 0) {
           total += 1;
-          if (matches.length < max) {
+          if (found.length < 60) {
             const s = Math.max(0, at - 220);
-            matches.push(text.slice(s, at + q.length + 380));
-            if (!firstNode) firstNode = block;
+            found.push({ text: text.slice(s, at + q.length + 380), block });
           }
           at = lower.indexOf(q, at + q.length);
         }
       }
     }
-    if (firstNode) {
-      try { firstNode.scrollIntoView({ block: "center", behavior: "instant" }); } catch { /* detached */ }
+    for (const f of found) f.visible = shown(f.block);
+    const ordered = [...found.filter((f) => f.visible), ...found.filter((f) => !f.visible)].slice(0, max);
+    const matches = ordered.map((f) => (f.visible ? f.text : `(hidden: in a closed menu, tab or dialog) ${f.text}`));
+    const target = ordered.find((f) => f.visible)?.block;
+    if (target) {
+      try { target.scrollIntoView({ block: "center", behavior: "instant" }); } catch { /* detached */ }
     }
-    return { matches, total, scanned };
+    return { matches, total, scanned, scrolled: Boolean(target) };
   }
 
   // The page text a decision sees. At the top of the page: its first maxLen characters. Scrolled
@@ -447,9 +507,18 @@
     const budget = maxLen - (alts ? alts.length + 20 : 0);
     const withAlts = (s) => (alts ? `${s}\n[Image text: ${alts}]` : s);
     const top = extractDeepTextFromTop(budget);
-    const sy = window.scrollY || document.scrollingElement?.scrollTop || 0;
+    let sy = window.scrollY || document.scrollingElement?.scrollTop || 0;
+    let topEdge = 0;
+    if (sy < 200 && top.length >= budget) {
+      // A page that scrolls in a panel (Google Maps' side panel, web apps): its position is the view.
+      const panel = scrollTarget(null);
+      if (panel && panel.scrollTop >= 200) {
+        sy = panel.scrollTop;
+        topEdge = panel.getBoundingClientRect().top;
+      }
+    }
     if (sy < 200 || top.length < budget) return withAlts(top);
-    const here = textFromView(budget - 320);
+    const here = textFromView(budget - 320, topEdge);
     if (!here) return withAlts(top);
     return withAlts(`${top.slice(0, 250)}\n[… scrolled ${Math.round(sy)}px down; text from the current view:]\n${here}`.slice(0, budget));
   }
@@ -472,7 +541,7 @@
     return out.join(" | ").slice(0, maxLen);
   }
 
-  function textFromView(maxLen) {
+  function textFromView(maxLen, topEdge = 0) {
     const body = document.body;
     if (!body) return "";
     const out = [];
@@ -490,12 +559,33 @@
       if (!rendered.has(p)) rendered.set(p, p.getClientRects().length > 0 && getComputedStyle(p).visibility !== "hidden");
       return rendered.get(p);
     };
+    // A sticky or fixed header is always "in view": starting there would replay the page from its top
+    // (Allrecipes, scrolled to the reviews, read as its title and description again).
+    const pinned = new Map();
+    const isPinned = (el) => {
+      const chain = [];
+      let hit = false;
+      for (let e = el, i = 0; e && e !== body && i < 25; e = e.parentElement, i++) {
+        if (pinned.has(e)) {
+          hit = pinned.get(e);
+          break;
+        }
+        chain.push(e);
+        const pos = getComputedStyle(e).position;
+        if (pos === "fixed" || pos === "sticky") {
+          hit = true;
+          break;
+        }
+      }
+      for (const e of chain) pinned.set(e, hit);
+      return hit;
+    };
     for (let n = walker.nextNode(); n && total < maxLen; n = walker.nextNode()) {
       const p = n.parentElement;
       if (p.closest?.("#__ua_ext_overlay, #__ua_ext_highlights") || !isRendered(p)) continue;
       if (!started) {
-        // The first text at or below the top of the view.
-        if (p.getBoundingClientRect().bottom < 0) continue;
+        // The first text at or below the top of the view, in the page's own flow.
+        if (p.getBoundingClientRect().bottom < topEdge || isPinned(p)) continue;
         started = true;
       }
       const t = clean(n.nodeValue);
@@ -648,6 +738,7 @@
     const elements = [];
     const nodes = collectDeepInteractiveNodes();
     let idx = 0;
+    let offscreenFields = 0;
 
     const vw = window.innerWidth || 1280;
     const vh = window.innerHeight || 720;
@@ -691,6 +782,8 @@
       // Viewport pruning: skip off-screen non-form clutter (keeps multi-field forms, issue templates, checkboxes, file inputs & submit buttons!)
       const inViewport = r.bottom >= -120 && r.top <= vh + 120 && r.right >= -20 && r.left <= vw + 20;
       if (!inViewport && !isField && !degenerateViewport && !opts.includeOffscreen) continue;
+      // Off-screen form fields are kept (long forms), but not so many that they push out what is shown.
+      if (!inViewport && isField && !degenerateViewport && !opts.includeOffscreen && ++offscreenFields > 60) continue;
 
       const isTextControl = (tag === "input" && !isBtnInput) || tag === "textarea" || tag === "select" || el.isContentEditable;
       const text = isTextControl ? "" : rawBtnText;
@@ -1618,13 +1711,35 @@
       const query = String(args.text ?? args.query ?? "").trim();
       if (!query) return { ok: false, code: "BAD_ARGS", error: "page.find needs text" };
       if (pillLabel) pillLabel.textContent = `Finding "${query.slice(0, 30)}"`;
-      const found = findOnPage(query, Number(args.max) || 5);
+      let found = findOnPage(query, Number(args.max) || 5);
+      if (!found.matches.length && !document.hidden) {
+        // (A hidden tab neither renders nor loads on scroll, and its timers are throttled: no sweep.)
+        // Reviews, comments and "more" sections often load only when scrolled near (Allrecipes'
+        // reviews). Sweep down the page once so they load, then search again; restore the view if
+        // it is still not there.
+        const panel = scrollTarget(null);
+        const pos = () => (panel ? panel.scrollTop : window.scrollY);
+        const startY = pos();
+        const stepPx = Math.max(400, Math.round((panel ? panel.clientHeight : window.innerHeight || 700) * 1.5));
+        for (let i = 0; i < 14 && !found.matches.length; i++) {
+          const before = pos();
+          if (panel) panel.scrollTo({ top: before + stepPx, behavior: "instant" });
+          else window.scrollTo({ top: before + stepPx, behavior: "instant" });
+          await sleep(260);
+          found = findOnPage(query, Number(args.max) || 5);
+          if (pos() <= before + 2) break; // the bottom
+        }
+        if (!found.matches.length) {
+          if (panel) panel.scrollTo({ top: startY, behavior: "instant" });
+          else window.scrollTo({ top: startY, behavior: "instant" });
+        }
+      }
       if (!found.matches.length) {
         return { ok: true, verdict: `not found: "${query}" is not on this page (${found.scanned} characters searched). Try another word, or the page may load it on scroll or behind a tab/button.`, matches: [] };
       }
       return {
         ok: true,
-        verdict: `found ${found.total} match${found.total === 1 ? "" : "es"} for "${query}"; scrolled to the first. ${found.matches.map((m, i) => `[${i + 1}] …${m}…`).join(" ")}`.slice(0, 2400),
+        verdict: `found ${found.total} match${found.total === 1 ? "" : "es"} for "${query}"; ${found.scrolled ? "scrolled to the first shown" : "none shown (all in closed menus/dialogs): open the control that shows it (e.g. its Sort/More button), then look again"}. ${found.matches.map((m, i) => `[${i + 1}] …${m}…`).join(" ")}`.slice(0, 2400),
         matches: found.matches,
       };
     }
@@ -1635,13 +1750,22 @@
         moveCursor(window.innerWidth * 0.5, window.innerHeight * 0.5, true);
         await sleep(80);
       }
-      window.scrollBy({
-        left: Number(args.dx || 0),
-        top: Number(args.dy || 600),
-        behavior: document.hidden ? "instant" : "smooth",
-      });
-      if (!document.hidden) await sleep(120);
-      return { ok: true, verdict: "confirmed", x: Math.round(window.scrollX), y: Math.round(window.scrollY) };
+      // Smooth only for a person watching: in Agate's background window animation frames are throttled
+      // and a smooth scroll crawls (Allrecipes moved 102 px of 2000 before the next look).
+      const from = args.elementId ? resolveEl(args.elementId, "") : null;
+      const watched = !document.hidden && document.hasFocus();
+      const s = scrollPageBy(Number(args.dy || 600), Number(args.dx || 0), from, watched);
+      if (watched) await sleep(220);
+      else if (!document.hidden) await sleep(120);
+      const now = Math.round(s.now());
+      const moved = Math.abs(now - s.before) > 2;
+      const where = s.el ? "the page's scrolling panel" : "the page";
+      return {
+        ok: true,
+        verdict: moved ? `confirmed: scrolled ${where} to ${now}px` : `no movement: ${where} is already at its ${Number(args.dy || 600) > 0 ? "bottom" : "top"}`,
+        x: Math.round(window.scrollX),
+        y: s.el ? now : Math.round(window.scrollY),
+      };
     }
 
     if (tool === "page.press") {

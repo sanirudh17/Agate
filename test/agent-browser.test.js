@@ -173,7 +173,7 @@ test("long pages: observation text follows the scroll position, page.find search
   assert.match(content, /if \(sy < 200 \|\| top\.length < budget\) return withAlts\(top\);/);
   assert.match(content, /scrolled \$\{Math\.round\(sy\)\}px down; text from the current view:/);
   assert.match(content, /if \(tool === "page\.find"\) \{/);
-  assert.match(content, /firstNode\.scrollIntoView\(\{ block: "center", behavior: "instant" \}\)/);
+  assert.match(content, /target\.scrollIntoView\(\{ block: "center", behavior: "instant" \}\)/);
   assert.match(content, /function readPageContent\(offset = 0, limit = 24000\)/);
   const bridge = src("src/daemon/acp-bridge.js");
   assert.match(bridge, /- page\.find\(\{ text \}\): Search the WHOLE page/);
@@ -201,7 +201,7 @@ test("page Q&A that the open page can't answer turns into a browsing task (WebVo
 test("planner rules: superlatives use the site's sort/filter; an empty search is broadened once before 'none exist'", () => {
   const prompt = src("src/brains/prompt.js");
   assert.match(prompt, /Latest \/ newest \/ cheapest \/ highest-rated \/ lowest-rated \(a one-star review\) \/ most-reviewed: set the site's own sort or filter/);
-  assert.match(prompt, /A search that finds nothing: try one broader or related query/);
+  assert.match(prompt, /A search that finds nothing: try up to two broader or related queries/);
 });
 
 test("image results (Wolfram|Alpha pods, charts): informative alt text reaches the model, icons and logos don't", () => {
@@ -229,7 +229,7 @@ test("planner: number conditions count ratings as reviews and answer with the cl
 
 test("a 0x0 page viewport in the agent's window is fixed once per run by showing it underneath", () => {
   const bg = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
-  assert.ok(bg.includes("if (vp && (vp.width < 120 || vp.height < 120) && !run.viewportPeeked && !run.stopped) {"));
+  assert.ok(bg.includes("!run.viewportPeeked.has(run.tabId) && run.viewportPeeked.size < 3"));
   assert.ok(bg.includes("/os/browser-peek`"));
   const bridge = readFileSync(new URL("../src/daemon/acp-bridge.js", import.meta.url), "utf8");
   assert.ok(bridge.includes('urlPath === "/os/browser-peek"'));
@@ -250,4 +250,40 @@ test("step budget: wrap up past step 18, answer now past 26", async () => {
   assert.match(stepBudgetNote(18)[0], /Wrap up/);
   assert.match(stepBudgetNote(30)[0], /Answer NOW/);
   assert.match(formatStepUserPrompt({ task: "t", step: 27, tools: "", perception: { desktopOnly: true }, history: [] }), /BUDGET: step 27/);
+});
+
+test("page reading: whole-page candidates, menu roles, visible-first find with a lazy-load sweep, panel scrolling", () => {
+  const cs = readFileSync(new URL("../extension/content.js", import.meta.url), "utf8");
+  // Controls below a long menu are reachable: the pool is the whole page, pruned to the view later.
+  assert.ok(cs.includes("const MAX_COLLECT = 3000;"));
+  assert.ok(!/found\.length >= 200/.test(cs));
+  assert.ok(cs.includes("++offscreenFields > 60"));
+  // Google Maps' review sort options.
+  assert.ok(cs.includes(`'[role="menuitemradio"]'`));
+  // A hidden match (closed menu) is listed last and never the scroll target.
+  assert.ok(cs.includes("(hidden: in a closed menu, tab or dialog)"));
+  assert.ok(cs.includes("const target = ordered.find((f) => f.visible)?.block;"));
+  // Not found: sweep down so lazy sections load, then restore.
+  assert.ok(cs.includes("for (let i = 0; i < 14 && !found.matches.length; i++) {"));
+  // Scroll moves the page's scrolling panel when the window cannot scroll; never a crawling smooth scroll in the background.
+  assert.ok(cs.includes("function scrollTarget(fromEl, dy = 1) {"));
+  assert.ok(cs.includes("const watched = !document.hidden && document.hasFocus();"));
+  // Text from the view skips sticky headers and follows a scrolled panel.
+  assert.ok(cs.includes("p.getBoundingClientRect().bottom < topEdge || isPinned(p)"));
+});
+
+test("planner: related searches keep filters; open the next result for a missing part; hidden find matches", async () => {
+  const { buildDecisionSystemPrompt } = await import("../src/brains/prompt.js");
+  const p = String(buildDecisionSystemPrompt({ batch: true }));
+  assert.match(p, /astrophysics -> physics; keep the same filters/);
+  assert.match(p, /open the next qualifying result that has it/);
+  assert.match(p, /A match marked hidden is in a closed menu or dialog/);
+});
+
+test("a stuck scroll or find in the minimized agent window is retried once while the window is shown underneath", () => {
+  const bg = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
+  assert.ok(bg.includes("async function retryWhileRendered(run, action, first) {"));
+  assert.ok(bg.includes("return await retryWhileRendered(run, action, first);"));
+  assert.ok(bg.includes('win?.state !== "minimized"'));
+  assert.ok(bg.includes("(run.renderPeeks || 0) >= 4"));
 });

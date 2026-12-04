@@ -1053,6 +1053,46 @@ async function activateRunTab(run, nextTabId, { transport, showVisuals, pushPrev
   return switched;
 }
 
+/**
+ * Lazy pages load more (Google Maps' reviews, comment threads, infinite lists) only while they are
+ * drawn, and Agate's minimized window is not drawn: a scroll there stops at "the bottom" and a find
+ * misses text that a person would see after scrolling. Then the bridge shows the window underneath
+ * the user's apps (never in front, never focused) while the same step runs again. At most 4 a run.
+ */
+async function retryWhileRendered(run, action, first) {
+  const tool = action?.tool;
+  const verdict = String(first?.verdict || "");
+  const stuck =
+    (tool === "page.scroll" && Number(action.args?.dy ?? 600) > 0 && /^no movement/.test(verdict)) ||
+    (tool === "page.find" && /^not found/.test(verdict));
+  if (!stuck || run.stopped || (run.renderPeeks || 0) >= 4) return first;
+  const tab = await chrome.tabs.get(run.tabId).catch(() => null);
+  const win = tab ? await chrome.windows.get(tab.windowId).catch(() => null) : null;
+  if (!tab?.title || win?.state !== "minimized") return first;
+  run.renderPeeks = (run.renderPeeks || 0) + 1;
+  const base = String(run.bridgeUrl || DEFAULT_BRIDGE_URL).replace(/\/+$/, "");
+  const shown = fetch(`${base}/os/browser-peek`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ windowTitle: tab.title, ms: 2200 }),
+    signal: combineSignal(run.abortController?.signal, 9000),
+  }).then((r) => r.json()).catch(() => null);
+  await new Promise((r) => setTimeout(r, 400));
+  let again = null;
+  try {
+    // A scroll gets a few goes, so content that loads as it nears the end has time to arrive.
+    for (let i = 0; i < (tool === "page.scroll" ? 3 : 1); i++) {
+      again = await sendTabMessage(run.tabId, { type: "UA_ACT", action }, 10000);
+      if (!/^no movement|^not found/.test(String(again?.verdict || ""))) break;
+      await new Promise((r) => setTimeout(r, 500));
+    }
+  } catch {
+    again = null;
+  }
+  await shown; // the window is minimized again before the next look
+  return again || first;
+}
+
 async function executeBrowserAction(run, action, { transport, showVisuals }) {
   const { tool, args = {} } = action;
 
@@ -1425,9 +1465,10 @@ async function executeBrowserAction(run, action, { transport, showVisuals }) {
   }
 
   try {
-    return await (run.cdpAttached && transport === "cdp"
+    const first = await (run.cdpAttached && transport === "cdp"
       ? executeCdpAction(run.tabId, action)
       : sendTabMessage(run.tabId, { type: "UA_ACT", action }, 10000));
+    return await retryWhileRendered(run, action, first);
   } catch (err) {
     // Auto-recover if the content script was not yet injected (e.g. immediately after navigating from edge://newtab)
     if (/Receiving end does not exist|Could not establish connection/i.test(err?.message || "")) {
@@ -1912,11 +1953,13 @@ async function runExtensionTask({
         }
       }
       // Agate's window, only ever minimized, gives the page a 0x0 viewport: the site lays out nothing
-      // below the fold (Apple's configurator showed only its logo). Once per run, have the bridge
-      // show the window underneath the user's apps so the page takes a real size, then look again.
+      // below the fold (Apple's configurator showed only its logo). Once per tab (a tab opened later
+      // in a re-minimized window starts at 0x0 again), at most 3 times a run, have the bridge show the
+      // window underneath the user's apps so the page takes a real size, then look again.
       const vp = obs?.viewport;
-      if (vp && (vp.width < 120 || vp.height < 120) && !run.viewportPeeked && !run.stopped) {
-        run.viewportPeeked = true;
+      run.viewportPeeked = run.viewportPeeked || new Set();
+      if (vp && (vp.width < 120 || vp.height < 120) && !run.viewportPeeked.has(run.tabId) && run.viewportPeeked.size < 3 && !run.stopped) {
+        run.viewportPeeked.add(run.tabId);
         const tab = await chrome.tabs.get(run.tabId).catch(() => null);
         if (tab?.title) {
           await fetch(`${String(bridgeUrl).replace(/\/+$/, "")}/os/browser-peek`, {
