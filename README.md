@@ -56,6 +56,25 @@ It ships as three focused pillars that work together or independently:
 
 ---
 
+## Install
+
+One command (Node.js 22+). It copies Agate to `~/.agate/app`, adds the `agate` command, installs the skill for the coding agents it finds (`~/.agents`, `~/.claude`, `~/.codex`), and registers the Agate MCP server with Claude Code, Codex, OpenCode and Gemini CLI. An `agate` MCP entry you already have is left as it is.
+
+```bash
+npx github:sanirudh17/Agate install
+# once published to npm:  npx @sanirudh17/agate install
+```
+
+Then load the extension once: `edge://extensions` (or `chrome://extensions`) → Developer mode → **Load unpacked** → `~/.agate/app/extension` (the installer prints the full path), and start the bridge with `agate bridge`.
+
+| Command | What it does |
+|---|---|
+| `agate update` | Installs the newest version (npm, else GitHub) into the same folder and reloads the extension. `--check` only reports. |
+| `agate uninstall` | Removes exactly what `install` added: the app, the `agate` command, the skill and the MCP entries. Your notes and settings in `~/.agate` stay (`--purge` removes them too). Remove the extension in `edge://extensions`. |
+| `agate version` | Shows the version. |
+
+Options for `install`: `--no-mcp`, `--no-skill`, and `--force` to replace an existing `agate` command that the installer did not make (for example one from `npm link`).
+
 ## Set Up with Your Coding Agent
 
 Copy and paste this prompt into your coding agent (**Claude Code**, **OpenCode**, **Codex**, **Antigravity**, **Cursor**, etc.) to install and configure Agate automatically:

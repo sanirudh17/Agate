@@ -28,6 +28,13 @@ const SKILL_PATH = join(REPO_ROOT, "skill", "SKILL.md");
 
 const HELP = `Agate — Local-First Browser & Windows Desktop Computer-Use Agent
 
+Install, update, remove (npx @sanirudh17/agate install, or npx github:sanirudh17/Agate install):
+  agate install [--force] [--no-skill] [--no-mcp]
+                                         Copy Agate to ~/.agate/app, add the agate command, the skill and the MCP server to your agents
+  agate update [--check] [--force]       Install the newest version (npm, else GitHub) and reload the extension
+  agate uninstall [--purge]              Remove what install added (--purge: also notes and settings in ~/.agate)
+  agate version                          Show the version
+
 MCP Server & Live Extension Relay (strictly browser-only; Chrome default + any Chromium browser):
   agate bridge [--port <n>] [--model <id>]
                                          Start persistent local ACP + Extension Relay bridge (127.0.0.1:49200)
@@ -107,6 +114,11 @@ Common Options:
 `;
 
 const BOOLEAN_FLAGS = new Set([
+  "force",
+  "purge",
+  "check",
+  "no-skill",
+  "no-mcp",
   "snap",
   "snapshot",
   "allow-os-input",
@@ -925,6 +937,35 @@ async function main() {
 
   const rawCommand = args._[0] ?? "demo";
   const command = COMMAND_ALIASES[rawCommand] ?? rawCommand;
+  if (command === "install" || command === "setup") {
+    const { install } = await import("./install/installer.js");
+    install({}, { force: Boolean(args.force), skill: !args["no-skill"], mcp: !args["no-mcp"], source: typeof args.source === "string" ? args.source : null });
+    return 0;
+  }
+  if (command === "update" || command === "upgrade") {
+    const { update } = await import("./install/installer.js");
+    const res = await update({}, { force: Boolean(args.force), check: Boolean(args.check) });
+    if (res.updated) {
+      // A running bridge with the extension connected: reload the extension so it loads the new files.
+      const up = await fetch(`http://127.0.0.1:${DEFAULT_ACP_BRIDGE_PORT}/health`, { signal: AbortSignal.timeout(3000) }).then((r) => r.ok).catch(() => false);
+      if (up) {
+        const r = await (await loadMcp()).callExtensionRelay("ext.reload", {}, {}).catch(() => null);
+        if (r?.ok) console.log("Reloaded the browser extension.");
+      }
+    }
+    return res.updated || !args.force ? 0 : 1;
+  }
+  if (command === "uninstall" || command === "remove") {
+    const { uninstall } = await import("./install/installer.js");
+    uninstall({}, { purge: Boolean(args.purge) });
+    return 0;
+  }
+  if (command === "version") {
+    const { packageVersion, readManifest, resolveContext } = await import("./install/installer.js");
+    const m = readManifest(resolveContext());
+    console.log(`agate ${packageVersion(REPO_ROOT)}${m ? ` (installed ${m.version} in ${m.app})` : ""}`);
+    return 0;
+  }
   if (command === "skill") {
     console.log(await readFile(SKILL_PATH, "utf8"));
     return 0;
