@@ -39,7 +39,7 @@ function quote(value, max = 80) {
  * Format a browser perception object into a compact `agent-browser`-style
  * interactive snapshot tree with `@eN` refs.
  */
-export function formatBrowserSnapshot(perception, { interactiveOnly = true, includeText = true } = {}) {
+export function formatBrowserSnapshot(perception, { interactiveOnly = true, includeText = true, textLimit = 1200 } = {}) {
   if (!perception) return "(empty observation)";
   const lines = [];
   lines.push(`URL: ${perception.url ?? ""}`);
@@ -105,7 +105,8 @@ export function formatBrowserSnapshot(perception, { interactiveOnly = true, incl
   }
 
   if (includeText && perception.text) {
-    const excerpt = String(perception.text).replace(/\s+/g, " ").trim().slice(0, 1200);
+    // Line breaks stay: appended sections (joined table rows, image text) are one item per line.
+    const excerpt = String(perception.text).replace(/[^\S\n]+/g, " ").replace(/ ?\n\s*/g, "\n").trim().slice(0, textLimit);
     if (excerpt) {
       lines.push("");
       lines.push(`Visible text: ${excerpt}`);

@@ -175,7 +175,7 @@ export class GeminiDecisionBrain {
       `STEP: ${step ?? 1}`,
       "",
       "CURRENT PAGE:",
-      formatBrowserSnapshot(current, { interactiveOnly: true, includeText: true }),
+      formatBrowserSnapshot(current, { interactiveOnly: true, includeText: true, textLimit: 5000 }),
       "",
       "PREVIOUS ACTIONS:",
       formatHistoryForModel(history),

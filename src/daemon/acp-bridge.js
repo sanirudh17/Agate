@@ -173,7 +173,7 @@ export function pruneObservationForTask(observation, task = "", maxElements = 65
     elements: kept,
     // Enough of the page to read a result, a review or a table section (it follows the scroll
     // position), not just its header: ~750 tokens.
-    text: String(observation.text ?? "").slice(0, 3000),
+    text: String(observation.text ?? "").slice(0, 5000),
   };
 }
 

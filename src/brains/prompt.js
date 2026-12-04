@@ -153,7 +153,9 @@ export function formatStepUserPrompt({ task, step, tools, perception, history })
       ? []
       : [
           "CURRENT PAGE (compact interactive snapshot; use elementId like \"e1\" or \"@e1\"):",
-          fenceUntrustedContent(formatBrowserSnapshot(perception, { interactiveOnly: true, includeText: true }), "snapshot"),
+          // The page text the extension sends (up to ~4000 characters with its image text, dates and
+          // joined table rows), not a 1200-character peek that cut those off.
+          fenceUntrustedContent(formatBrowserSnapshot(perception, { interactiveOnly: true, includeText: true, textLimit: 5000 }), "snapshot"),
         ]),
     ...(perception?.desktopSnapshot
       ? ["", `DESKTOP APP${perception.desktopApp ? ` (${perception.desktopApp})` : ""} (target controls by name or @dN):`, fenceUntrustedContent(perception.desktopSnapshot, "desktop")]

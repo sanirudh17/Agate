@@ -212,12 +212,17 @@ test("image results (Wolfram|Alpha pods, charts): informative alt text reaches t
   assert.match(content, /\[Image text: \$\{alts\}\]/);
 });
 
-test("a CAPTCHA/challenge pause ends by itself once the page no longer shows the wall; the model sees ~3k chars of page text", () => {
+test("a CAPTCHA/challenge pause ends by itself once the page no longer shows the wall; the model sees the page text the extension sends", async () => {
   const bg = src("extension/background.js");
   assert.match(bg, /if \(o && !o\.handoff\?\.required && \(o\.elements\?\.length \|\| String\(o\.text \|\| ""\)\.length > 200\)\)/);
   assert.match(bg, /The \$\{handoffKind\} page cleared: carrying on/);
-  assert.match(src("src/daemon/acp-bridge.js"), /text: String\(observation\.text \?\? ""\)\.slice\(0, 3000\),/);
-  assert.match(src("src/brains/prompt.js"), /text: String\(perception\.text \?\? ""\)\.slice\(0, 3200\),/);
+  assert.match(src("src/daemon/acp-bridge.js"), /text: String\(observation\.text \?\? ""\)\.slice\(0, 5000\),/);
+  // What reaches the model: ~4000 characters with the sections appended at the end, lines kept
+  // (it was cut at 1200, so image text, dates and joined table rows never arrived).
+  const { formatStepUserPrompt } = await import("../src/brains/prompt.js");
+  const text = `${"Box score ".repeat(380)}\n[Table rows (halves joined):\nKeyonte George #3 | 40 19 5-13\nAce Bailey #19 | 38 13 5-12]`;
+  const prompt = formatStepUserPrompt({ task: "t", step: 2, tools: "", perception: { url: "https://x", title: "x", elements: [], text }, history: [] });
+  assert.match(prompt, /\nKeyonte George #3 \| 40 19 5-13\nAce Bailey #19 \| 38 13 5-12\]/);
 });
 
 test("planner: number conditions count ratings as reviews and answer with the closest item, never only 'none'", async () => {
