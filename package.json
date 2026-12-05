@@ -1,6 +1,6 @@
 {
   "name": "@sanirudh17/agate",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "type": "module",
   "license": "MIT",
   "description": "Agate — a local-first Chromium browser agent, browser-automation MCP, and Windows computer-use skill powered by your installed coding agents (OpenCode, Antigravity, Claude Code, Codex, Pi, Grok).",

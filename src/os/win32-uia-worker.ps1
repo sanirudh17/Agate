@@ -2369,6 +2369,9 @@ function Resolve-TargetRef([string]$target, [string]$appFilter, [string]$purpose
   $cr.Add([System.Windows.Automation.AutomationElement]::IsSelectionItemPatternAvailableProperty)
   $scope = $cr.Activate()
   $best = $null; $bestScore = -1; $ties = 0
+  # What the window shows, for a NOT_FOUND that says why ("Calculator is in Date calculation mode")
+  # instead of only "not found": the agent can then switch mode or view in one step.
+  $visible = New-Object System.Collections.Generic.List[string]
   try {
     # Fast path: let UI Automation match the exact name inside the app (no full-tree walk); only when
     # nothing is named exactly that, fall back to scoring every control for prefix/substring matches.
@@ -2382,6 +2385,11 @@ function Resolve-TargetRef([string]$target, [string]$appFilter, [string]$purpose
       $n = [string]$e.Cached.Name
       if (-not $n) { continue }
       $r = $e.Cached.ControlType.ProgrammaticName -replace '^ControlType\.', ''
+      if ($visible.Count -lt 15 -and -not $e.Cached.IsOffscreen -and ($preferred -contains $r -or $r -eq "Text") -and
+          $n -notmatch '^(Minimize|Maximize|Restore|Close)\b|^System$') {
+        $short = if ($n.Length -gt 40) { $n.Substring(0, 40) + "..." } else { $n }
+        if (-not $visible.Contains($short)) { [void]$visible.Add($short) }
+      }
       if ($role -and $r -ne $role -and -not ($role -ieq $r)) { continue }
       $score = 0
       if ($n -ieq $name) { $score = 300 }
@@ -2404,7 +2412,8 @@ function Resolve-TargetRef([string]$target, [string]$appFilter, [string]$purpose
   } catch {} finally { $scope.Dispose() }
   if ($null -eq $best) {
     $where = try { [string]$win.Current.Name } catch { $filter }
-    return @{ ok = $false; code = "NOT_FOUND"; error = "NOT_FOUND: no control named '$name'$(if ($role) { " ($role)" }) in '$where'" }
+    $shows = if ($visible.Count) { ". It shows: $($visible -join ', ') (the app may be in another mode or view; switch it, or snapshot for every control)" } else { "" }
+    return @{ ok = $false; code = "NOT_FOUND"; error = "NOT_FOUND: no control named '$name'$(if ($role) { " ($role)" }) in '$where'$shows" }
   }
   # The cache request runs in Full mode, so $best is already a live element: no second tree walk.
   $live = $best

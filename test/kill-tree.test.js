@@ -50,3 +50,11 @@ test("Stop ends a running CLI-model turn (Codex) at once, and no retry starts af
   }
   assert.equal(alive, false, "the model's process was ended");
 });
+
+test("a desktop control that is not found is reported with what the app shows (e.g. Calculator in another mode)", async () => {
+  const { readFileSync } = await import("node:fs");
+  const ps = readFileSync(new URL("../src/os/win32-uia-worker.ps1", import.meta.url), "utf8");
+  assert.ok(ps.includes("$visible = New-Object System.Collections.Generic.List[string]"));
+  assert.match(ps, /It shows: \$\(\$visible -join ', '\) \(the app may be in another mode or view/);
+  assert.match(ps, /\$visible\.Count -lt 15 -and -not \$e\.Cached\.IsOffscreen/);
+});

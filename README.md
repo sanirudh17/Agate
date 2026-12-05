@@ -122,6 +122,7 @@ The bridge listens only on `http://127.0.0.1:49200` and finds the coding agents 
 
 - Codex replies that end with an empty message are read correctly (no more "gave no reply"), and a malformed reply is asked again once.
 - A frozen or reloaded tab is recovered instead of ending the run.
+- Windows computer use: when a control isn't found, the error lists what the app does show, so the agent sees at once that, say, Calculator is in Date mode and switches it (1.4.1).
 
 **Lighter on your PC**
 
