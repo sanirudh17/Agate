@@ -11,7 +11,7 @@ Use the coding agents already on your machine (OpenCode, Antigravity, Claude Cod
 [![License: MIT](https://img.shields.io/badge/license-MIT-7c3aed.svg)](LICENSE)
 [![Extension & MCP: Cross-Platform](https://img.shields.io/badge/extension%20%26%20MCP-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-7c3aed.svg)](#platform-support)
 [![Computer-Use Skill: Windows](https://img.shields.io/badge/computer--use%20skill-Windows%2010%2F11-0078d6.svg)](#platform-support)
-[![Node.js 22+](https://img.shields.io/badge/node-%3E%3D22%20%C2%B7%20zero%20deps-2ea043.svg)](#manual-setup)
+[![Node.js 22+](https://img.shields.io/badge/node-%3E%3D22%20%C2%B7%20zero%20deps-2ea043.svg)](#requirements)
 
 </div>
 
@@ -27,15 +27,19 @@ It ships as three focused pillars that work together or independently:
 2. **Agate Browser MCP** (`agate mcp`) — A **browser-automation MCP server** exposing 18 `browser_*` tools (strictly browser-only, zero OS desktop tools) so any MCP-capable coding agent can inspect, read, and automate your real Chromium browser.
 3. **Agate Computer-Use Skill** (`agate os` + `skill/SKILL.md`) — A **Windows-tuned** desktop automation CLI and agent skill built on Win32 UI Automation for driving native Windows applications cleanly without stealing focus unnecessarily.
 
-> **Fastest way to get started:** Paste the [coding-agent setup prompt](#set-up-with-your-coding-agent) into Claude Code, OpenCode, Codex, Antigravity, or Cursor — or follow the [manual setup steps](#manual-setup) below.
+> **Fastest way to get started:** run `npx github:sanirudh17/Agate install`, load the extension once, and start `agate bridge`. See [Quick Start](#quick-start).
 
 ---
 
 ## Contents
 
 - [Platform Support](#platform-support)
+- [Requirements](#requirements)
+- [Quick Start](#quick-start)
+- [Update and Uninstall](#update-and-uninstall)
+- [What's New in 1.4](#whats-new-in-14)
 - [Set Up with Your Coding Agent](#set-up-with-your-coding-agent)
-- [Manual Setup](#manual-setup)
+- [Manual Setup (from a clone)](#manual-setup-from-a-clone)
 - [Features](#features)
 - [Supported Coding Agents](#supported-coding-agents)
 - [CLI & MCP Reference](#cli--mcp-reference)
@@ -56,49 +60,107 @@ It ships as three focused pillars that work together or independently:
 
 ---
 
-## Install
+## Requirements
 
-One command (Node.js 22+). It copies Agate to `~/.agate/app`, adds the `agate` command, installs the skill for the coding agents it finds (`~/.agents`, `~/.claude`, `~/.codex`), and registers the Agate MCP server with Claude Code, Codex, OpenCode and Gemini CLI. An `agate` MCP entry you already have is left as it is.
+- **[Node.js](https://nodejs.org/) 22 or newer.** Agate has no npm dependencies; Node is all it needs.
+- **A Chromium browser** for the extension and the Browser MCP: Chrome, Edge, Brave, Arc or Vivaldi.
+- **At least one coding agent installed and signed in**, for the side-panel agent's model: [OpenCode](https://opencode.ai) (has free models), Codex, Claude Code, Antigravity (`agy`), Pi or Grok. Agate uses that agent's own login; it needs no API key of its own. The Browser MCP and the computer-use skill need no model at all: your coding agent drives them.
+- **Windows 10 or 11** only for the Windows computer-use skill. Everything else also runs on macOS and Linux.
+
+## Quick Start
+
+**1. Install** (one command, any platform):
 
 ```bash
 npx github:sanirudh17/Agate install
-# once published to npm:  npx @sanirudh17/agate install
 ```
 
-Then load the extension once: `edge://extensions` (or `chrome://extensions`) → Developer mode → **Load unpacked** → `~/.agate/app/extension` (the installer prints the full path), and start the bridge with `agate bridge`.
+This copies Agate to `~/.agate/app`, adds the `agate` command to the folder where npm keeps global commands (already on your `PATH`), installs the skill for the coding agents it finds (`~/.agents`, `~/.claude`, `~/.codex`), and registers the Agate MCP server with Claude Code, Codex, OpenCode and Gemini CLI. Anything you already have is left alone: an existing `agate` MCP entry, or an `agate` command it did not make (for example from `npm link`).
+
+Options: `--no-mcp` (don't register the MCP server), `--no-skill` (don't install the skill), `--force` (replace an `agate` command the installer did not make).
+
+**2. Load the browser extension** (once):
+
+1. Open `edge://extensions` or `chrome://extensions` (or `brave://extensions`).
+2. Turn on **Developer mode**.
+3. Click **Load unpacked** and choose `~/.agate/app/extension`. The installer prints the full path, for example `C:\Users\you\.agate\app\extension`.
+
+**3. Start the bridge** and leave it running while you use Agate:
+
+```bash
+agate bridge
+```
+
+The bridge listens only on `http://127.0.0.1:49200` and finds the coding agents on your `PATH`. It starts your default model in the background so the first task is quick, and closes any model left idle for 15 minutes (it starts again on the next request).
+
+**4. Use it:**
+
+- **Side-panel agent:** click the Agate toolbar icon (or press `Alt+Shift+A`), pick a provider, model and reasoning effort, and type a task such as *"Find a hotel in Ohio for Dec 20–23 for 3 adults in 2 rooms"*. Press **Stop** at any time.
+- **Browser MCP:** ask your coding agent to use the `agate` MCP tools (`browser_open`, `browser_read`, `browser_click`, and so on). The extension must be loaded and the bridge running.
+- **Windows computer use:** ask your coding agent to use the `agate` skill, for example *"open Calculator with agate and compute 12 × 7"*.
+
+## Update and Uninstall
 
 | Command | What it does |
 |---|---|
-| `agate update` | Installs the newest version (npm, else GitHub) into the same folder and reloads the extension. `--check` only reports. |
-| `agate uninstall` | Removes exactly what `install` added: the app, the `agate` command, the skill and the MCP entries. Your notes and settings in `~/.agate` stay (`--purge` removes them too). Remove the extension in `edge://extensions`. |
-| `agate version` | Shows the version. |
+| `agate update` | Installs the newest version (npm, else GitHub) into the same folder. Then reload the extension in `edge://extensions` and restart `agate bridge`. `agate update --check` only reports whether there is one. |
+| `agate uninstall` | Removes exactly what `install` added: the app, the `agate` command, the skill and the MCP entries. Your notes and settings in `~/.agate` stay (`--purge` removes them too). Remove the extension yourself in `edge://extensions`. |
+| `agate version` | Shows the installed version. |
 
-Options for `install`: `--no-mcp`, `--no-skill`, and `--force` to replace an existing `agate` command that the installer did not make (for example one from `npm link`).
+## What's New in 1.4
+
+**More accurate side-panel agent**
+
+- The model now sees the page's full text (about 4,000 characters, plus image text, dates and joined table rows) instead of a 1,200-character excerpt, and it is told today's date.
+- Controls it used to miss are now found and named: icon-only buttons such as Booking's guest and room counters, calendar month arrows, and the main **Search** or **Done** button on crowded pages.
+- On Booking, arXiv and Google Flights it can run the whole search with one URL instead of filling the form field by field.
+- It stops repeating a step that keeps failing, gets a nudge to change approach when it only searches and scrolls on one page, and is sent back once when its answer gives up on part of the task.
+- Answers to "find a hotel / flight / product" tasks must name one, with its details.
+- On an unseen set of 30 WebVoyager tasks, GPT-6 Luna at low reasoning effort completed 27 (up from 15). The 3 misses were outside Agate's control: two Amazon bot checks and one page section that no longer exists.
+
+**More reliable**
+
+- Codex replies that end with an empty message are read correctly (no more "gave no reply"), and a malformed reply is asked again once.
+- A frozen or reloaded tab is recovered instead of ending the run.
+
+**Lighter on your PC**
+
+- A model process is ended together with everything it started. On Windows, closing one used to leave OpenCode or Codex running in the background.
+- A model left idle for 15 minutes is closed, which frees several hundred MB, and starts again on the next request.
+- **Stop** now ends a running Codex or Claude Code turn at once instead of letting it finish.
+- Waiting for text on a busy page checks it at most every 100 ms.
+
+**Safer model sandbox**
+
+- Every model runs in its own empty folder (`%TEMP%/agate-brain`) with its own tools turned off. It only decides the next browser step and cannot write files, run code or call your MCP servers.
+
+**Install**
+
+- New `agate install`, `agate update`, `agate uninstall` and `agate version` commands, usable straight from `npx`.
 
 ## Set Up with Your Coding Agent
 
-Copy and paste this prompt into your coding agent (**Claude Code**, **OpenCode**, **Codex**, **Antigravity**, **Cursor**, etc.) to install and configure Agate automatically:
+Copy and paste this prompt into your coding agent (**Claude Code**, **OpenCode**, **Codex**, **Antigravity**, **Cursor**, etc.) to install and configure Agate for you:
 
 ```text
 Set up Agate from https://github.com/sanirudh17/Agate on this machine:
 
 1. Check that Node.js 22+ is installed.
-2. Clone https://github.com/sanirudh17/Agate.git into a sensible local directory (or use the current clone if already inside it) and run `npm link` so the `agate` CLI is available on PATH (Agate has zero npm dependencies, so no `npm install` is needed).
-3. Register the Agate Browser MCP server in my coding agent's MCP config using command `agate` with args `["mcp"]` (or fallback to `node <repo-path>/src/cli.js mcp` if global PATH linking isn't available).
-4. If this machine is running Windows, also install the Windows Computer-Use skill by copying `skill/SKILL.md` into my agent's skills directory (for example `~/.claude/skills/agate/SKILL.md` and/or `~/.agents/skills/agate/SKILL.md`). Skip step 4 on macOS/Linux since the computer-use skill is Windows-only.
-5. Run `npm test` in the Agate repo to verify everything passes.
-6. Give me the exact local path to the `extension/` folder so I can load it unpacked in my Chromium browser (`chrome://extensions` or `edge://extensions` -> Developer mode -> Load unpacked), and tell me how to start `agate bridge`.
+2. Run `npx github:sanirudh17/Agate install` and show me its output. It installs Agate to ~/.agate/app, adds the `agate` command, installs the skill and registers the `agate` MCP server with the coding agents it finds.
+3. If my coding agent was not among those it registered, add an MCP server named `agate` with command `agate` and args `["mcp"]` to my agent's MCP config.
+4. Give me the exact path of the `extension` folder the installer printed, so I can load it unpacked in my browser (edge://extensions or chrome://extensions -> Developer mode -> Load unpacked).
+5. Tell me to start the bridge with `agate bridge` and keep it running while I use Agate.
 ```
 
 ---
 
-## Manual Setup
+## Manual Setup (from a clone)
+
+Use this if you want to work on Agate itself, or prefer not to use `npx`.
 
 ### Prerequisites
 
-- **[Node.js](https://nodejs.org/)** 22 or newer (zero external packages to install)
-- Any **Chromium browser** (Chrome, Edge, Brave, Arc, Vivaldi) for the extension and Browser MCP
-- **Windows 10 / 11** *(only if you want to use the Windows Computer-Use Skill)*
+The same as in [Requirements](#requirements).
 
 ### 1. Clone and link the CLI
 
@@ -225,6 +287,8 @@ Agate automatically detects local CLIs on your `PATH` and exposes them in the ex
 | **Pi** | CLI (`pi`) | Lightweight local coding agent |
 | **Grok** | CLI (`grok`) | Local Grok CLI integration |
 
+Each agent runs in Agate's sandbox folder with its own tools turned off (files, shell, web search, your MCP servers), so the model only decides the next browser step. For Codex that means `--ignore-user-config` and a read-only sandbox; your `~/.codex` settings are not used for these runs.
+
 ---
 
 ## CLI & MCP Reference
@@ -270,6 +334,7 @@ Agate/
 │   ├── browser/          # CDP driver, incremental diffs, reflexes, readback
 │   ├── core/             # Engine, documents/PDF reader, YouTube transcripts, security fences
 │   ├── daemon/           # Local bridge (`127.0.0.1:49200`) & per-session daemons
+│   ├── install/          # `agate install / update / uninstall` (works from npx)
 │   ├── mcp/              # Browser-only MCP server (`agate mcp`, 18 browser_* tools)
 │   └── os/               # Windows UI Automation worker & SendInput fallback (Windows only)
 └── test/                 # Node built-in test runner suite (`npm test`)
@@ -284,6 +349,8 @@ Agate/
 - **Explicit OS input opt-in.** Desktop `agate os` commands are refused (`PermissionError`) unless `--allow-os-input` is explicitly passed.
 - **Sensitive field & handoff protection.** Password and payment inputs are masked during observation and blocked from automated typing; Cloudflare, CAPTCHA, and 2FA gates pause automatically for human handoff.
 - **Prompt-injection isolation.** Untrusted page, PDF, and transcript content is wrapped in rotating cryptographic nonce fences (`<agate_page_data nonce="...">`).
+- **Sandboxed models.** The side panel's model runs in an empty folder of its own with its own tools turned off, so a page that tries to steer it cannot make it write files, run code or use your MCP servers.
+- **Irreversible steps need your say.** The agent stops before paying, placing an order, sending, deleting or publishing unless your task explicitly asks for that step.
 
 ---
 
