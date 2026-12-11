@@ -1,4 +1,5 @@
 import { AdapterError } from "../core/errors.js";
+import { executeBrowserVisualAct } from "../motor/dexter.js";
 
 /** Wire session state changes and page overlay control buttons without polling. */
 export function installSessionOverlay(driver, session, { variant, label, blockInput } = {}) {
@@ -79,6 +80,10 @@ export class BaseAdapter {
         return this.driver.hover(args.elementId ?? { x: args.x, y: args.y });
       case "page.drag":
         return this.driver.dragPath(args.path);
+      case "page.visualAct":
+        return executeBrowserVisualAct(this.driver, args.instruction, {
+          maxSeconds: Number(args.maxSeconds) || 15,
+        });
       case "page.type":
         return this.driver.type(args.elementId, args.text, {
           clear: args.clear !== false,
@@ -268,6 +273,20 @@ export function createAdapterTools(adapter) {
         required: ["path"],
       },
       handler: (args) => run("page.drag", args),
+    },
+    {
+      name: "page.visualAct",
+      description:
+        "Delegate a short pixel-level click or drag instruction (e.g. 'click Apply' or 'drag slider to 75%') on canvas/WebGL/non-DOM UI to the optional local Dexter-1 0.8B visual-motor model strictly inside the browser tab.",
+      input: {
+        type: "object",
+        properties: {
+          instruction: { type: "string", minLength: 1 },
+          maxSeconds: { type: "number" },
+        },
+        required: ["instruction"],
+      },
+      handler: (args) => run("page.visualAct", args),
     },
     {
       name: "page.type",

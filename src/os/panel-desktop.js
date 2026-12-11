@@ -8,7 +8,7 @@
  */
 import { spawn } from "node:child_process";
 import { formatDesktopSnapshot } from "../browser/snapshot.js";
-import { parseKeyChord } from "./computer-use.js";
+import { createComputerUseTools, parseKeyChord } from "./computer-use.js";
 
 export const DESKTOP_TOOLS_DOC = [
   "- WINDOWS APPS (desktop.*): only for installed Windows apps (Calculator, Notepad, File Explorer, Settings, Paint, Word…), never for websites. They run in the background without taking the user's screen.",
@@ -20,6 +20,7 @@ export const DESKTOP_TOOLS_DOC = [
   '- Excel shows the sheet\'s cells under "Cells:" (row numbers, column letters): read values there; no scrolling or Name Box needed.',
   '- Office in the background: Excel: desktop.fill a cell by its name ("B6", text "=SUM(B2:B5)") or click it, then desktop.type/key (Enter, Tab, arrows) work; Word: desktop.key Ctrl+End then desktop.type text and Enter add text at the cursor. desktop.key Ctrl+S saves in Excel, Word and PowerPoint.',
   '- desktop.scroll({ to }): Bring a control or text into view by name ("About", "Windows specifications"), or "end" / "top". Use it for anything below the visible part of a page; clicking a Pane does not scroll.',
+  '- desktop.visualAct({ instruction, app? }): Delegate a short pixel-level click/drag on a canvas or custom-rendered Windows/Electron app (where UIA has no named control) to optional local Dexter-1 0.8B.',
   '- desktop.wait({ text, timeoutMs?: 8000 }): Wait until text appears in the app.  desktop.read({ query? }): Fresh controls and text of the app.',
   '- A value you need but do not see in DESKTOP APP (an edition, a version, a total): desktop.read({ query: "<its label>" }) searches the whole page, off-screen too, and returns the label with the value after it. Never guess a value.',
   '- Optional app on any desktop.* action ({ app: "Notepad" }) switches the target window. Batch several desktop.* actions in one `actions` array (e.g. click Seven, Plus, Two, Equals) — they run in one trip.',
@@ -96,7 +97,7 @@ export function toWorkerSteps(actions, { app = "", fresh = false } = {}) {
 }
 
 export function isDesktopTool(tool) {
-  return /^desktop\.(launch|click|fill|key|type|wait|read|scroll)$/.test(String(tool || ""));
+  return /^desktop\.(launch|click|fill|key|type|wait|read|scroll|visualAct)$/.test(String(tool || ""));
 }
 
 /**
@@ -106,6 +107,42 @@ export function isDesktopTool(tool) {
 export async function runDesktopActions(worker, actions, { app = "", fresh = false } = {}) {
   const t0 = Date.now();
   if (fresh) await worker.call("stop", { clear: true }, 4000).catch(() => {});
+  // Handle desktop.visualAct actions (optional Dexter-1 0.8B pixel-level mouse/drag on canvas/Electron apps)
+  const hasVisual = actions.some((a) => a?.tool === "desktop.visualAct");
+  if (hasVisual) {
+    const cu = createComputerUseTools({ worker });
+    const visualTool = cu.tools.find((t) => t.name === "os.visualAct");
+    const perAction = [];
+    let currentApp = String(app || "");
+    for (const action of actions) {
+      if (action?.tool === "desktop.visualAct") {
+        const a = action.args || {};
+        const targetApp = String(a.app || currentApp || "").trim();
+        const vr = await visualTool.handler({
+          instruction: String(a.instruction || ""),
+          app: targetApp,
+          mode: String(a.mode || "auto"),
+        });
+        perAction.push(vr?.ok ? { ok: true, verdict: "confirmed", ...vr } : { ok: false, verdict: vr?.code || "error", error: vr?.error || "visualAct failed" });
+        if (targetApp) currentApp = targetApp;
+      } else {
+        const single = await runDesktopActions(worker, [action], { app: currentApp, fresh: false });
+        perAction.push(single.results?.[0] || { ok: single.ok, verdict: single.ok ? "confirmed" : "error", error: single.error });
+        if (single.app) currentApp = single.app;
+      }
+    }
+    const snap = await worker.call("snapshot", { app: currentApp || "@last", maxNodes: SNAPSHOT_NODES, maxDepth: SNAPSHOT_DEPTH, disableDiffing: true }, 15000).catch(() => null);
+    const ok = perAction.every((r) => r?.ok !== false);
+    return {
+      ok,
+      stopped: false,
+      results: perAction,
+      app: currentApp,
+      windowTitle: snap?.windowTitle || "",
+      snapshotText: snap && snap.ok !== false ? formatDesktopSnapshot(snap) : "",
+      ms: Date.now() - t0,
+    };
+  }
   const { steps, owner, submits, app: nextApp } = toWorkerSteps(actions, { app });
   const runBatch = async () => {
     try {

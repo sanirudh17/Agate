@@ -1679,6 +1679,37 @@ async function executeBrowserAction(run, action, { transport, showVisuals }) {
     run.statusMessage = `Dexter visual act: ${instruction.slice(0, 32)}…`;
     post({ type: "state", state: "running", message: run.statusMessage });
     try {
+      // Strictly browser-tab image inference via /motor/predict -> in-tab page.clickAt / page.dragAt
+      // (zero OS desktop touch; works in background-parked Chrome windows without moving the user's cursor).
+      const shot = await captureTabScreenshot(run.tabId, { format: "png" }).catch(() => null);
+      if (shot?.data) {
+        const res = await fetch(`${base}/motor/predict`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            imageBase64: shot.data,
+            instruction,
+            viewportWidth: shot.viewport?.width,
+            viewportHeight: shot.viewport?.height,
+            maxSeconds: Number(args.maxSeconds) || 15,
+          }),
+          signal: combineSignal(run.abortController?.signal, 120000),
+        });
+        const pred = await res.json().catch(() => null);
+        if (pred?.ok && Array.isArray(pred.actions) && pred.actions.length) {
+          for (const act of pred.actions) {
+            if (act.type === "drag") {
+              await sendTabMessage(run.tabId, { type: "UA_ACTION", tool: "page.dragAt", args: { x1: act.x1, y1: act.y1, x2: act.x2, y2: act.y2 } }, 12000);
+            } else if (act.type === "click") {
+              await sendTabMessage(run.tabId, { type: "UA_ACTION", tool: "page.clickAt", args: { x: act.x, y: act.y, button: act.button || "left" } }, 12000);
+            } else if (act.type === "move") {
+              await sendTabMessage(run.tabId, { type: "UA_ACTION", tool: "page.hoverAt", args: { x: act.x, y: act.y } }, 12000);
+            }
+          }
+          return { ok: true, verdict: "confirmed", mode: "browser-tab-image", model: "Dexter-1-0.8B", instruction, actions: pred.actions, inferenceSeconds: pred.inferenceSeconds };
+        }
+        if (pred) return { ok: false, verdict: "error", ...pred };
+      }
       const res = await fetch(`${base}/motor/act`, {
         method: "POST",
         headers: { "content-type": "application/json" },

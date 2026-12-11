@@ -46,8 +46,9 @@ Separate from core Agate and your coding-agent planner. Always prefer DOM (`brow
 | Check optional models | `agate model list` / `agate model status dexter` |
 | Install optional GPU model (~9 GB, ~2.6 GB VRAM) | `agate model add dexter` (or `agate install --with-dexter`) |
 | Verify GPU model + MCP chain | `agate model test dexter` |
-| Pixel-level mouse/drag action (CLI) | `agate dexter act "drag the slider to 75%"` |
-| Pixel-level mouse/drag action (MCP) | `browser_click_at({ instruction: "drag the slider to 75%" })` or `browser_screenshot({ grid: true })` + `browser_click_at({ x, y, toX, toY })` |
+| Pixel-level mouse/drag action (Browser MCP) | `browser_click_at({ instruction: "drag the slider to 75%" })` (strictly in-tab image inference; zero OS touch) or `browser_screenshot({ grid: true })` + `browser_click_at({ x, y, toX, toY })` |
+| Pixel-level mouse/drag action (Agent Browser CLI) | `agate visual-act "click the Apply button"` (runs strictly on browser tab screenshot) |
+| Pixel-level mouse/drag action (Computer-Use / Electron) | `agate os visual "drag the slider to 75%" --app "App Title" --allow-os-input` or `agate dexter act "..."` |
 | Remove optional model (keeps core Agate) | `agate model remove dexter` |
 
 ## If a result says

@@ -347,6 +347,16 @@ export async function startDaemonServer({
         });
       }
       if (sub === "stop") return osRegistry.execute("os.stop", { clear: Boolean(payload.clear) });
+      if (sub === "visual" || sub === "visualAct") {
+        return withOptionalSnapshot(
+          await osRegistry.execute("os.visualAct", {
+            instruction: String(payload.instruction ?? ""),
+            ...(payload.app ? { app: String(payload.app) } : {}),
+            ...(payload.mode ? { mode: String(payload.mode) } : {}),
+          }),
+          payload.app || "",
+        );
+      }
       if (sub === "scroll-to" || sub === "scrollTo") {
         return withOptionalSnapshot(await osRegistry.execute("os.scrollTo", { target: payload.target, ...(payload.app ? { app: payload.app } : {}) }));
       }
@@ -782,6 +792,11 @@ export async function startDaemonServer({
           rememberObservation(after);
         } catch {}
         return { ok: true, count: results.length, results, ...(finalChanges ? { changesText: finalChanges } : {}) };
+      }
+      case "visual-act": {
+        const instruction = String(payload.instruction ?? "").trim();
+        if (!instruction) throw new Error("visual-act requires an instruction");
+        return active.adapter.act({ tool: "page.visualAct", args: { instruction } });
       }
       case "tabs": {
         const sub = payload.sub ?? "list";

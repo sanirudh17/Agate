@@ -5,6 +5,7 @@ import { readFile } from "node:fs/promises";
 import { basename, extname, resolve } from "node:path";
 import { CdpDriver, launchChrome } from "../browser/cdp-driver.js";
 import { classifyPageVerdict } from "../browser/verdict.js";
+import { executeBrowserVisualAct } from "../motor/dexter.js";
 import { extractDocumentText, isRichDocumentFile } from "../core/doc-extract.js";
 import { detectHandoffGate, fenceUntrustedContent, PROMPT_INJECTION_FENCE_RULE } from "../core/security.js";
 import { extractYouTubeVideoId, fetchYouTubeTranscript } from "../core/youtube.js";
@@ -820,7 +821,30 @@ export function createAgateMcpHandler({
       return { content: [{ type: "text", text: JSON.stringify(res) }] };
     }
     if (name === "browser_click_at") {
-      const res = await driver.clickAt(Number(args.x), Number(args.y));
+      if (args.instruction && String(args.instruction).trim()) {
+        const res = await executeBrowserVisualAct(driver, String(args.instruction).trim());
+        const postState = res?.ok ? await fastPostState() : undefined;
+        return {
+          ...(res?.ok ? {} : { isError: true }),
+          content: [{ type: "text", text: JSON.stringify(postState ? { ...res, postState } : res) }],
+        };
+      }
+      const act = String(args.action || (args.toX !== undefined && args.toY !== undefined ? "drag" : "click")).toLowerCase();
+      if (act === "drag") {
+        const res = await driver.dragPath([
+          { x: Number(args.x), y: Number(args.y) },
+          { x: Number(args.toX), y: Number(args.toY) },
+        ]);
+        return { content: [{ type: "text", text: JSON.stringify(res) }] };
+      }
+      if (act === "hover") {
+        const res = await driver.hover({ x: Number(args.x), y: Number(args.y) });
+        return { content: [{ type: "text", text: JSON.stringify(res) }] };
+      }
+      const res = await driver.clickPoint(Number(args.x), Number(args.y), {
+        button: act === "right" ? "right" : "left",
+        clickCount: act === "double" ? 2 : 1,
+      });
       return { content: [{ type: "text", text: JSON.stringify(res) }] };
     }
     if (name === "browser_wait") {
@@ -1272,15 +1296,43 @@ export function createAgateMcpHandler({
     }
     if (name === "browser_click_at") {
       if (args.instruction && String(args.instruction).trim()) {
+        const instruction = String(args.instruction).trim();
         const base = String(bridgeUrl).replace(/\/+$/, "");
-        const r = await fetch(`${base}/motor/act`, {
+        const shot = await relayCaller("page.screenshot", { tabId: args.tabId, format: "png" }, relayOpts);
+        if (!shot?.data) {
+          return { isError: true, content: [{ type: "text", text: JSON.stringify({ ok: false, error: "Could not capture browser tab screenshot for Dexter" }) }] };
+        }
+        const r = await fetch(`${base}/motor/predict`, {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ instruction: String(args.instruction).trim() }),
-          signal: AbortSignal.timeout(50000),
+          body: JSON.stringify({
+            imageBase64: shot.data,
+            instruction,
+            viewportWidth: shot.viewport?.width,
+            viewportHeight: shot.viewport?.height,
+          }),
+          signal: AbortSignal.timeout(150000),
         });
-        const data = await r.json().catch(() => ({ ok: false, error: `HTTP ${r.status}` }));
-        return { ...(data?.ok ? {} : { isError: true }), content: [{ type: "text", text: JSON.stringify(data) }] };
+        const pred = await r.json().catch(() => ({ ok: false, error: `HTTP ${r.status}` }));
+        if (!pred?.ok || !Array.isArray(pred.actions) || !pred.actions.length) {
+          return { isError: true, content: [{ type: "text", text: JSON.stringify(pred) }] };
+        }
+        const dispatched = [];
+        for (const a of pred.actions) {
+          if (a.type === "drag") {
+            await relayCaller("page.dragAt", { x1: a.x1, y1: a.y1, x2: a.x2, y2: a.y2, tabId: shot.tabId ?? args.tabId }, relayOpts);
+            dispatched.push(a);
+          } else if (a.type === "click") {
+            await relayCaller("page.clickAt", { x: a.x, y: a.y, ...(a.button === "right" ? { button: "right" } : {}), tabId: shot.tabId ?? args.tabId }, relayOpts);
+            dispatched.push(a);
+          } else if (a.type === "move") {
+            await relayCaller("page.hoverAt", { x: a.x, y: a.y, tabId: shot.tabId ?? args.tabId }, relayOpts);
+            dispatched.push(a);
+          }
+        }
+        return {
+          content: [{ type: "text", text: JSON.stringify({ ok: true, mode: "browser-tab-image", model: "Dexter-1-0.8B", instruction, tabId: shot.tabId ?? args.tabId, actions: dispatched, inferenceSeconds: pred.inferenceSeconds }) }],
+        };
       }
       const act = String(args.action || (args.toX !== undefined && args.toY !== undefined ? "drag" : "click")).toLowerCase();
       if (act === "drag") {

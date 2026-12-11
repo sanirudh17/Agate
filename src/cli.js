@@ -576,6 +576,10 @@ async function commandDaemon(command, args) {
       payload: { sub, url: args._[2], targetId: args._[2] },
       autoStart: false,
     });
+  } else if (command === "visual-act") {
+    const instruction = args._.slice(1).join(" ").trim() || String(args.instruction || "").trim();
+    if (!instruction) throw new Error('Usage: agate visual-act "<short mouse/drag instruction>"');
+    res = await callSessionDaemon({ ...common, command: "visual-act", payload: { instruction } });
   } else if (command === "close") {
     res = await callSessionDaemon({ ...common, command: "close", payload: {}, autoStart: false });
   } else if (command === "os") {
@@ -711,6 +715,11 @@ async function commandDaemon(command, args) {
     } else if (sub === "screenshot") {
       payload.app = args.app;
       payload.path = args.out ?? args._[2];
+    } else if (sub === "visual" || sub === "visual-act" || sub === "visualAct") {
+      payload.sub = "visual";
+      payload.instruction = args._.slice(2).join(" ").trim() || String(args.instruction || "").trim();
+      if (args.app) payload.app = args.app;
+      if (args.mode) payload.mode = args.mode;
     }
     res = await callSessionDaemon({ ...common, command: "os", payload, autoStart: true });
     if (args.close) {
@@ -786,6 +795,7 @@ const DAEMON_COMMANDS = new Set([
   "get",
   "wait-change",
   "screenshot",
+  "visual-act",
   "batch",
   "tabs",
   "os",

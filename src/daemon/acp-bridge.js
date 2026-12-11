@@ -21,7 +21,7 @@ import {
 } from "../os/window-peek.js";
 import { classifyPageVerdict } from "../browser/verdict.js";
 import { SiteAtlas } from "../core/site-atlas.js";
-import { detectDexterInstallation, DexterMotorClient } from "../motor/dexter.js";
+import { detectDexterInstallation, DexterImageMotor, DexterMotorClient } from "../motor/dexter.js";
 import { recalledRelayBrowser, rememberRelayBrowser } from "../core/agate-browser.js";
 import { discoverProviders, getProviderSpec } from "./provider-registry.js";
 
@@ -544,6 +544,7 @@ export async function startAcpBridge({
   let dexterStatusCache = null;
   let dexterStatusAt = 0;
   let dexterClient = customDexterClient ?? null;
+  let dexterImageMotor = null;
   async function getDexterStatus(fresh = false) {
     if (!fresh && dexterStatusCache && Date.now() - dexterStatusAt < 30000) return dexterStatusCache;
     dexterStatusCache = dexterDetector
@@ -1449,10 +1450,50 @@ export async function startAcpBridge({
         return;
       }
 
+      if (req.method === "POST" && urlPath === "/motor/predict") {
+        const instruction = String(body.instruction || "").trim();
+        if (!instruction || (!body.imageBase64 && !body.imagePath)) {
+          sendJson(req, res, 400, { ok: false, error: "Missing required fields: instruction and imageBase64 (or imagePath)" });
+          return;
+        }
+        const status = await getDexterStatus(false);
+        if (!dexterImageMotor) {
+          if (!status?.available || !status.installDir) {
+            sendJson(req, res, 503, {
+              ok: false,
+              code: "DEXTER_UNAVAILABLE",
+              error: `Dexter-1 0.8B is not installed or configured. ${status?.hint || ""}`,
+              dexter: status,
+            });
+            return;
+          }
+          dexterImageMotor = new DexterImageMotor({ installDir: status.installDir });
+        }
+        const result = await enqueue(() =>
+          dexterImageMotor.predict({
+            imageBase64: body.imageBase64,
+            imagePath: body.imagePath,
+            instruction,
+            viewportWidth: body.viewportWidth ?? body.viewport?.width,
+            viewportHeight: body.viewportHeight ?? body.viewport?.height,
+            cursorX: body.cursorX,
+            cursorY: body.cursorY,
+            maxSeconds: Number(body.maxSeconds) || 15,
+            timeoutMs: Number(body.timeoutMs) || 150000,
+          }),
+        );
+        sendJson(req, res, 200, result);
+        return;
+      }
+
       if (req.method === "POST" && urlPath === "/motor/close") {
         if (dexterClient) {
           await dexterClient.close().catch(() => {});
           if (!customDexterClient) dexterClient = null;
+        }
+        if (dexterImageMotor) {
+          await dexterImageMotor.close().catch(() => {});
+          dexterImageMotor = null;
         }
         sendJson(req, res, 200, { ok: true, closed: true });
         return;
@@ -1636,6 +1677,7 @@ export async function startAcpBridge({
       clearInterval(brainSweep);
       await unparkAllBrowserWindows().catch(() => {});
       await dexterClient?.close?.().catch(() => {});
+      await dexterImageMotor?.close?.().catch(() => {});
       await new Promise((resolve) => server.close(() => resolve()));
       osWorker?.close?.();
       panelOsWorker?.close?.();

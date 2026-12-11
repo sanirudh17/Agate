@@ -788,4 +788,13 @@ test("Electron/OS worker & browser/MCP speed optimizations preserve all safety i
   const mcpSrc = readFileSync("src/mcp/server.js", "utf8");
   assert.match(mcpSrc, /resolveDirectOrObserve/, "MCP CDP handlers must skip pre-action observe when elementId is already known");
   assert.match(mcpSrc, /fastPostState/, "MCP click/type must use lightweight postState instead of full second observe");
+  assert.match(mcpSrc, /\/motor\/predict/, "Browser MCP instruction mode must use strictly browser-tab /motor/predict");
+  assert.match(mcpSrc, /executeBrowserVisualAct/, "Browser MCP CDP click_at must route instruction through executeBrowserVisualAct");
+
+  const cuSrc = readFileSync("src/os/computer-use.js", "utf8");
+  assert.match(cuSrc, /name:\s*"os\.visualAct"/, "Computer-Use must expose os.visualAct for Dexter-1 0.8B");
+  const pdSrc = readFileSync("src/os/panel-desktop.js", "utf8");
+  assert.match(pdSrc, /desktop\.visualAct/, "Panel desktop agent must support desktop.visualAct");
+  const baseSrc = readFileSync("src/adapters/base.js", "utf8");
+  assert.match(baseSrc, /page\.visualAct/, "Agent Browser BaseAdapter must expose page.visualAct");
 });

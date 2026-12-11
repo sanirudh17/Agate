@@ -16,7 +16,10 @@ import { open as openFile } from "node:fs/promises";
 import net from "node:net";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { killTree } from "../core/kill-tree.js";
+
+const IMAGE_WORKER_SCRIPT = join(dirname(fileURLToPath(import.meta.url)), "dexter-image-worker.py");
 
 export const DEXTER_WINDOWS_REPO = "https://github.com/Pirog17000/dexter-windows.git";
 export const DEXTER_UPSTREAM_REPO = "https://github.com/Steelman-Labs/dexter.git";
@@ -429,6 +432,238 @@ export class DexterMotorClient {
     }
     return { ok: true, closed: true };
   }
+}
+
+/**
+ * Persistent in-memory image-inference client for Dexter-1 0.8B (`dexter-image-worker.py`).
+ *
+ * Unlike desktop `DexterMotorClient.act()`, this NEVER touches live OS BitBlt or the user's
+ * physical mouse — it predicts click/drag coordinates strictly from a browser tab or window
+ * screenshot on your local NVIDIA GPU (0.4-1.6s warm), keeping GPU VRAM warm across calls
+ * and releasing it cleanly after `idleMs` of inactivity.
+ */
+export class DexterImageMotor {
+  #installDir;
+  #pythonBin;
+  #env;
+  #idleMs;
+  #proc = null;
+  #startPromise = null;
+  #buffer = "";
+  #nextId = 1;
+  #pending = new Map();
+  #idleTimer = null;
+
+  constructor({ installDir, pythonBin = null, env = process.env, idleMs = 10 * 60 * 1000 } = {}) {
+    this.#installDir = installDir;
+    this.#pythonBin = pythonBin || (installDir ? join(installDir, "env", "Scripts", "python.exe") : null);
+    this.#env = env;
+    this.#idleMs = idleMs;
+  }
+
+  get isRunning() {
+    return Boolean(this.#proc && this.#proc.exitCode === null);
+  }
+
+  #touchIdle() {
+    if (!this.#idleMs) return;
+    clearTimeout(this.#idleTimer);
+    this.#idleTimer = setTimeout(() => {
+      void this.close().catch(() => {});
+    }, this.#idleMs);
+    this.#idleTimer.unref?.();
+  }
+
+  async #ensureStarted() {
+    if (this.isRunning) return;
+    if (this.#startPromise) return this.#startPromise;
+    if (!this.#installDir || !this.#pythonBin || !existsSync(this.#pythonBin)) {
+      throw new Error(`Dexter-1 Python runtime not found. ${DEXTER_INSTALL_HINT}`);
+    }
+    this.#startPromise = new Promise((resolveStart, rejectStart) => {
+      const child = spawn(this.#pythonBin, ["-I", IMAGE_WORKER_SCRIPT], {
+        cwd: this.#installDir,
+        env: { ...this.#env, DEXTER_HOME: this.#installDir },
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+      });
+      this.#proc = child;
+      this.#buffer = "";
+      let ready = false;
+      let stderr = "";
+      const timer = setTimeout(() => {
+        if (!ready) rejectStart(new Error(`Dexter image worker startup timed out: ${stderr.slice(-400)}`));
+      }, 20000);
+
+      child.stdout.setEncoding("utf8");
+      child.stdout.on("data", (chunk) => {
+        this.#buffer += chunk;
+        let idx;
+        while ((idx = this.#buffer.indexOf("\n")) >= 0) {
+          const line = this.#buffer.slice(0, idx).trim();
+          this.#buffer = this.#buffer.slice(idx + 1);
+          if (!line.startsWith("{")) continue;
+          let msg;
+          try {
+            msg = JSON.parse(line);
+          } catch {
+            continue;
+          }
+          if (!ready && msg.ready) {
+            ready = true;
+            clearTimeout(timer);
+            resolveStart();
+            continue;
+          }
+          const p = this.#pending.get(msg.id);
+          if (!p) continue;
+          this.#pending.delete(msg.id);
+          clearTimeout(p.timer);
+          p.resolve(msg);
+        }
+      });
+
+      child.stderr.setEncoding("utf8");
+      child.stderr.on("data", (chunk) => {
+        stderr = (stderr + chunk).slice(-3000);
+      });
+
+      child.on("exit", (code) => {
+        clearTimeout(timer);
+        const err = new Error(`Dexter image worker exited (code ${code}): ${stderr.slice(-400)}`);
+        if (!ready) rejectStart(err);
+        for (const p of this.#pending.values()) {
+          clearTimeout(p.timer);
+          p.reject(err);
+        }
+        this.#pending.clear();
+        this.#proc = null;
+        this.#startPromise = null;
+      });
+    });
+    return this.#startPromise;
+  }
+
+  async #call(payload, timeoutMs = 150000) {
+    await this.#ensureStarted();
+    this.#touchIdle();
+    const id = this.#nextId++;
+    return new Promise((resolveCall, rejectCall) => {
+      const timer = setTimeout(() => {
+        this.#pending.delete(id);
+        rejectCall(new Error(`Dexter image worker op "${payload.op}" timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      this.#pending.set(id, { resolve: resolveCall, reject: rejectCall, timer });
+      this.#proc.stdin.write(`${JSON.stringify({ id, ...payload })}\n`);
+    });
+  }
+
+  async predict({ imageBase64, imagePath, instruction, viewportWidth, viewportHeight, cursorX, cursorY, maxSeconds = 15, timeoutMs = 150000 } = {}) {
+    const prompt = String(instruction ?? "").trim();
+    if (!prompt) return { ok: false, code: "INVALID_INSTRUCTION", error: "instruction is required" };
+    return this.#call(
+      {
+        op: "predict",
+        ...(imageBase64 ? { imageBase64 } : {}),
+        ...(imagePath ? { imagePath } : {}),
+        instruction: prompt,
+        ...(viewportWidth ? { viewportWidth: Number(viewportWidth) } : {}),
+        ...(viewportHeight ? { viewportHeight: Number(viewportHeight) } : {}),
+        ...(cursorX !== undefined ? { cursorX: Number(cursorX) } : {}),
+        ...(cursorY !== undefined ? { cursorY: Number(cursorY) } : {}),
+        maxSeconds,
+      },
+      timeoutMs,
+    );
+  }
+
+  async close() {
+    clearTimeout(this.#idleTimer);
+    if (this.isRunning) {
+      await this.#call({ op: "close" }, 5000).catch(() => {});
+    }
+    const proc = this.#proc;
+    this.#proc = null;
+    this.#startPromise = null;
+    if (proc && proc.exitCode === null) {
+      try { proc.stdin?.end?.(); } catch {}
+      try { killTree(proc); } catch {
+        try { proc.kill(); } catch {}
+      }
+      proc.unref?.();
+    }
+    return { ok: true, closed: true };
+  }
+}
+
+let sharedImageMotor = null;
+
+export async function getSharedDexterImageMotor({ env = process.env, homeDir = homedir() } = {}) {
+  if (sharedImageMotor?.isRunning) return sharedImageMotor;
+  const info = await detectDexterInstallation({ env, homeDir });
+  if (!info.available || !info.installDir) return null;
+  sharedImageMotor = new DexterImageMotor({ installDir: info.installDir, env });
+  return sharedImageMotor;
+}
+
+export async function closeSharedDexterImageMotor() {
+  if (!sharedImageMotor) return;
+  const m = sharedImageMotor;
+  sharedImageMotor = null;
+  await m.close().catch(() => {});
+}
+
+/**
+ * Execute a Dexter-1 0.8B visual-motor instruction strictly inside a CdpDriver tab
+ * (zero OS desktop touch, works in headless, background, and active Chrome windows).
+ */
+export async function executeBrowserVisualAct(driver, instruction, { motor = null, maxSeconds = 15 } = {}) {
+  const prompt = String(instruction ?? "").trim();
+  if (!prompt) return { ok: false, code: "INVALID_INSTRUCTION", error: "instruction is required" };
+  const imgMotor = motor || (await getSharedDexterImageMotor());
+  if (!imgMotor) {
+    return { ok: false, code: "DEXTER_NOT_INSTALLED", error: `Dexter-1 0.8B is not installed. ${DEXTER_INSTALL_HINT}` };
+  }
+  const t0 = performance.now();
+  const [shot, vp] = await Promise.all([
+    driver.screenshot({ format: "png", fromSurface: true }),
+    driver.evaluate("({ width: window.innerWidth || 1280, height: window.innerHeight || 720 })").catch(() => ({ width: 1280, height: 720 })),
+  ]);
+  const pred = await imgMotor.predict({
+    imageBase64: shot.data,
+    instruction: prompt,
+    viewportWidth: vp?.width || 1280,
+    viewportHeight: vp?.height || 720,
+    maxSeconds,
+  });
+  if (!pred?.ok) return { ok: false, model: "Dexter-1-0.8B", instruction: prompt, error: pred?.error || "Dexter prediction failed" };
+
+  const dispatched = [];
+  for (const act of pred.actions || []) {
+    if (act.type === "drag") {
+      await driver.dragPath([
+        { x: act.x1, y: act.y1 },
+        { x: act.x2, y: act.y2 },
+      ]);
+      dispatched.push(act);
+    } else if (act.type === "click") {
+      await driver.clickPoint(act.x, act.y, { button: act.button || "left", clickCount: 1 });
+      dispatched.push(act);
+    } else if (act.type === "move") {
+      await driver.hover({ x: act.x, y: act.y });
+      dispatched.push(act);
+    }
+  }
+  return {
+    ok: true,
+    verdict: "confirmed",
+    mode: "browser-tab-image",
+    model: "Dexter-1-0.8B",
+    instruction: prompt,
+    actions: dispatched,
+    inferenceSeconds: pred.inferenceSeconds,
+    elapsedMs: Math.round(performance.now() - t0),
+  };
 }
 
 function defaultRunSync(cmd, args, { cwd, env, inherit = false, timeout = 30 * 60 * 1000 } = {}) {

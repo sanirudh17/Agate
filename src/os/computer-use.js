@@ -1,8 +1,14 @@
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  detectDexterInstallation,
+  DexterMotorClient,
+  DEXTER_INSTALL_HINT,
+  getSharedDexterImageMotor,
+} from "../motor/dexter.js";
 
 const WORKER_SCRIPT = join(dirname(fileURLToPath(import.meta.url)), "win32-uia-worker.ps1");
 
@@ -688,6 +694,86 @@ export function createComputerUseTools({
         handler: async ({ app, path } = {}) => {
           ensureWindows();
           return worker.call("screenshot", { ...(app ? { app } : {}), ...(path ? { path } : {}) }, 20000);
+        },
+      },
+      {
+        name: "os.visualAct",
+        description:
+          "Delegate a short pixel-level click or drag instruction on a Windows or Electron app (canvas, custom UI, sliders) to the optional local Dexter-1 0.8B visual-motor model.",
+        permission: "os",
+        input: {
+          type: "object",
+          properties: {
+            instruction: { type: "string", minLength: 1 },
+            app: { type: "string" },
+            mode: { type: "string", enum: ["auto", "image", "desktop"] },
+            timeoutMs: { type: "integer" },
+          },
+          required: ["instruction"],
+        },
+        handler: async ({ instruction, app = "", mode = "auto", timeoutMs = 60000 } = {}) => {
+          ensureWindows();
+          const prompt = String(instruction ?? "").trim();
+          if (!prompt) return { ok: false, code: "INVALID_INSTRUCTION", error: "instruction is required" };
+          const info = await detectDexterInstallation();
+          if (!info.available) {
+            return { ok: false, code: "DEXTER_NOT_INSTALLED", error: `Dexter-1 0.8B is not installed. ${DEXTER_INSTALL_HINT}` };
+          }
+          // 1) Try native live-desktop Dexter MCP first when requested (auto/desktop)
+          if (mode !== "image" && info.command) {
+            const client = new DexterMotorClient({ command: info.command, args: info.args, idleMs: 0 });
+            try {
+              const live = await client.act({ instruction: prompt, ...(app ? { window: app } : {}), timeoutMs });
+              if (live?.ok) return live;
+              const bitbltBlocked = /Windows did not let|ACCESS_DENIED|cannot capture/i.test(`${live?.error || ""} ${live?.summary || ""}`);
+              if (mode === "desktop" || !bitbltBlocked) return live;
+            } finally {
+              await client.close().catch(() => {});
+            }
+          }
+          // 2) Window-screenshot fallback (works on occluded Electron/native windows via PrintWindow + DexterImageMotor)
+          const imgMotor = await getSharedDexterImageMotor();
+          if (!imgMotor) {
+            return { ok: false, code: "DEXTER_NOT_INSTALLED", error: `Dexter-1 0.8B image runtime unavailable. ${DEXTER_INSTALL_HINT}` };
+          }
+          const tmpShot = join(tmpdir(), `agate-os-visual-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.png`);
+          try {
+            const shot = await worker.call("screenshot", { ...(app ? { app } : {}), path: tmpShot }, 20000);
+            if (!shot?.ok || !existsSync(tmpShot)) {
+              return { ok: false, code: "SCREENSHOT_FAILED", error: shot?.error || "Failed to capture app/desktop screenshot for Dexter" };
+            }
+            const ox = Number(shot.x ?? shot.left ?? 0) || 0;
+            const oy = Number(shot.y ?? shot.top ?? 0) || 0;
+            const pred = await imgMotor.predict({
+              imagePath: tmpShot,
+              instruction: prompt,
+              viewportWidth: Number(shot.width) || undefined,
+              viewportHeight: Number(shot.height) || undefined,
+            });
+            if (!pred?.ok) return { ok: false, model: "Dexter-1-0.8B", instruction: prompt, error: pred?.error || "Dexter image prediction failed" };
+            const executed = [];
+            for (const act of pred.actions || []) {
+              if (act.type === "drag") {
+                await worker.call("drag", { x1: ox + act.x1, y1: oy + act.y1, x2: ox + act.x2, y2: oy + act.y2, steps: 16 });
+                executed.push({ ...act, screenX1: ox + act.x1, screenY1: oy + act.y1, screenX2: ox + act.x2, screenY2: oy + act.y2 });
+              } else if (act.type === "click") {
+                await worker.call("click", { x: ox + act.x, y: oy + act.y, button: act.button || "left", clicks: 1 });
+                executed.push({ ...act, screenX: ox + act.x, screenY: oy + act.y });
+              }
+            }
+            return {
+              ok: true,
+              verdict: "confirmed",
+              mode: "window-image-dexter",
+              model: "Dexter-1-0.8B",
+              instruction: prompt,
+              ...(app ? { app } : {}),
+              actions: executed,
+              inferenceSeconds: pred.inferenceSeconds,
+            };
+          } finally {
+            try { unlinkSync(tmpShot); } catch {}
+          }
         },
       },
     ],
