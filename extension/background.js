@@ -562,8 +562,10 @@ async function enrichNonInteractiveObservation(run, obs) {
   if (tab?.active && typeof tab.windowId === "number") {
     try {
       // In Agate's background window this call can take minutes or never return: time-box it.
-      const dataUrl = await withTimeout(chrome.tabs.captureVisibleTab(tab.windowId, { format: "jpeg", quality: 72 }), 1500, "captureVisibleTab timed out");
-      const m = String(dataUrl || "").match(/^data:image\/jpeg;base64,(.+)$/);
+      const rawUrl = await withTimeout(chrome.tabs.captureVisibleTab(tab.windowId, { format: "jpeg", quality: 72 }), 1500, "captureVisibleTab timed out");
+      // Overlay a CSS-pixel coordinate grid for canvas/non-HTML pages so multimodal brains pick exact coordinates.
+      const gridded = await annotateScreenshotWithGrid(rawUrl, { viewport: obs?.viewport, step: 100, format: "jpeg", quality: 75 }).catch(() => rawUrl);
+      const m = String(gridded || rawUrl || "").match(/^data:image\/jpeg;base64,(.+)$/);
       if (m) result.screenshotBase64 = m[1];
     } catch {
       /* restricted capture on some internal views — UIA fallback below still works */
@@ -894,6 +896,279 @@ function isDuplicateNav(tool, targetUrl, currentUrl, lastNavigatedUrl) {
   return false;
 }
 
+function parseCrossOriginRef(id) {
+  const m = /^@?f(\d+)(e\d+)$/i.exec(String(id ?? "").trim());
+  if (!m) return null;
+  return { frameId: Number(m[1]), localId: m[2].toLowerCase() };
+}
+
+/**
+ * Inspect visible cross-origin iframes (embedded comment widgets, video players, forms, maps)
+ * via MV3 chrome.scripting.executeScript({ allFrames: true }) — zero debugger infobar.
+ * Strictly skips CAPTCHA/bot-wall frames (surfacing them as human handoff instead) and
+ * masks password/card/OTP fields just like content.js.
+ */
+async function observeCrossOriginFrames(tabId, topObs) {
+  if (!topObs || typeof chrome?.scripting?.executeScript !== "function") return topObs;
+  let topOrigin = "";
+  try {
+    topOrigin = new URL(topObs.url || "").origin;
+  } catch {
+    topOrigin = "";
+  }
+  let results = null;
+  try {
+    results = await withTimeout(
+      chrome.scripting.executeScript({
+        target: { tabId, allFrames: true },
+        args: [topOrigin],
+        func: (parentOrigin) => {
+          try {
+            if (window === window.top) return null;
+            const url = location.href || "";
+            if (!url || url === "about:blank" || url.startsWith("javascript:")) return null;
+            const origin = location.origin || "";
+            if (parentOrigin && origin === parentOrigin) return null;
+            const vw = window.innerWidth || 0;
+            const vh = window.innerHeight || 0;
+            if (vw < 40 || vh < 30) return null;
+            const CAPTCHA_RE = /challenges\.cloudflare\.com|recaptcha|hcaptcha|arkoselabs|funcaptcha|captcha-delivery\.com|awswaf/i;
+            if (CAPTCHA_RE.test(url)) {
+              const kind = /challenges\.cloudflare\.com/i.test(url) ? "cloudflare" : "captcha";
+              return { captchaFrame: true, kind, origin, url };
+            }
+            const clean = (s) => String(s ?? "").replace(/\s+/g, " ").trim();
+            const isSecret = (el) => {
+              const t = String(el.type || "").toLowerCase();
+              if (t === "password") return true;
+              const ac = String(el.getAttribute?.("autocomplete") || "").toLowerCase();
+              if (/\b(cc-number|cc-csc|cc-exp|one-time-code|current-password|new-password)\b/.test(ac)) return true;
+              const hint = `${el.name || ""} ${el.id || ""} ${el.getAttribute?.("aria-label") || ""} ${el.placeholder || ""}`;
+              return /\b(card.?number|cvv|cvc|security.?code|passcode|otp|one-time)\b/i.test(hint);
+            };
+            const SEL = [
+              "a[href]", "button", "input:not([type='hidden'])", "textarea", "select",
+              "[role='button']", "[role='link']", "[role='checkbox']", "[role='radio']",
+              "[role='tab']", "[role='textbox']", "[role='combobox']", "[role='switch']",
+              "[role='slider']", "[contenteditable='true']",
+            ].join(",");
+            const map = new Map();
+            const elements = [];
+            let idx = 0;
+            for (const el of document.querySelectorAll(SEL)) {
+              if (elements.length >= 25) break;
+              const r = el.getBoundingClientRect();
+              if (r.width < 6 || r.height < 6 || r.bottom < 0 || r.top > vh + 80) continue;
+              const st = getComputedStyle(el);
+              if (st.display === "none" || st.visibility === "hidden" || Number(st.opacity) === 0) continue;
+              idx += 1;
+              const localId = `e${idx}`;
+              map.set(localId, el);
+              const tag = el.tagName.toLowerCase();
+              const secret = isSecret(el);
+              const label = clean(
+                el.getAttribute("aria-label") ||
+                  el.getAttribute("title") ||
+                  el.getAttribute("placeholder") ||
+                  el.labels?.[0]?.innerText ||
+                  el.innerText ||
+                  el.value ||
+                  "",
+              ).slice(0, 100);
+              const rawVal = "value" in el ? String(el.value ?? "") : el.isContentEditable ? clean(el.innerText || "") : "";
+              elements.push({
+                localId,
+                tag,
+                type: tag === "input" ? (el.type || "text").toLowerCase() : el.isContentEditable ? "contenteditable" : undefined,
+                role: el.getAttribute("role") || undefined,
+                label: label || undefined,
+                text: clean(el.innerText || "").slice(0, 100) || undefined,
+                value: secret ? (rawVal ? "[REDACTED]" : "") : rawVal ? rawVal.slice(0, 80) : undefined,
+                placeholder: clean(el.getAttribute("placeholder") || "").slice(0, 60) || undefined,
+                disabled: Boolean(el.disabled || el.getAttribute("aria-disabled") === "true") || undefined,
+                checked: typeof el.checked === "boolean" && (el.type === "checkbox" || el.type === "radio") ? el.checked : undefined,
+                secret: secret || undefined,
+              });
+            }
+            window.__agateFrameEls = map;
+            const text = clean(document.body?.innerText || "").slice(0, 1200);
+            if (!elements.length && text.length < 20) return null;
+            return { origin, url, elements, text };
+          } catch {
+            return null;
+          }
+        },
+      }),
+      1500,
+      "cross-origin frame observe timed out",
+    );
+  } catch {
+    return topObs;
+  }
+  if (!Array.isArray(results) || !results.length) return topObs;
+
+  const frames = [];
+  const extraEls = [];
+  const extraTexts = [];
+  let handoff = topObs.handoff || null;
+
+  for (const r of results) {
+    if (!r || !r.frameId || !r.result) continue;
+    if (r.result.captchaFrame) {
+      if (!handoff) {
+        handoff = {
+          required: true,
+          kind: r.result.kind || "captcha",
+          reason: `Embedded ${r.result.kind || "verification"} frame (${r.result.origin}) detected — complete it manually, then resume.`,
+        };
+      }
+      continue;
+    }
+    if (frames.length >= 8) continue;
+    const fid = r.frameId;
+    const origin = r.result.origin || r.result.url || `frame-${fid}`;
+    const els = Array.isArray(r.result.elements) ? r.result.elements : [];
+    frames.push({ frameId: fid, origin, url: r.result.url || "", elementCount: els.length });
+    for (const el of els) {
+      const id = `f${fid}${el.localId}`;
+      extraEls.push({
+        ...el,
+        id,
+        ref: `@${id}`,
+        frameId: fid,
+        frameOrigin: origin,
+      });
+    }
+    if (r.result.text) {
+      extraTexts.push(`[Embedded frame f${fid} (${origin})]\n${r.result.text}`);
+    }
+  }
+
+  if (!frames.length && !handoff) return topObs;
+  return {
+    ...topObs,
+    elements: [...(topObs.elements || []), ...extraEls],
+    text: [topObs.text || "", ...extraTexts].filter(Boolean).join("\n\n").slice(0, 6000),
+    ...(frames.length ? { frames } : {}),
+    ...(handoff ? { handoff } : {}),
+  };
+}
+
+/**
+ * Execute an action (`page.click`, `page.type`, `page.select`, `page.press`, `page.scroll`)
+ * directly inside a cross-origin child frame targeted by `f<frameId>e<N>`.
+ */
+async function actInCrossOriginFrame(tabId, frameId, localId, action) {
+  if (typeof chrome?.scripting?.executeScript !== "function") {
+    return { ok: false, verdict: "error", error: "chrome.scripting unavailable for cross-origin frame action" };
+  }
+  try {
+    const res = await withTimeout(
+      chrome.scripting.executeScript({
+        target: { tabId, frameIds: [frameId] },
+        args: [localId, action],
+        func: (elId, act) => {
+          const clean = (s) => String(s ?? "").replace(/\s+/g, " ").trim();
+          const tool = act?.tool || "";
+          const args = act?.args || {};
+          if (tool === "page.scroll") {
+            const dx = Number(args.dx ?? 0);
+            const dy = Number(args.dy ?? 400);
+            const beforeY = window.scrollY;
+            window.scrollBy(dx, dy);
+            return { ok: true, verdict: window.scrollY !== beforeY ? "confirmed" : "no movement", frameScrollY: window.scrollY };
+          }
+          if (tool === "page.press") {
+            const key = String(args.key || "Enter");
+            const active = document.activeElement || document.body;
+            active?.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+            active?.dispatchEvent(new KeyboardEvent("keyup", { key, bubbles: true, cancelable: true }));
+            return { ok: true, verdict: "confirmed", key };
+          }
+          const map = window.__agateFrameEls;
+          const el = map && map.get(elId);
+          if (!el || !el.isConnected) {
+            const available = map
+              ? [...map.entries()]
+                  .filter(([, n]) => n && n.isConnected)
+                  .slice(0, 5)
+                  .map(([k, n]) => `${k} (${clean(n.getAttribute?.("aria-label") || n.innerText || n.placeholder || n.tagName).slice(0, 40)})`)
+              : [];
+            return {
+              ok: false,
+              code: "STALE_REF",
+              verdict: "error",
+              error: `STALE_REF: Frame element ${elId} not found.${available.length ? ` Closest in frame: ${available.join(", ")}` : ""}`,
+            };
+          }
+          const isSecret = () => {
+            const t = String(el.type || "").toLowerCase();
+            if (t === "password") return true;
+            const ac = String(el.getAttribute?.("autocomplete") || "").toLowerCase();
+            if (/\b(cc-number|cc-csc|cc-exp|one-time-code|current-password|new-password)\b/.test(ac)) return true;
+            const hint = `${el.name || ""} ${el.id || ""} ${el.getAttribute?.("aria-label") || ""} ${el.placeholder || ""}`;
+            return /\b(card.?number|cvv|cvc|security.?code|passcode|otp|one-time)\b/i.test(hint);
+          };
+          el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+          if (typeof el.focus === "function") el.focus({ preventScroll: true });
+          if (tool === "page.click") {
+            const r = el.getBoundingClientRect();
+            const opts = { bubbles: true, cancelable: true, view: window, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 };
+            el.dispatchEvent(new PointerEvent("pointerdown", opts));
+            el.dispatchEvent(new MouseEvent("mousedown", opts));
+            el.dispatchEvent(new PointerEvent("pointerup", opts));
+            el.dispatchEvent(new MouseEvent("mouseup", opts));
+            if (typeof el.click === "function") el.click();
+            else el.dispatchEvent(new MouseEvent("click", opts));
+            return { ok: true, verdict: "confirmed", clicked: elId, frame: location.origin };
+          }
+          if (tool === "page.type") {
+            if (isSecret()) {
+              return { ok: false, code: "SECRET_FIELD", verdict: "handoff", error: "Password, payment card, and OTP fields inside embedded frames require the user." };
+            }
+            const text = String(args.text ?? "");
+            if (el.isContentEditable) {
+              if (args.clear !== false) el.textContent = "";
+              document.execCommand("insertText", false, text);
+            } else if ("value" in el) {
+              const proto = el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+              const desc = Object.getOwnPropertyDescriptor(proto, "value");
+              const next = args.clear !== false ? text : `${el.value || ""}${text}`;
+              if (desc?.set) desc.set.call(el, next);
+              else el.value = next;
+              el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }));
+              el.dispatchEvent(new Event("change", { bubbles: true }));
+            }
+            if (args.submit) {
+              el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+              el.dispatchEvent(new KeyboardEvent("keyup", { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+            }
+            return { ok: true, verdict: "confirmed", typed: text.length, frame: location.origin };
+          }
+          if (tool === "page.select") {
+            const want = String(args.value ?? "").trim().toLowerCase();
+            if (el.tagName === "SELECT") {
+              const opt = [...el.options].find((o) => o.value.toLowerCase() === want || clean(o.text).toLowerCase() === want || clean(o.text).toLowerCase().includes(want));
+              if (!opt) return { ok: false, verdict: "error", error: `Option "${args.value}" not found in embedded select` };
+              el.value = opt.value;
+              el.dispatchEvent(new Event("input", { bubbles: true }));
+              el.dispatchEvent(new Event("change", { bubbles: true }));
+              return { ok: true, verdict: "confirmed", selected: opt.value, frame: location.origin };
+            }
+            return { ok: false, verdict: "error", error: "Embedded element is not a <select>" };
+          }
+          return { ok: false, verdict: "error", error: `Unsupported cross-origin frame tool: ${tool}` };
+        },
+      }),
+      8000,
+      "cross-origin frame action timed out",
+    );
+    return res?.[0]?.result || { ok: false, verdict: "error", error: `Cross-origin frame f${frameId} did not answer (it may have navigated or closed)` };
+  } catch (err) {
+    return { ok: false, verdict: "error", error: `Cross-origin frame f${frameId} action failed: ${err?.message || err}` };
+  }
+}
+
 function computeObsFingerprint(obs) {
   const vals = (obs.elements || [])
     .filter((el) => el.value || el.checked)
@@ -1082,10 +1357,54 @@ async function activateRunTab(run, nextTabId, { transport, showVisuals, pushPrev
 }
 
 /**
+ * Park Agate's minimized agent window underneath the user's apps for the remainder of the run
+ * (SW_SHOWNOACTIVATE + HWND_BOTTOM via the local bridge). This eliminates both the 0x0 viewport
+ * issue and the 4-peek ceiling on lazy-rendering pages (Google Maps reviews, infinite lists)
+ * without ever activating or showing the window in front of the user's apps.
+ */
+async function parkMinimizedAgentWindow(run, tabTitle) {
+  if (!run || run.stopped) return false;
+  const base = String(run.bridgeUrl || DEFAULT_BRIDGE_URL).replace(/\/+$/, "");
+  try {
+    const res = await fetch(`${base}/os/browser-park`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        windowTitle: tabTitle || "",
+        existingHandle: run.parkedWindowHandle || null,
+        leaseMs: 90000,
+      }),
+      signal: combineSignal(run.abortController?.signal, 5000),
+    });
+    const data = await res.json().catch(() => null);
+    if (res.ok && data?.ok && data.handle) {
+      run.parkedWindowHandle = String(data.handle);
+      return true;
+    }
+  } catch {
+    /* non-Windows or bridge unavailable — fall back to one-shot peek */
+  }
+  return false;
+}
+
+async function unparkMinimizedAgentWindow(run) {
+  if (!run?.parkedWindowHandle) return;
+  const handle = run.parkedWindowHandle;
+  run.parkedWindowHandle = null;
+  const base = String(run.bridgeUrl || DEFAULT_BRIDGE_URL).replace(/\/+$/, "");
+  await fetch(`${base}/os/browser-unpark`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ handle }),
+    signal: AbortSignal.timeout(2500),
+  }).catch(() => {});
+}
+
+/**
  * Lazy pages load more (Google Maps' reviews, comment threads, infinite lists) only while they are
  * drawn, and Agate's minimized window is not drawn: a scroll there stops at "the bottom" and a find
- * misses text that a person would see after scrolling. Then the bridge shows the window underneath
- * the user's apps (never in front, never focused) while the same step runs again. At most 4 a run.
+ * misses text that a person would see after scrolling. Park the window underneath the user's apps
+ * (never in front, never focused) for the run so lazy pages keep rendering smoothly with no 4-peek stall.
  */
 async function retryWhileRendered(run, action, first) {
   const tool = action?.tool;
@@ -1093,10 +1412,31 @@ async function retryWhileRendered(run, action, first) {
   const stuck =
     (tool === "page.scroll" && Number(action.args?.dy ?? 600) > 0 && /^no movement/.test(verdict)) ||
     (tool === "page.find" && /^not found/.test(verdict));
-  if (!stuck || run.stopped || (run.renderPeeks || 0) >= 4) return first;
+  if (!stuck || run.stopped) return first;
   const tab = await chrome.tabs.get(run.tabId).catch(() => null);
   const win = tab ? await chrome.windows.get(tab.windowId).catch(() => null) : null;
-  if (!tab?.title || win?.state !== "minimized") return first;
+  if (!tab?.title) return first;
+  if (!run.parkedWindowHandle && win?.state !== "minimized") return first;
+
+  // Prefer continuous run-scoped parking underneath user apps (eliminates 4-peek ceiling).
+  const parked = await parkMinimizedAgentWindow(run, tab.title);
+  if (parked) {
+    await new Promise((r) => setTimeout(r, 380));
+    let again = null;
+    try {
+      for (let i = 0; i < (tool === "page.scroll" ? 3 : 1); i++) {
+        again = await sendTabMessage(run.tabId, { type: "UA_ACT", action }, 10000);
+        if (!/^no movement|^not found/.test(String(again?.verdict || ""))) break;
+        await new Promise((r) => setTimeout(r, 450));
+      }
+    } catch {
+      again = null;
+    }
+    return again || first;
+  }
+
+  // Fallback to one-shot peek (when run-scoped parking is unavailable).
+  if ((run.renderPeeks || 0) >= 4) return first;
   run.renderPeeks = (run.renderPeeks || 0) + 1;
   const base = String(run.bridgeUrl || DEFAULT_BRIDGE_URL).replace(/\/+$/, "");
   const shown = fetch(`${base}/os/browser-peek`, {
@@ -1332,6 +1672,37 @@ async function executeBrowserAction(run, action, { transport, showVisuals }) {
     };
   }
 
+  if (tool === "page.visualAct") {
+    const instruction = String(args.instruction || "").trim();
+    if (!instruction) return { ok: false, verdict: "error", error: "page.visualAct requires a short instruction (e.g. 'drag the slider to 75%')" };
+    const base = String(run.bridgeUrl || DEFAULT_BRIDGE_URL).replace(/\/+$/, "");
+    run.statusMessage = `Dexter visual act: ${instruction.slice(0, 32)}…`;
+    post({ type: "state", state: "running", message: run.statusMessage });
+    try {
+      const res = await fetch(`${base}/motor/act`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          instruction,
+          ...(args.window ? { window: String(args.window) } : {}),
+          ...(args.region ? { region: args.region } : {}),
+          timeoutMs: Number(args.timeoutMs) || 45000,
+        }),
+        signal: combineSignal(run.abortController?.signal, 50000),
+      });
+      const data = await res.json().catch(() => null);
+      return { ok: Boolean(data?.ok), verdict: data?.verdict || (data?.ok ? "confirmed" : "error"), ...(data || {}) };
+    } catch (err) {
+      if (run.abortController?.signal?.aborted) throw new Error("__STOPPED__");
+      return { ok: false, verdict: "error", error: err?.message || "Dexter visual motor request failed" };
+    } finally {
+      if (!run.stopped) {
+        run.statusMessage = "Working…";
+        post({ type: "state", state: "running", message: run.statusMessage });
+      }
+    }
+  }
+
   if (tool === "desktop.clickRef" || tool === "desktop.fillRef") {
     const base = String(run.bridgeUrl || DEFAULT_BRIDGE_URL).replace(/\/+$/, "");
     const op = tool === "desktop.clickRef" ? "clickRef" : "fillRef";
@@ -1476,6 +1847,12 @@ async function executeBrowserAction(run, action, { transport, showVisuals }) {
     if (tool === "page.type" && args.submit) {
       action = { tool, args: { ...args, submit: false } };
     }
+  }
+
+  // Route cross-origin iframe refs (`f<frameId>e<N>`) directly to their target frame via chrome.scripting!
+  const frameTarget = parseCrossOriginRef(args.elementId);
+  if (frameTarget) {
+    return actInCrossOriginFrame(run.tabId, frameTarget.frameId, frameTarget.localId, action);
   }
 
   // Fallback to silent native UIA/screen actions if a restricted page (edge://, Copilot) or @dN UIA ref is targeted
@@ -1981,6 +2358,7 @@ async function runExtensionTask({
       } else {
         try {
           obs = (await sendTabMessage(run.tabId, { type: "UA_OBSERVE" }, 7000)).observation;
+          if (obs) obs = await observeCrossOriginFrames(run.tabId, obs);
         } catch (err) {
           // The tab may have navigated to a browser-internal page mid-run, or its page is frozen (a tab
           // left in the background for long): say so, so the model reloads it instead of calling it blank.
@@ -1991,23 +2369,29 @@ async function runExtensionTask({
         }
       }
       // Agate's window, only ever minimized, gives the page a 0x0 viewport: the site lays out nothing
-      // below the fold (Apple's configurator showed only its logo). Once per tab (a tab opened later
-      // in a re-minimized window starts at 0x0 again), at most 3 times a run, have the bridge show the
-      // window underneath the user's apps so the page takes a real size, then look again.
+      // below the fold (Apple's configurator showed only its logo). Park the window underneath the
+      // user's apps for the duration of this run (never in front, never focused) so the viewport stays
+      // real across all subsequent navigations and lazy renders; fall back to one-shot peek if needed.
       const vp = obs?.viewport;
       run.viewportPeeked = run.viewportPeeked || new Set();
-      if (vp && (vp.width < 120 || vp.height < 120) && !run.viewportPeeked.has(run.tabId) && run.viewportPeeked.size < 3 && !run.stopped) {
-        run.viewportPeeked.add(run.tabId);
+      if (vp && (vp.width < 120 || vp.height < 120) && !run.stopped) {
         const tab = await chrome.tabs.get(run.tabId).catch(() => null);
         if (tab?.title) {
-          await fetch(`${String(bridgeUrl).replace(/\/+$/, "")}/os/browser-peek`, {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({ windowTitle: tab.title, ms: 900 }),
-            signal: combineSignal(run.abortController.signal, 8000),
-          }).catch(() => null);
+          const parked = await parkMinimizedAgentWindow(run, tab.title);
+          if (parked) {
+            run.viewportPeeked.add(run.tabId);
+            await new Promise((r) => setTimeout(r, 320));
+          } else if (!run.viewportPeeked.has(run.tabId) && run.viewportPeeked.size < 3) {
+            run.viewportPeeked.add(run.tabId);
+            await fetch(`${String(bridgeUrl).replace(/\/+$/, "")}/os/browser-peek`, {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ windowTitle: tab.title, ms: 900 }),
+              signal: combineSignal(run.abortController.signal, 8000),
+            }).catch(() => null);
+          }
           const again = await sendTabMessage(run.tabId, { type: "UA_OBSERVE" }, 7000).catch(() => null);
-          if (again?.observation) obs = again.observation;
+          if (again?.observation) obs = await observeCrossOriginFrames(run.tabId, again.observation);
         }
       }
       // On non-HTML/canvas/PDF pages with 0 elements, enrich with screenshot + silent Windows UIA.
@@ -2054,22 +2438,26 @@ async function runExtensionTask({
         !run.desktop.only &&
         /^page\.(click|select|press)$/.test(String(lastEntry?.tool || "")) &&
         /^confirmed/.test(String(lastEntry?.verdict || "")) &&
-        (run.renderPeeks || 0) < 4 &&
         !run.stopped
       ) {
         const tab = await chrome.tabs.get(run.tabId).catch(() => null);
         const win = tab ? await chrome.windows.get(tab.windowId).catch(() => null) : null;
         if (tab?.title && win?.state === "minimized") {
-          run.renderPeeks = (run.renderPeeks || 0) + 1;
-          await fetch(`${String(bridgeUrl).replace(/\/+$/, "")}/os/browser-peek`, {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({ windowTitle: tab.title, ms: 1600 }),
-            signal: combineSignal(run.abortController.signal, 8000),
-          }).catch(() => null);
+          const parked = await parkMinimizedAgentWindow(run, tab.title);
+          if (parked) {
+            await new Promise((r) => setTimeout(r, 420));
+          } else if ((run.renderPeeks || 0) < 12) {
+            run.renderPeeks = (run.renderPeeks || 0) + 1;
+            await fetch(`${String(bridgeUrl).replace(/\/+$/, "")}/os/browser-peek`, {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ windowTitle: tab.title, ms: 1600 }),
+              signal: combineSignal(run.abortController.signal, 8000),
+            }).catch(() => null);
+          }
           const again = await sendTabMessage(run.tabId, { type: "UA_OBSERVE" }, 7000).catch(() => null);
           if (again?.observation) {
-            obs = again.observation;
+            obs = await observeCrossOriginFrames(run.tabId, again.observation);
             fingerprint = `${computeObsFingerprint(obs)}::${run.desktop.snapshot}`;
           }
         }
@@ -2102,6 +2490,7 @@ async function runExtensionTask({
       if (obs.handoff?.required && !run.stopped) {
         run.paused = true;
         run.statusMessage = `Waiting for you (${obs.handoff.kind})…`;
+        post({ type: "handoff", kind: obs.handoff.kind, reason: obs.handoff.reason || run.statusMessage, tabId: run.tabId });
         post({ type: "state", state: "paused", message: obs.handoff.reason || run.statusMessage });
         await chrome.tabs
           .sendMessage(run.tabId, {
@@ -2393,6 +2782,7 @@ async function runExtensionTask({
     }
   } finally {
     clearInterval(swKeepalive);
+    await unparkMinimizedAgentWindow(run).catch(() => {});
     const isStillOwner = !currentRun || currentRun === run;
     if (!completedCleanly && isStillOwner) {
       const touched = new Set([run.tabId, run.originTabId, ...run.tabStack, ...run.openedTabs.values()]);
@@ -2509,7 +2899,7 @@ function noteStall(run, history, step, obs, stepTools) {
 // Cookies"). When exactly one element on the page has that label, use its ref.
 function resolveLabelRef(action, obs) {
   const id = String(action?.args?.elementId ?? "").trim();
-  if (!id || /^@?e\d+$/i.test(id) || /^\d+\s*,\s*\d+$/.test(id)) return;
+  if (!id || /^@?(?:e\d+|f\d+e\d+|d\d+)$/i.test(id) || /^\d+\s*,\s*\d+$/.test(id)) return;
   const want = id.replace(/^@/, "").trim().toLowerCase();
   if (want.length < 2) return;
   const labelOf = (e) => String(e.label || e.text || e.placeholder || "").trim().toLowerCase();
@@ -2537,6 +2927,7 @@ function stopRun(senderTabId = null, stopReason = "Stopped by user") {
   }
   active.stopped = true;
   active.paused = false;
+  void unparkMinimizedAgentWindow(active).catch(() => {});
   try { active.abortController?.abort(); } catch { /* ignore */ }
   if (active.desktop?.active) {
     // Halts a desktop step already running in the worker (it checks the shared stop between steps).
@@ -2618,6 +3009,38 @@ chrome.runtime.onConnect.addListener((port) => {
         saved.provider || DEFAULT_PROVIDER,
         saved.model || DEFAULT_MODEL,
       );
+    } else if (msg.type === "TAKE_CONTROL") {
+      // OpenBase-style explicit human handoff: surface the paused run's tab/window so the user
+      // can complete a CAPTCHA, 2FA, or sign-in directly.
+      const tid = Number(msg.tabId) || currentRun?.tabId;
+      if (tid) {
+        const tab = await chrome.tabs.get(tid).catch(() => null);
+        if (tab) {
+          await chrome.tabs.update(tid, { active: true }).catch(() => {});
+          await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
+          if (currentRun) currentRun.parkedWindowHandle = null;
+          if (tab.title) {
+            const base = String(currentRun?.bridgeUrl || DEFAULT_BRIDGE_URL).replace(/\/+$/, "");
+            fetch(`${base}/os/browser-focus`, {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ windowTitle: tab.title }),
+            }).catch(() => {});
+          }
+        }
+      }
+      if (currentRun && !currentRun.paused) {
+        currentRun.paused = true;
+        currentRun.statusMessage = "You have control — click Resume when done";
+        post({ type: "state", state: "paused", message: currentRun.statusMessage });
+      }
+    } else if (msg.type === "HAND_BACK") {
+      if (currentRun && currentRun.paused && !currentRun.stopped) {
+        currentRun.paused = false;
+        currentRun.statusMessage = "Working…";
+        post({ type: "state", state: "running", message: "Control handed back — carrying on" });
+        for (const r of currentRun.resumeWaiters.splice(0)) r();
+      }
     } else if (msg.type === "START_TASK") {
       void runExtensionTask(msg);
     } else if (msg.type === "HIGHLIGHT_PAGE") {
@@ -2838,7 +3261,7 @@ async function resolveRelayTabId(requestedTabId, command = "") {
   }
   // Only reading ("what's on my screen") may fall back to the tab the user is looking at; an
   // action there needs the tab named explicitly, so Agate never clicks or types into it by accident.
-  if (/^page\.(click|clickAt|type|typeAt|press|select|upload|scroll|batch|dismissCookies)$/.test(command)) {
+  if (/^page\.(click|clickAt|dragAt|hoverAt|type|typeAt|press|select|upload|scroll|batch|dismissCookies)$/.test(command)) {
     throw new Error("NO_AGENT_TAB: Agate has no tab of its own open. Open the page first (browser_open), or pass tabId to act on one of the user's tabs.");
   }
   const active = await getActiveTab();
@@ -2871,6 +3294,62 @@ async function downscaleDataUrl(dataUrl, maxWidth, format, quality) {
   canvas.getContext("2d").drawImage(bmp, 0, 0, w, h);
   bmp.close?.();
   const out = await canvas.convertToBlob({ type: format === "png" ? "image/png" : "image/jpeg", quality: (quality || 70) / 100 });
+  const buf = new Uint8Array(await out.arrayBuffer());
+  let bin = "";
+  for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
+  return `data:${out.type};base64,${btoa(bin)}`;
+}
+
+/**
+ * Draw a non-destructive CSS-pixel coordinate grid onto a screenshot via OffscreenCanvas
+ * so multimodal models can pinpoint exact (x, y) coordinates on canvas apps, maps, and games.
+ */
+async function annotateScreenshotWithGrid(dataUrl, { viewport, step = 100, format = "jpeg", quality = 76 } = {}) {
+  if (typeof OffscreenCanvas === "undefined" || typeof createImageBitmap !== "function") return dataUrl;
+  const blob = await (await fetch(dataUrl)).blob();
+  const bmp = await createImageBitmap(blob);
+  const w = bmp.width;
+  const h = bmp.height;
+  const cssW = Math.max(100, Number(viewport?.width) || w);
+  const cssH = Math.max(100, Number(viewport?.height) || h);
+  const scaleX = w / cssW;
+  const scaleY = h / cssH;
+  const gridStep = Math.max(50, Math.min(250, Number(step) || 100));
+
+  const canvas = new OffscreenCanvas(w, h);
+  const ctx = canvas.getContext("2d");
+  ctx.drawImage(bmp, 0, 0, w, h);
+  bmp.close?.();
+
+  ctx.save();
+  ctx.lineWidth = 1;
+  ctx.strokeStyle = "rgba(124, 58, 237, 0.34)";
+  ctx.font = "bold 11px monospace";
+  for (let x = gridStep; x < cssW; x += gridStep) {
+    const px = Math.round(x * scaleX) + 0.5;
+    ctx.beginPath();
+    ctx.moveTo(px, 0);
+    ctx.lineTo(px, h);
+    ctx.stroke();
+    ctx.fillStyle = "rgba(15, 15, 22, 0.78)";
+    ctx.fillRect(px - 14, 2, 28, 14);
+    ctx.fillStyle = "#f4f0ff";
+    ctx.fillText(String(x), px - 11, 13);
+  }
+  for (let y = gridStep; y < cssH; y += gridStep) {
+    const py = Math.round(y * scaleY) + 0.5;
+    ctx.beginPath();
+    ctx.moveTo(0, py);
+    ctx.lineTo(w, py);
+    ctx.stroke();
+    ctx.fillStyle = "rgba(15, 15, 22, 0.78)";
+    ctx.fillRect(2, py - 7, 30, 14);
+    ctx.fillStyle = "#f4f0ff";
+    ctx.fillText(String(y), 4, py + 4);
+  }
+  ctx.restore();
+
+  const out = await canvas.convertToBlob({ type: format === "png" ? "image/png" : "image/jpeg", quality: (quality || 76) / 100 });
   const buf = new Uint8Array(await out.arrayBuffer());
   let bin = "";
   for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
@@ -3316,10 +3795,19 @@ async function handleRelayCommand(command, args = {}) {
       } finally {
         if (restoreTabId) await chrome.tabs.update(restoreTabId, { active: true }).catch(() => {});
       }
-      const shrunk = await downscaleDataUrl(dataUrl, 1280, format, quality).catch(() => null);
-      const m = String(shrunk || dataUrl || "").match(/^data:(image\/(?:png|jpeg));base64,(.+)$/);
+      let finalUrl = await downscaleDataUrl(dataUrl, 1280, format, quality).catch(() => dataUrl);
+      if (args.grid === true) {
+        const pong = await sendTabMessage(tabId, { type: "UA_PING" }, 600).catch(() => null);
+        finalUrl = await annotateScreenshotWithGrid(finalUrl || dataUrl, {
+          viewport: pong?.vw && pong?.vh ? { width: pong.vw, height: pong.vh } : null,
+          step: Number(args.gridStep) || 100,
+          format,
+          quality: quality || 76,
+        }).catch(() => finalUrl);
+      }
+      const m = String(finalUrl || dataUrl || "").match(/^data:(image\/(?:png|jpeg));base64,(.+)$/);
       if (!m) return { ok: false, error: "Could not capture tab screenshot" };
-      return { ok: true, tabId, mimeType: m[1], data: m[2], url: tab.url || "", title: tab.title || "", via };
+      return { ok: true, tabId, mimeType: m[1], data: m[2], url: tab.url || "", title: tab.title || "", via, ...(args.grid ? { grid: true } : {}) };
     } catch (err) {
       return {
         ok: false,
@@ -3358,7 +3846,8 @@ async function handleRelayCommand(command, args = {}) {
 
   if (command === "page.observe") {
     const res = await sendTabMessageWatched(tabId, { type: "UA_OBSERVE" }, 8000);
-    return { ok: true, tabId, observation: res?.observation || null };
+    const obs = res?.observation ? await observeCrossOriginFrames(tabId, res.observation) : null;
+    return { ok: true, tabId, observation: obs };
   }
 
   // Runs the side panel's agent on one of Agate's own tabs and returns what the panel would show.
@@ -3510,13 +3999,16 @@ async function handleRelayCommand(command, args = {}) {
     return { ok: false, error: "Too many navigations in one batch", results: done, navigations, tabId };
   }
 
-  const domTools = new Set(["page.click", "page.type", "page.select", "page.upload", "page.dismissCookies", "page.press", "page.scroll", "page.find", "page.clickAt", "page.typeAt"]);
+  const domTools = new Set(["page.click", "page.type", "page.select", "page.upload", "page.dismissCookies", "page.press", "page.scroll", "page.find", "page.clickAt", "page.typeAt", "page.dragAt", "page.hoverAt"]);
   if (domTools.has(command)) {
     if (args.showVisuals !== false) bumpRelayOverlay(tabId, args.agent);
     const cleanArgs = { ...args, fast: true };
     delete cleanArgs.tabId;
     delete cleanArgs.showVisuals;
-    const res = await sendTabMessageWatched(tabId, { type: "UA_ACT", action: { tool: command, args: cleanArgs } }, 10000);
+    const frameTarget = parseCrossOriginRef(cleanArgs.elementId);
+    const res = frameTarget
+      ? await actInCrossOriginFrame(tabId, frameTarget.frameId, frameTarget.localId, { tool: command, args: cleanArgs })
+      : await sendTabMessageWatched(tabId, { type: "UA_ACT", action: { tool: command, args: cleanArgs } }, 10000);
     // Auto post-action settle + compact fresh page state (avoids an extra snapshot turn!)
     let postState = null;
     if (res?.ok && args.includeState !== false) {

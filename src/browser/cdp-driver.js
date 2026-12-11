@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CdpConnection } from "./cdp.js";
 import { buildOverlayScript, OVERLAY_REMOVE_SCRIPT } from "./overlay.js";
-import { normalizeRef } from "./snapshot.js";
+import { normalizeRef, parseFrameRef } from "./snapshot.js";
 import { ToolError } from "../core/errors.js";
 
 export function resolveChromePath(explicit) {
@@ -479,6 +479,12 @@ export class CdpDriver {
   #overlayOptions = { variant: "universal", blockInput: false, label: null };
   #navigationHooked = false;
   #screencastOff = null;
+  #oopifHooked = false;
+  #oopifEnabled = false;
+  #nextFrameNum = 1;
+  #frameSessions = new Map(); // frameNum -> { frameNum, sessionId, targetId, url, origin, crashed }
+  #frameBySession = new Map(); // sessionId -> frameNum
+  #focusEmulated = false;
 
   constructor({ cdp, sessionId = null, targetId = null }) {
     this.cdp = cdp;
@@ -507,17 +513,21 @@ export class CdpDriver {
     return driver;
   }
 
-  #send(method, params = {}) {
-    return this.cdp.send(method, params, this.sessionId ?? undefined);
+  #send(method, params = {}, sessionId = this.sessionId ?? undefined) {
+    return this.cdp.send(method, params, sessionId);
   }
 
-  async #eval(expression) {
-    const result = await this.#send("Runtime.evaluate", {
-      expression,
-      returnByValue: true,
-      awaitPromise: true,
-      userGesture: true,
-    });
+  async #eval(expression, sessionId = this.sessionId ?? undefined) {
+    const result = await this.#send(
+      "Runtime.evaluate",
+      {
+        expression,
+        returnByValue: true,
+        awaitPromise: true,
+        userGesture: true,
+      },
+      sessionId,
+    );
     if (result?.exceptionDetails) {
       const detail =
         result.exceptionDetails.exception?.description ??
@@ -528,14 +538,152 @@ export class CdpDriver {
     return result?.result?.value;
   }
 
+  /**
+   * OpenBase-style out-of-process iframe (OOPIF) auto-attach:
+   * attaches cross-site iframe targets with flat sessions, detaches non-iframe
+   * targets (workers), and retires frame refs on navigation, detach, or crash.
+   */
+  async enableOopif() {
+    this.#oopifEnabled = true;
+    if (!this.#oopifHooked) {
+      this.#oopifHooked = true;
+      this.cdp.on("Target.attachedToTarget", (params) => {
+        const info = params?.targetInfo;
+        const sid = params?.sessionId;
+        if (!sid || !info) return;
+        if (info.type === "page") return;
+        if (info.type !== "iframe") {
+          // Only keep iframe targets; detach workers/service workers immediately.
+          void this.cdp.send("Target.detachFromTarget", { sessionId: sid }).catch(() => {});
+          return;
+        }
+        if (this.#frameBySession.has(sid)) return;
+        if (this.#frameSessions.size >= 64) {
+          void this.cdp.send("Target.detachFromTarget", { sessionId: sid }).catch(() => {});
+          return;
+        }
+        let origin = "";
+        try {
+          origin = new URL(info.url || "").origin;
+        } catch {
+          origin = "";
+        }
+        const frameNum = this.#nextFrameNum++;
+        const entry = { frameNum, sessionId: sid, targetId: info.targetId, url: info.url || "", origin, crashed: false };
+        this.#frameSessions.set(frameNum, entry);
+        this.#frameBySession.set(sid, frameNum);
+        void this.cdp.send("Page.enable", {}, sid).catch(() => {});
+        void this.cdp.send("Runtime.enable", {}, sid).catch(() => {});
+        // Nested OOPIFs inside OOPIFs
+        void this.cdp
+          .send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }, sid)
+          .catch(() => {});
+        // Retire frame refs when the frame navigates to a new document (after its initial commit)
+        const retire = (navParams) => {
+          const curNum = this.#frameBySession.get(sid);
+          const cur = curNum !== undefined ? this.#frameSessions.get(curNum) : null;
+          if (!cur) return;
+          const nextUrl = navParams?.frame?.url || navParams?.url || cur.url;
+          let nextOrigin = "";
+          try {
+            nextOrigin = new URL(nextUrl || "").origin;
+          } catch {
+            nextOrigin = "";
+          }
+          // Initial empty -> first URL commit keeps the frameNum; subsequent navigations retire refs.
+          if (!cur.url || cur.url === "about:blank") {
+            cur.url = nextUrl;
+            cur.origin = nextOrigin;
+            return;
+          }
+          this.#frameSessions.delete(curNum);
+          this.#frameBySession.delete(sid);
+          const nextNum = this.#nextFrameNum++;
+          const refreshed = { ...cur, frameNum: nextNum, url: nextUrl, origin: nextOrigin, crashed: false };
+          this.#frameSessions.set(nextNum, refreshed);
+          this.#frameBySession.set(sid, nextNum);
+        };
+        this.cdp.on(`${sid}:Page.frameNavigated`, retire);
+      });
+
+      this.cdp.on("Target.targetInfoChanged", (params) => {
+        const info = params?.targetInfo;
+        if (!info || info.type !== "iframe") return;
+        for (const entry of this.#frameSessions.values()) {
+          if (entry.targetId === info.targetId && info.url) {
+            entry.url = info.url;
+            try {
+              entry.origin = new URL(info.url).origin;
+            } catch {
+              entry.origin = "";
+            }
+          }
+        }
+      });
+
+      this.cdp.on("Target.detachedFromTarget", (params) => {
+        const sid = params?.sessionId;
+        if (!sid) return;
+        const frameNum = this.#frameBySession.get(sid);
+        if (frameNum !== undefined) {
+          this.#frameBySession.delete(sid);
+          this.#frameSessions.delete(frameNum);
+        }
+      });
+
+      this.cdp.on("Target.targetCrashed", (params) => {
+        const tid = params?.targetId;
+        if (!tid) return;
+        for (const entry of this.#frameSessions.values()) {
+          if (entry.targetId === tid) entry.crashed = true;
+        }
+      });
+    }
+
+    if (this.sessionId) {
+      await this.#send("Target.setAutoAttach", {
+        autoAttach: true,
+        waitForDebuggerOnStart: false,
+        flatten: true,
+      }).catch(() => {});
+    }
+    return { ok: true, frames: this.#frameSessions.size };
+  }
+
+  /** UI-Harness-style focus emulation so hidden/background tabs still process focus-gated scroll & UI updates. */
+  async setFocusEmulation(enabled = true) {
+    await this.#send("Emulation.setFocusEmulationEnabled", { enabled: Boolean(enabled) }).catch(() => {});
+    this.#focusEmulated = Boolean(enabled);
+    return { ok: true, enabled: this.#focusEmulated };
+  }
+
+  /** Ensure a real non-zero viewport even when a browser window is minimized or off-screen. */
+  async setViewportOverride({ width = 1280, height = 900, deviceScaleFactor = 1, mobile = false } = {}) {
+    await this.#send("Emulation.setDeviceMetricsOverride", {
+      width: Math.max(320, Math.round(Number(width) || 1280)),
+      height: Math.max(240, Math.round(Number(height) || 900)),
+      deviceScaleFactor: Number(deviceScaleFactor) || 1,
+      mobile: Boolean(mobile),
+    });
+    return { ok: true, width, height };
+  }
+
+  async clearViewportOverride() {
+    await this.#send("Emulation.clearDeviceMetricsOverride").catch(() => {});
+    return { ok: true };
+  }
+
   async attach(targetId) {
     const { sessionId } = await this.cdp.send("Target.attachToTarget", { targetId, flatten: true });
     this.sessionId = sessionId;
     this.targetId = targetId;
+    this.#frameSessions.clear();
+    this.#frameBySession.clear();
     await Promise.all([
       this.#send("Page.enable"),
       this.#send("Runtime.enable"),
     ]);
+    await this.enableOopif().catch(() => {});
     return this;
   }
 
@@ -794,21 +942,121 @@ export class CdpDriver {
     }
   }
 
+  async #findIframeOffset(frameUrl) {
+    if (!frameUrl) return { x: 0, y: 0, found: false };
+    try {
+      const box = await this.#eval(`(() => {
+        const want = ${JSON.stringify(String(frameUrl))};
+        let wantOrigin = '';
+        try { wantOrigin = new URL(want).origin; } catch {}
+        const iframes = Array.from(document.querySelectorAll('iframe, frame'));
+        let fallback = null;
+        for (const f of iframes) {
+          const r = f.getBoundingClientRect();
+          if (r.width < 10 || r.height < 10) continue;
+          const src = f.src || '';
+          if (src === want) return { x: r.left, y: r.top, width: r.width, height: r.height, found: true };
+          if (!fallback && wantOrigin && src.startsWith(wantOrigin)) {
+            fallback = { x: r.left, y: r.top, width: r.width, height: r.height, found: true };
+          }
+        }
+        return fallback || { x: 0, y: 0, found: false };
+      })()`);
+      return box || { x: 0, y: 0, found: false };
+    } catch {
+      return { x: 0, y: 0, found: false };
+    }
+  }
+
+  async collectCrossOriginFrames({ maxFrames = 10 } = {}) {
+    if (!this.#frameSessions.size) return { frames: [], elements: [], textParts: [] };
+    const CAPTCHA_FRAME_RE = /challenges\.cloudflare\.com|recaptcha|hcaptcha|arkoselabs|funcaptcha|captcha-delivery\.com|awswaf/i;
+    const frames = [];
+    const elements = [];
+    const textParts = [];
+    for (const entry of this.#frameSessions.values()) {
+      if (frames.length >= maxFrames) break;
+      if (entry.crashed || !entry.sessionId) continue;
+      if (entry.url && CAPTCHA_FRAME_RE.test(entry.url)) continue;
+      try {
+        const sub = await this.#eval(OBSERVE_EXPRESSION, entry.sessionId);
+        if (!sub) continue;
+        const liveUrl = String(sub.url || entry.url || "");
+        if (!liveUrl || liveUrl === "about:blank" || CAPTCHA_FRAME_RE.test(liveUrl)) continue;
+        entry.url = liveUrl;
+        try {
+          entry.origin = new URL(liveUrl).origin;
+        } catch {
+          entry.origin = entry.origin || "";
+        }
+        const offset = await this.#findIframeOffset(liveUrl);
+        const frameEls = Array.isArray(sub.elements) ? sub.elements : [];
+        const frameText = String(sub.text || "").trim();
+        if (!frameEls.length && frameText.length < 20) continue;
+        frames.push({
+          frameId: entry.frameNum,
+          url: entry.url,
+          origin: entry.origin || "",
+          elementCount: frameEls.length,
+        });
+        for (const el of frameEls.slice(0, 30)) {
+          const prefixedId = `f${entry.frameNum}${el.id}`;
+          elements.push({
+            ...el,
+            id: prefixedId,
+            ref: `@${prefixedId}`,
+            frameId: entry.frameNum,
+            frameOrigin: entry.origin || entry.url,
+            rect: el.rect
+              ? {
+                  ...el.rect,
+                  x: Math.round((el.rect.x || 0) + (offset.x || 0)),
+                  y: Math.round((el.rect.y || 0) + (offset.y || 0)),
+                }
+              : el.rect,
+          });
+        }
+        if (frameText) {
+          textParts.push(`[Embedded frame f${entry.frameNum} (${entry.origin || entry.url})]\n${frameText.slice(0, 1200)}`);
+        }
+      } catch {
+        /* frame may have detached or navigated mid-observe */
+      }
+    }
+    return { frames, elements, textParts };
+  }
+
   async observe({
     includeAx = false,
     includeDomSnapshot = false,
     includeScreenshot = false,
+    includeOopif = true,
     screenshotOptions,
   } = {}) {
-    const [dom, axSummary, domSnapshot, shot] = await Promise.all([
+    const [dom, oopif, axSummary, domSnapshot, shot] = await Promise.all([
       this.collectDomDescriptors(),
+      includeOopif ? this.collectCrossOriginFrames().catch(() => null) : Promise.resolve(null),
       includeAx ? this.captureAxTree().catch(() => null) : Promise.resolve(null),
       includeDomSnapshot ? this.captureDomSnapshot().catch(() => null) : Promise.resolve(null),
       includeScreenshot ? this.screenshot(screenshotOptions).catch(() => null) : Promise.resolve(null),
     ]);
 
+    const mergedElements = [
+      ...(dom?.elements ?? []),
+      ...(oopif?.elements ?? []),
+    ];
+    const mergedText = [
+      dom?.text || "",
+      ...(oopif?.textParts ?? []),
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+
     return {
       ...dom,
+      elements: mergedElements,
+      text: mergedText,
+      ...(oopif?.frames?.length ? { frames: oopif.frames } : {}),
       ...(axSummary ? { axSummary } : {}),
       ...(domSnapshot ? { domSnapshot: domSnapshot.summary } : {}),
       ...(shot ? { screenshot: shot } : {}),
@@ -820,9 +1068,34 @@ export class CdpDriver {
   /* ---------------------------------------------------------------- */
 
   async resolveElement(elementId, { focus = false } = {}) {
-    const normalized = normalizeRef(elementId);
+    const parsed = parseFrameRef(elementId);
+    let targetSessionId = this.sessionId;
+    let frameOffset = { x: 0, y: 0 };
+    if (parsed.frameId !== null) {
+      const frame = this.#frameSessions.get(parsed.frameId);
+      if (!frame) {
+        const err = new ToolError(
+          `STALE_REF: Cross-origin frame f${parsed.frameId} navigated or closed — take a fresh snapshot`,
+          "page.element",
+        );
+        err.code = "STALE_REF";
+        throw err;
+      }
+      if (frame.crashed) {
+        const err = new ToolError(
+          `FRAME_CRASHED: Cross-origin frame f${parsed.frameId} crashed — reload or take a fresh snapshot`,
+          "page.element",
+        );
+        err.code = "FRAME_CRASHED";
+        throw err;
+      }
+      targetSessionId = frame.sessionId;
+      frameOffset = await this.#findIframeOffset(frame.url);
+    }
+
+    const localId = parsed.localId;
     const info = await this.#eval(`(() => {
-      const el = window.__agentEls && window.__agentEls.get(${JSON.stringify(normalized)});
+      const el = window.__agentEls && window.__agentEls.get(${JSON.stringify(localId)});
       if (!el || !el.isConnected) return { ok: false };
       el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
       if (${focus ? "true" : "false"} && typeof el.focus === 'function') {
@@ -848,7 +1121,7 @@ export class CdpDriver {
         interceptedBy: intercepted ? (hit.tagName.toLowerCase() + (hit.id ? '#' + hit.id : '')) : null,
         hasValue: 'value' in el ? String(el.value ?? '').length > 0 : Boolean(el.isContentEditable && (el.textContent || '').length > 0),
       };
-    })()`);
+    })()`, targetSessionId);
     if (!info?.ok) {
       const err = new ToolError(
         `STALE_REF: Element ${elementId} is no longer on the page — take a fresh snapshot`,
@@ -857,7 +1130,13 @@ export class CdpDriver {
       err.code = "STALE_REF";
       throw err;
     }
-    return info;
+    return {
+      ...info,
+      x: info.x + (frameOffset.x || 0),
+      y: info.y + (frameOffset.y || 0),
+      frameSessionId: parsed.frameId !== null ? targetSessionId : null,
+      localId,
+    };
   }
 
   async setAllowInput(value) {
@@ -980,8 +1259,10 @@ export class CdpDriver {
   async click(elementId) {
     const normalized = normalizeRef(elementId);
     const info = await this.resolveElement(normalized);
+    const evalSid = info.frameSessionId || this.sessionId;
+    const localId = info.localId || normalized;
     if (info.width <= 0 || info.height <= 0) {
-      await this.#eval(`window.__agentEls.get(${JSON.stringify(normalized)})?.click()`);
+      await this.#eval(`window.__agentEls.get(${JSON.stringify(localId)})?.click()`, evalSid);
       return { ok: true, clicked: elementId, mode: "dom" };
     }
 
@@ -1117,7 +1398,7 @@ export class CdpDriver {
         // Verify submit landed; if React/ProseMirror ignored Enter, click the enabled Send/Submit button
         await new Promise((r) => setTimeout(r, 110));
         await this.#eval(`(() => {
-          const el = window.__agentEls && window.__agentEls.get(${JSON.stringify(normalized)});
+          const el = window.__agentEls && window.__agentEls.get(${JSON.stringify(info.localId || normalized)});
           if (!el || !el.isConnected) return true;
           const got = ('value' in el ? String(el.value ?? '') : String(el.textContent ?? '')).trim();
           const want = ${JSON.stringify(String(text).trim())};
@@ -1131,7 +1412,7 @@ export class CdpDriver {
             return true;
           }
           return false;
-        })()`).catch(() => {});
+        })()`, info.frameSessionId || this.sessionId).catch(() => {});
       }
     } finally {
       await this.setAllowInput(false);
@@ -1143,7 +1424,7 @@ export class CdpDriver {
     if (!submit && text.length > 0) {
       try {
         const check = await this.#eval(`(() => {
-          const el = window.__agentEls && window.__agentEls.get(${JSON.stringify(normalized)});
+          const el = window.__agentEls && window.__agentEls.get(${JSON.stringify(info.localId || normalized)});
           if (!el || !el.isConnected) return { ok: true };
           const want = ${JSON.stringify(String(text))};
           const got = 'value' in el ? String(el.value ?? '') : String(el.textContent ?? '');
@@ -1158,7 +1439,7 @@ export class CdpDriver {
             return { ok: String(el.value ?? '').includes(want), repaired: true };
           }
           return { ok: false, actualLength: got.length };
-        })()`);
+        })()`, info.frameSessionId || this.sessionId);
         if (check && check.ok === false) verdict = "suspected_noop";
       } catch {
         /* page may have navigated */
@@ -1200,6 +1481,7 @@ export class CdpDriver {
   }
 
   async scroll(dx = 0, dy = 600, { x = 640, y = 450 } = {}) {
+    const before = await this.#eval("({ x: Math.round(window.scrollX), y: Math.round(window.scrollY) })").catch(() => ({ x: 0, y: 0 }));
     await this.setAllowInput(true);
     try {
       await this.#send("Input.dispatchMouseEvent", {
@@ -1212,8 +1494,28 @@ export class CdpDriver {
     } finally {
       await this.setAllowInput(false);
     }
-    const scroll = await this.#eval("({ x: Math.round(window.scrollX), y: Math.round(window.scrollY) })");
-    return { ok: true, ...scroll, mode: "cdp" };
+    let after = await this.#eval("({ x: Math.round(window.scrollX), y: Math.round(window.scrollY) })").catch(() => before);
+    // UI-Harness pattern: hidden/focus-gated tabs can ignore mouseWheel until focus emulation is active.
+    // Retry once with Emulation.setFocusEmulationEnabled without foregrounding Chrome.
+    if (after.x === before.x && after.y === before.y && !this.#focusEmulated && (Math.abs(Number(dx)) > 0 || Math.abs(Number(dy)) > 0)) {
+      await this.setFocusEmulation(true);
+      await this.setAllowInput(true);
+      try {
+        await this.#send("Input.dispatchMouseEvent", {
+          type: "mouseWheel",
+          x: Number(x),
+          y: Number(y),
+          deltaX: Number(dx),
+          deltaY: Number(dy),
+        });
+      } finally {
+        await this.setAllowInput(false);
+        await this.setFocusEmulation(false);
+      }
+      after = await this.#eval("({ x: Math.round(window.scrollX), y: Math.round(window.scrollY) })").catch(() => after);
+      return { ok: true, ...after, mode: "cdp", focusEmulated: true };
+    }
+    return { ok: true, ...after, mode: "cdp" };
   }
 
   /* ---------------------------------------------------------------- */

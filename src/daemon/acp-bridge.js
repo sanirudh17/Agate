@@ -12,7 +12,16 @@ import { extractYouTubeVideoId, fetchYouTubeTranscript, findYouTubeUrlInText } f
 import { PersistentPowerShellWorker, prewarmDesktopWorker } from "../os/computer-use.js";
 import { DESKTOP_TOOLS_DOC, desktopStopState, observeDesktop, requestSharedStop, runDesktopActions } from "../os/panel-desktop.js";
 import { dismissNativeBrowserDialog } from "../os/browser-dialog.js";
-import { withBrowserWindowUnderneath } from "../os/window-peek.js";
+import {
+  bringBrowserWindowToFront,
+  parkBrowserWindowUnderneath,
+  unparkAllBrowserWindows,
+  unparkBrowserWindow,
+  withBrowserWindowUnderneath,
+} from "../os/window-peek.js";
+import { classifyPageVerdict } from "../browser/verdict.js";
+import { SiteAtlas } from "../core/site-atlas.js";
+import { detectDexterInstallation, DexterMotorClient } from "../motor/dexter.js";
 import { recalledRelayBrowser, rememberRelayBrowser } from "../core/agate-browser.js";
 import { discoverProviders, getProviderSpec } from "./provider-registry.js";
 
@@ -27,7 +36,8 @@ export const EXTENSION_TOOLS_DOC = [
   '- page.press({ key }): Press key ("Enter", "Escape", "Tab", "ArrowDown").',
   '- page.scroll({ dx?: 0, dy?: 600 }): Scroll viewport. Page text in the observation follows the scroll position.',
   '- page.find({ text }): Search the WHOLE page (below the view too) for words, get each match with the text around it, and scroll to the first. Use it for anything far down a long page (reviews, comments, a row, a section) instead of scrolling step by step.',
-  '- page.clickAt({ x, y }) / page.typeAt({ x, y, text, submit?: false }): Coordinate fallback for canvas/non-HTML cards.',
+  '- page.clickAt({ x, y, button?, clickCount? }) / page.dragAt({ x1, y1, x2, y2, steps? }) / page.hoverAt({ x, y }) / page.typeAt({ x, y, text, submit?: false }): Coordinate actions for canvas, sliders, maps, and non-HTML cards.',
+  '- Cross-origin embedded frames use @f<frameId>e<N> refs (e.g. f2e1) with page.click/page.type/page.select.',
   '- page.copyAll({ key?: "copied", scope?: "auto"|"assistant"|"page" }): Copy clean page or latest AI reply to memory[key].',
   '- page.pasteMemory({ elementId, key, prefix?: "", submit?: false }): Paste memory[key] into input/ChatGPT composer.',
   '- page.waitResponse({ timeoutMs?: 45000, quietMs?: 2000, saveKey?: "answers" }): Wait for streaming AI reply and save to memory[saveKey].',
@@ -40,6 +50,10 @@ export const EXTENSION_TOOLS_DOC = [
 const UIA_FALLBACK_TOOLS_DOC = [
   '- desktop.clickRef({ ref }): Click browser Accessibility control @dN on restricted pages.',
   '- desktop.fillRef({ ref, text, submit?: false }): Type into @dN control on restricted pages.',
+].join("\n");
+
+const DEXTER_MOTOR_TOOLS_DOC = [
+  '- page.visualAct({ instruction, region? }): Delegate a short pixel-level mouse/drag/slider task (e.g. "drag the slider to 75%") to the local Dexter-1 0.8B visual-motor model.',
 ].join("\n");
 
 const STOP_WORDS = new Set([
@@ -383,6 +397,9 @@ export async function startAcpBridge({
   // A model process (opencode acp with its MCP server: 100-300 MB) unused this long is closed and
   // started again on the next request (a few seconds). /decide and /qa keep no chat state in it.
   brainIdleMs = Number(process.env.AGATE_BRAIN_IDLE_MS) || 15 * 60 * 1000,
+  siteAtlas: customSiteAtlas = null,
+  dexterClient: customDexterClient = null,
+  dexterDetector = null,
   logger = console,
 } = {}) {
   let activeProvider = provider;
@@ -519,6 +536,20 @@ export async function startAcpBridge({
     return cachedProviders.find((p) => p.id === providerId) ?? getProviderSpec(providerId);
   }
 
+  // Privacy-safe local Site Atlas (structure-only per-origin memory) & Dexter-1 0.8B motor pilot.
+  const siteAtlas = customSiteAtlas ?? new SiteAtlas();
+  let dexterStatusCache = null;
+  let dexterStatusAt = 0;
+  let dexterClient = customDexterClient ?? null;
+  async function getDexterStatus(fresh = false) {
+    if (!fresh && dexterStatusCache && Date.now() - dexterStatusAt < 30000) return dexterStatusCache;
+    dexterStatusCache = dexterDetector
+      ? await dexterDetector()
+      : await detectDexterInstallation();
+    dexterStatusAt = Date.now();
+    return dexterStatusCache;
+  }
+
   // Models run in an empty folder where their own tools are off, never in the project (see sandbox.js).
   let brainCwd = null;
   const sandboxCwd = () => {
@@ -648,13 +679,14 @@ export async function startAcpBridge({
   }
 
   const server = http.createServer(async (req, res) => {
-    const urlPath = (req.url || "/").split("?")[0];
+    const parsedUrl = new URL(req.url || "/", `http://${host}:${port || 49200}`);
+    const urlPath = parsedUrl.pathname;
 
     if (req.method === "OPTIONS") {
       const origin = req.headers.origin;
       res.writeHead(204, {
         "access-control-allow-origin": origin || "*",
-        "access-control-allow-methods": "GET, POST, OPTIONS",
+        "access-control-allow-methods": "GET, POST, DELETE, OPTIONS",
         "access-control-allow-headers": "content-type, authorization",
         "access-control-max-age": "600",
       });
@@ -664,6 +696,7 @@ export async function startAcpBridge({
 
     if (req.method === "GET" && urlPath === "/health") {
       const curBrain = brainPool.get(activeProvider);
+      const dexter = await getDexterStatus(false).catch(() => ({ available: false, mode: "unavailable" }));
       sendJson(req, res, 200, {
         ok: true,
         brand: "agate",
@@ -678,11 +711,45 @@ export async function startAcpBridge({
         busy,
         extensionConnected: isExtensionConnected(),
         browsers: connectedBrowsers(),
+        dexter: {
+          available: Boolean(dexter?.available),
+          mode: dexter?.mode || "unavailable",
+          serverUrl: dexter?.serverUrl || null,
+          serverReachable: Boolean(dexter?.serverReachable),
+        },
         pid: process.pid,
         sessionId: curBrain?.sessionId ?? null,
         installedProviders: cachedProviders.filter((p) => p.installed).map((p) => p.id),
         lastError,
       });
+      return;
+    }
+
+    if (req.method === "GET" && urlPath === "/motor/status") {
+      const status = await getDexterStatus(true);
+      sendJson(req, res, 200, { ok: true, ...status, running: Boolean(dexterClient?.isRunning) });
+      return;
+    }
+
+    if (req.method === "GET" && urlPath === "/atlas") {
+      const originParam = parsedUrl.searchParams.get("origin") || parsedUrl.searchParams.get("url") || "";
+      if (originParam) {
+        sendJson(req, res, 200, {
+          ok: true,
+          origin: originParam,
+          entry: siteAtlas.getOrigin(originParam),
+          hints: siteAtlas.formatPromptLines(originParam),
+        });
+      } else {
+        sendJson(req, res, 200, { ok: true, origins: siteAtlas.listOrigins() });
+      }
+      return;
+    }
+
+    if (req.method === "DELETE" && urlPath === "/atlas") {
+      const originParam = parsedUrl.searchParams.get("origin") || parsedUrl.searchParams.get("url") || null;
+      const result = siteAtlas.clearOrigin(originParam);
+      sendJson(req, res, 200, { ok: true, ...result });
       return;
     }
 
@@ -810,11 +877,18 @@ export async function startAcpBridge({
         }
         const fullTask = [baseTask, noSubmitNote, tabNote, memoryNote, attachNote].filter(Boolean).join("\n\n");
         const rawObs = body.observation ?? {};
+        const verdict = classifyPageVerdict(rawObs);
         const step = Number(body.step) || 1;
         const totalElements = Array.isArray(rawObs.elements) ? rawObs.elements.length : 0;
         const defaultCap = isQuizLikeObservation(rawObs) ? 120 : 45;
         const maxElements = Number(body.maxElements) || defaultCap;
         const prunedObs = pruneObservationForTask(rawObs, baseTask, maxElements);
+        if (verdict && verdict.kind !== "ok") prunedObs.verdict = verdict;
+        if (!body.desktop?.only && rawObs?.url) {
+          siteAtlas.observePage({ ...rawObs, verdict });
+          const atlasLines = siteAtlas.formatPromptLines(rawObs.url);
+          if (atlasLines.length) prunedObs.atlasLines = atlasLines;
+        }
         // Windows app context from the side panel: the app's current controls, and whether the
         // browser page matters for this task at all.
         if (body.desktop && typeof body.desktop === "object") {
@@ -858,7 +932,11 @@ export async function startAcpBridge({
           if (typeof b.resetSession === "function" && needsReset) {
             await b.resetSession({ model: body.model || activeModel, effort: reqEffort });
           }
-          const baseDoc = rawObs.meta?.uiaFallback ? `${EXTENSION_TOOLS_DOC}\n${UIA_FALLBACK_TOOLS_DOC}` : EXTENSION_TOOLS_DOC;
+          const dexterStatus = await getDexterStatus(false).catch(() => ({ available: false }));
+          const docParts = [EXTENSION_TOOLS_DOC];
+          if (rawObs.meta?.uiaFallback) docParts.push(UIA_FALLBACK_TOOLS_DOC);
+          if (dexterStatus?.available) docParts.push(DEXTER_MOTOR_TOOLS_DOC);
+          const baseDoc = docParts.join("\n");
           const toolsDoc = body.tools || (process.platform === "win32" ? `${baseDoc}\n${DESKTOP_TOOLS_DOC}` : baseDoc);
           const t0 = performance.now();
           let rawDecision = await b.decide({
@@ -1312,6 +1390,71 @@ export async function startAcpBridge({
         return;
       }
 
+      if (req.method === "POST" && urlPath === "/os/browser-park") {
+        const title = String(body.windowTitle || "").trim();
+        const leaseMs = Math.max(5000, Math.min(180000, Number(body.leaseMs) || 60000));
+        const existingHandle = body.existingHandle ? String(body.existingHandle) : null;
+        const out = await parkBrowserWindowUnderneath(title, { leaseMs, existingHandle }).catch(() => ({ ok: false }));
+        sendJson(req, res, 200, out);
+        return;
+      }
+
+      if (req.method === "POST" && urlPath === "/os/browser-unpark") {
+        const handle = body.handle ? String(body.handle) : null;
+        const out = handle
+          ? await unparkBrowserWindow(handle).catch(() => ({ ok: false }))
+          : await unparkAllBrowserWindows().catch(() => ({ ok: false }));
+        sendJson(req, res, 200, out);
+        return;
+      }
+
+      if (req.method === "POST" && urlPath === "/os/browser-focus") {
+        const title = String(body.windowTitle || "").trim();
+        const out = await bringBrowserWindowToFront(title).catch(() => ({ ok: false }));
+        sendJson(req, res, 200, out);
+        return;
+      }
+
+      if (req.method === "POST" && urlPath === "/motor/act") {
+        const instruction = String(body.instruction || "").trim();
+        if (!instruction) {
+          sendJson(req, res, 400, { ok: false, error: "Missing required field: instruction" });
+          return;
+        }
+        const status = await getDexterStatus(false);
+        if (!dexterClient) {
+          if (!status?.available || !status.command) {
+            sendJson(req, res, 503, {
+              ok: false,
+              code: "DEXTER_UNAVAILABLE",
+              error: `Dexter-1 0.8B is not installed or configured. ${status?.hint || ""}`,
+              dexter: status,
+            });
+            return;
+          }
+          dexterClient = new DexterMotorClient({ command: status.command, args: status.args });
+        }
+        const result = await enqueue(() =>
+          dexterClient.act({
+            instruction,
+            window: body.window,
+            region: body.region,
+            timeoutMs: Number(body.timeoutMs) || 45000,
+          }),
+        );
+        sendJson(req, res, result.ok ? 200 : 200, result);
+        return;
+      }
+
+      if (req.method === "POST" && urlPath === "/motor/close") {
+        if (dexterClient) {
+          await dexterClient.close().catch(() => {});
+          if (!customDexterClient) dexterClient = null;
+        }
+        sendJson(req, res, 200, { ok: true, closed: true });
+        return;
+      }
+
       if (req.method === "POST" && urlPath === "/os/browser-observe") {
         if (process.platform !== "win32") {
           sendJson(req, res, 200, { ok: false, elements: [], error: "UIA browser observe requires Windows." });
@@ -1488,6 +1631,8 @@ export async function startAcpBridge({
         relayPending.delete(id);
       }
       clearInterval(brainSweep);
+      await unparkAllBrowserWindows().catch(() => {});
+      await dexterClient?.close?.().catch(() => {});
       await new Promise((resolve) => server.close(() => resolve()));
       osWorker?.close?.();
       panelOsWorker?.close?.();

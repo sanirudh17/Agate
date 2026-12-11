@@ -1599,6 +1599,36 @@ ${m.id}` : m.id;
       case "state":
         setStatus(event.state, event.message);
         break;
+      case "handoff": {
+        appendTraceRow(
+          "warn",
+          `Your turn (${event.kind || "check"})`,
+          "handoff",
+          "warn",
+          event.reason || "Complete the check in the tab, then resume.",
+        );
+        if (state.activeTurn?.answerEl) {
+          const bar = document.createElement("div");
+          bar.className = "handoff-bar";
+          bar.style.cssText = "display:flex;gap:8px;align-items:center;margin:6px 0 2px;flex-wrap:wrap;";
+          const takeBtn = document.createElement("button");
+          takeBtn.type = "button";
+          takeBtn.textContent = "Take Control (Show Tab)";
+          takeBtn.style.cssText = "padding:4px 10px;border-radius:6px;border:1px solid rgba(255,255,255,0.18);background:rgba(124,58,237,0.22);color:inherit;font-size:12px;cursor:pointer;";
+          takeBtn.addEventListener("click", () => postToWorker({ type: "TAKE_CONTROL", tabId: event.tabId }));
+          const backBtn = document.createElement("button");
+          backBtn.type = "button";
+          backBtn.textContent = "Hand Back";
+          backBtn.style.cssText = "padding:4px 10px;border-radius:6px;border:1px solid rgba(255,255,255,0.14);background:transparent;color:inherit;font-size:12px;cursor:pointer;";
+          backBtn.addEventListener("click", () => {
+            postToWorker({ type: "HAND_BACK" });
+            bar.remove();
+          });
+          bar.append(takeBtn, backBtn);
+          state.activeTurn.answerEl.appendChild(bar);
+        }
+        break;
+      }
       case "observation":
         appendTraceRow("observe", `Read tab (${event.elementCount} items)`, `${event.observeMs}ms`, "ok", event.detail || "");
         break;

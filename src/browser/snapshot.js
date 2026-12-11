@@ -11,6 +11,19 @@ export function normalizeRef(id) {
   return raw.startsWith("@") ? raw.slice(1) : raw;
 }
 
+/**
+ * Parse a browser ref, supporting both top-frame (`e1`, `@e1`) and
+ * OpenBase-style cross-origin iframe refs (`f2e1`, `@f2e1`).
+ */
+export function parseFrameRef(id) {
+  const fullId = normalizeRef(id);
+  const m = /^f(\d+)(e\d+)$/i.exec(fullId);
+  if (m) {
+    return { frameId: Number(m[1]), localId: m[2].toLowerCase(), fullId: `f${m[1]}${m[2].toLowerCase()}` };
+  }
+  return { frameId: null, localId: fullId, fullId };
+}
+
 function browserRoleFor(el) {
   if (el.role) return el.role;
   if (el.tag === "a") return "link";
@@ -53,6 +66,13 @@ export function formatBrowserSnapshot(perception, { interactiveOnly = true, incl
   if (perception.meta?.unknown) {
     lines.push(`Warning: ${perception.meta.warning}`);
   }
+  if (perception.verdict?.kind && perception.verdict.kind !== "ok") {
+    lines.push(`Verdict: ${perception.verdict.kind}${perception.verdict.reason ? ` — ${perception.verdict.reason}` : ""}`);
+  }
+  if (Array.isArray(perception.frames) && perception.frames.length) {
+    const origins = perception.frames.map((f) => `f${f.frameId}:${f.origin || f.url || "frame"}`).slice(0, 8);
+    lines.push(`Cross-origin frames (${perception.frames.length}): ${origins.join(", ")}`);
+  }
   if (perception.restricted) {
     lines.push(
       "This tab is blank or browser-internal (new tab / about: / chrome:// / edge://). " +
@@ -86,6 +106,7 @@ export function formatBrowserSnapshot(perception, { interactiveOnly = true, incl
     if (el.checked !== null && el.checked !== undefined) parts.push(`checked=${el.checked}`);
     if (el.disabled) parts.push("disabled");
     if (el.readonly) parts.push("readonly");
+    if (el.frameOrigin) parts.push(`frame=${quote(el.frameOrigin, 40)}`);
     if (el.href) parts.push(`href=${quote(el.href, 60)}`);
     if (Array.isArray(el.options) && el.options.length) {
       const opts = el.options

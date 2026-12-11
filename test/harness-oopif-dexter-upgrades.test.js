@@ -1,0 +1,506 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import http from "node:http";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { execFileSync } from "node:child_process";
+
+import { formatBrowserSnapshot, parseFrameRef } from "../src/browser/snapshot.js";
+import { classifyPageVerdict, findClosestElements } from "../src/browser/verdict.js";
+import { buildStructuralLocator, isSafeStructureValue, SiteAtlas } from "../src/core/site-atlas.js";
+import { detectDexterInstallation, DexterMotorClient } from "../src/motor/dexter.js";
+import { startAcpBridge } from "../src/daemon/acp-bridge.js";
+import { AGATE_MCP_TOOLS, createAgateMcpHandler } from "../src/mcp/server.js";
+import { CdpDriver, launchChrome, resolveChromePath } from "../src/browser/cdp-driver.js";
+
+test("parseFrameRef parses top-frame and OpenBase-style cross-origin iframe refs", () => {
+  assert.deepEqual(parseFrameRef("@e12"), { frameId: null, localId: "e12", fullId: "e12" });
+  assert.deepEqual(parseFrameRef("f3e7"), { frameId: 3, localId: "e7", fullId: "f3e7" });
+  assert.deepEqual(parseFrameRef("@f12e4"), { frameId: 12, localId: "e4", fullId: "f12e4" });
+});
+
+test("formatBrowserSnapshot renders cross-origin frames, frame refs, and page verdicts", () => {
+  const text = formatBrowserSnapshot({
+    url: "https://shop.example.com/item",
+    title: "Item page",
+    viewport: { width: 1280, height: 800 },
+    verdict: { kind: "ok", reason: "" },
+    frames: [{ frameId: 2, origin: "https://comments.example.org", url: "https://comments.example.org/embed", elementCount: 1 }],
+    elements: [
+      { id: "e1", tag: "button", role: "button", label: "Buy" },
+      { id: "f2e1", ref: "@f2e1", tag: "button", role: "button", label: "Post comment", frameId: 2, frameOrigin: "https://comments.example.org" },
+    ],
+    text: "Product description",
+  });
+  assert.match(text, /Cross-origin frames \(1\): f2:https:\/\/comments\.example\.org/);
+  assert.match(text, /\[@f2e1\].*frame="https:\/\/comments\.example\.org"/);
+  assert.doesNotMatch(text, /^Verdict:/m);
+
+  const errText = formatBrowserSnapshot({
+    url: "https://coursera.org/learn/removed-course",
+    title: "404 Not Found",
+    verdict: { kind: "error_page", statusCode: 404, reason: "Error or removed page detected (HTTP 404)." },
+    elements: [],
+    text: "This course is no longer available.",
+  });
+  assert.match(errText, /Verdict: error_page/);
+});
+
+test("classifyPageVerdict classifies bot_check, 2fa, sign_in, rate_limited, error_page, canvas_only, and ok", () => {
+  const bot = classifyPageVerdict({
+    url: "https://www.amazon.com/errors/validateCaptcha",
+    title: "Robot Check",
+    handoff: { required: true, kind: "captcha", reason: "CAPTCHA challenge detected" },
+    elements: [],
+    text: "Enter the characters you see below",
+  });
+  assert.equal(bot.kind, "bot_check");
+  assert.equal(bot.humanRequired, true);
+
+  const twoFa = classifyPageVerdict({
+    url: "https://accounts.example.com/2fa",
+    title: "Verify",
+    handoff: { required: true, kind: "2fa", reason: "2FA detected" },
+    elements: [],
+    text: "Enter the 6-digit code",
+  });
+  assert.equal(twoFa.kind, "2fa");
+  assert.equal(twoFa.humanRequired, true);
+
+  const signIn = classifyPageVerdict({
+    url: "https://app.example.com/login",
+    title: "Sign in",
+    elements: [
+      { id: "e1", tag: "input", type: "email", label: "Email" },
+      { id: "e2", tag: "input", type: "password", label: "Password" },
+    ],
+    text: "Sign in to continue",
+  });
+  assert.equal(signIn.kind, "sign_in");
+  assert.equal(signIn.humanRequired, true);
+
+  const rate = classifyPageVerdict({
+    url: "https://api.example.com/search",
+    title: "429 Too Many Requests",
+    elements: [],
+    text: "429 Too Many Requests. Please retry in 15 seconds.",
+  });
+  assert.equal(rate.kind, "rate_limited");
+  assert.equal(rate.retryAfterSec, 15);
+  assert.equal(rate.humanRequired, false);
+
+  const notFound = classifyPageVerdict({
+    url: "https://www.coursera.org/learn/old",
+    title: "Page Not Found",
+    elements: [],
+    text: "404 — This course is no longer available.",
+  });
+  assert.equal(notFound.kind, "error_page");
+  assert.equal(notFound.statusCode, 404);
+
+  const canvas = classifyPageVerdict({
+    url: "https://excalidraw.com/",
+    title: "Excalidraw",
+    elements: [],
+    text: "",
+  });
+  assert.equal(canvas.kind, "canvas_only");
+
+  const ok = classifyPageVerdict({
+    url: "https://example.com/",
+    title: "Example",
+    elements: [{ id: "e1", tag: "a", label: "More information" }],
+    text: "Example domain body text.",
+  });
+  assert.equal(ok.kind, "ok");
+});
+
+test("findClosestElements ranks best matching visible controls for single-step recovery", () => {
+  const elements = [
+    { id: "e1", role: "link", label: "Home" },
+    { id: "e2", role: "button", label: "Apply Filters" },
+    { id: "e3", role: "button", label: "Apply Coupon Code" },
+    { id: "e4", role: "textbox", label: "Search hotels" },
+  ];
+  const hits = findClosestElements(elements, "apply filter", 3);
+  assert.equal(hits[0].ref, "@e2");
+  assert.equal(hits[1].ref, "@e3");
+  assert.equal(hits.length, 3);
+});
+
+test("SiteAtlas stores structure-only affordances, rejects secrets/PII, decays on miss, and reads domain skills", () => {
+  const dir = mkdtempSync(join(tmpdir(), "agate-atlas-"));
+  const filePath = join(dir, "site-atlas.json");
+  const skillsDir = join(dir, "domain-skills");
+  let now = 1_700_000_000_000;
+  try {
+    const atlas = new SiteAtlas({ filePath, skillsDir, nowFn: () => now });
+
+    // Strict PII & secret rejection
+    assert.equal(isSafeStructureValue('input[name="q"]'), true);
+    assert.equal(isSafeStructureValue("user@example.com"), false);
+    assert.equal(isSafeStructureValue("sk-1234567890abcdef1234567890"), false);
+    assert.equal(isSafeStructureValue("eyJhbGciOiJIUzI1NiJ9.payload"), false);
+    assert.equal(atlas.recordAffordance("https://shop.example.com/p", "search", "user@example.com"), null);
+
+    // Structural locator builder ignores text/values & password inputs
+    assert.equal(buildStructuralLocator({ tag: "input", name: "q", type: "search", value: "secret" }), 'input[name="q"]');
+    assert.equal(buildStructuralLocator({ tag: "input", type: "password" }), null);
+
+    // Observe page learns searchbox + rate limit pacing
+    atlas.observePage({
+      url: "https://shop.example.com/search",
+      elements: [{ tag: "input", type: "search", name: "q", label: "Search products" }],
+      verdict: { kind: "ok" },
+    });
+    atlas.observePage({
+      url: "https://shop.example.com/search",
+      elements: [],
+      verdict: { kind: "rate_limited", retryAfterSec: 5 },
+    });
+
+    // Domain skill file support
+    mkdirSync(skillsDir, { recursive: true });
+    writeFileSync(join(skillsDir, "shop.example.com.md"), "Use ?sort=price_asc for cheapest items.", "utf8");
+
+    const lines = atlas.formatPromptLines("https://shop.example.com/item/42");
+    assert.ok(lines.some((l) => l.includes('input[name="q"]')));
+    assert.ok(lines.some((l) => l.includes("HTTP 429")));
+    assert.ok(lines.some((l) => l.includes("sort=price_asc")));
+
+    // Confidence decay & automatic prune below 0.2
+    const after1 = atlas.recordMiss("https://shop.example.com", "search");
+    assert.equal(after1.confidence, 0.25);
+    const after2 = atlas.recordMiss("https://shop.example.com", "search");
+    assert.equal(after2, null);
+
+    // Persistence across reload
+    const reloaded = new SiteAtlas({ filePath, skillsDir, nowFn: () => now });
+    assert.ok(reloaded.getOrigin("https://shop.example.com")?.limit?.retryAfterSec === 5);
+
+    // Expiry after 8 days clears 7d rate limit
+    now += 8 * 24 * 60 * 60 * 1000;
+    assert.equal(reloaded.getOrigin("https://shop.example.com"), null);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("DexterMotorClient speaks JSON-RPC 2.0 MCP over stdio, handles act/user_takeover/close cleanly", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "agate-dexter-"));
+  const fakeScript = join(dir, "fake-dexter-mcp.mjs");
+  writeFileSync(
+    fakeScript,
+    `import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2024-11-05", serverInfo: { name: "fake-dexter" } } }) + "\\n");
+  } else if (msg.method === "tools/list") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "act" }, { name: "close" }] } }) + "\\n");
+  } else if (msg.method === "tools/call") {
+    if (msg.params?.name === "act") {
+      const instr = String(msg.params?.arguments?.instruction || "");
+      if (instr.includes("TAKEOVER")) {
+        process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: "Stopped: user took over mouse" }], isError: false } }) + "\\n");
+      } else {
+        process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: "Completed: " + instr }], isError: false } }) + "\\n");
+      }
+    } else if (msg.params?.name === "close") {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: "closed" }] } }) + "\\n");
+    }
+  }
+});
+`,
+    "utf8",
+  );
+
+  const client = new DexterMotorClient({
+    command: process.execPath,
+    args: [fakeScript],
+    idleMs: 0,
+  });
+  try {
+    const res = await client.act({ instruction: "drag slider to 75%", region: { x: 10, y: 20, w: 400, h: 300 } });
+    assert.equal(res.ok, true);
+    assert.equal(res.verdict, "confirmed");
+    assert.equal(res.model, "Dexter-1-0.8B");
+    assert.match(res.summary, /drag slider to 75%/);
+
+    const takeover = await client.act({ instruction: "TAKEOVER test" });
+    assert.equal(takeover.ok, false);
+    assert.equal(takeover.verdict, "user_takeover");
+    assert.equal(takeover.code, "USER_TAKEOVER");
+  } finally {
+    await client.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("detectDexterInstallation detects DEXTER_HOME launcher and running server honestly", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "agate-dex-det-"));
+  const exe = join(dir, "dexter.exe");
+  writeFileSync(exe, "stub", "utf8");
+  try {
+    const found = await detectDexterInstallation({
+      env: { DEXTER_HOME: dir },
+      probeFn: async (_host, port) => port === 8766,
+    });
+    assert.equal(found.available, true);
+    assert.equal(found.mode, "mcp-local");
+    assert.equal(found.command, exe);
+    assert.equal(found.serverReachable, true);
+    assert.equal(found.serverUrl, "ws://127.0.0.1:8766/ws");
+
+    const missing = await detectDexterInstallation({
+      env: {},
+      existsFn: () => false,
+      probeFn: async () => false,
+    });
+    assert.equal(missing.available, false);
+    assert.equal(missing.mode, "unavailable");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("ACP bridge exposes /health dexter status, /motor/status, /motor/act, /atlas, and enriches /decide with verdicts + atlas", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "agate-bridge-upg-"));
+  const atlas = new SiteAtlas({ filePath: join(dir, "atlas.json"), skillsDir: join(dir, "skills") });
+  let capturedPromptObs = null;
+  const fakeBrain = {
+    isReady: true,
+    sessionId: "s-1",
+    async start() {},
+    async decide({ observation }) {
+      capturedPromptObs = observation;
+      return { thought: "check", done: true, summary: "Done." };
+    },
+    async close() {},
+  };
+  const fakeDexter = {
+    isRunning: true,
+    async act({ instruction }) {
+      return { ok: true, verdict: "confirmed", model: "Dexter-1-0.8B", summary: `Moved mouse: ${instruction}` };
+    },
+    async close() {},
+  };
+  const bridge = await startAcpBridge({
+    port: 0,
+    warmOnStart: false,
+    brainFactory: () => fakeBrain,
+    providersFactory: async () => [{ id: "opencode", installed: true, models: [{ id: "mock" }], defaultModel: "mock" }],
+    siteAtlas: atlas,
+    dexterClient: fakeDexter,
+    dexterDetector: async () => ({ available: true, mode: "mcp-local", command: "dexter.exe", serverReachable: true, serverUrl: "ws://127.0.0.1:8766/ws" }),
+  });
+  try {
+    const health = await (await fetch(`${bridge.url}/health`)).json();
+    assert.equal(health.dexter.available, true);
+    assert.equal(health.dexter.mode, "mcp-local");
+
+    const motorAct = await (
+      await fetch(`${bridge.url}/motor/act`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ instruction: "drag volume slider to 75%" }),
+      })
+    ).json();
+    assert.equal(motorAct.ok, true);
+    assert.match(motorAct.summary, /drag volume slider to 75%/);
+
+    // /decide classifies 404 verdict + learns search affordance in Site Atlas
+    const dec = await (
+      await fetch(`${bridge.url}/decide`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          task: "Read item details",
+          step: 1,
+          reflex: false,
+          observation: {
+            url: "https://store.example.com/search",
+            title: "Store Search",
+            elements: [{ id: "e1", tag: "input", type: "search", name: "q", label: "Search store" }],
+            text: "Welcome to Store",
+          },
+        }),
+      })
+    ).json();
+    assert.equal(dec.ok, true);
+    assert.ok(Array.isArray(capturedPromptObs?.atlasLines));
+    assert.ok(capturedPromptObs.atlasLines.some((l) => l.includes('input[name="q"]')));
+
+    const atlasRes = await (await fetch(`${bridge.url}/atlas`)).json();
+    assert.equal(atlasRes.ok, true);
+    assert.equal(atlasRes.origins.length, 1);
+
+    const cleared = await (await fetch(`${bridge.url}/atlas`, { method: "DELETE" })).json();
+    assert.equal(cleared.deleted, 1);
+  } finally {
+    await bridge.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("MCP server keeps 19 tools under 8000 chars and routes drag, hover, grid screenshot, and forHuman handoff", async () => {
+  assert.equal(AGATE_MCP_TOOLS.length, 19);
+  assert.ok(JSON.stringify(AGATE_MCP_TOOLS).length < 8000);
+
+  const calls = [];
+  let obsCount = 0;
+  const relayCaller = async (command, args) => {
+    calls.push({ command, args });
+    if (command === "page.dragAt") return { ok: true, verdict: "confirmed", from: { x: args.x1, y: args.y1 }, to: { x: args.x2, y: args.y2 } };
+    if (command === "page.hoverAt") return { ok: true, verdict: "confirmed", x: args.x, y: args.y };
+    if (command === "page.screenshot") return { ok: true, tabId: 3, mimeType: "image/jpeg", data: Buffer.from("img").toString("base64"), grid: Boolean(args.grid) };
+    if (command === "tabs.switch") return { ok: true, tabId: args.tabId };
+    if (command === "page.observe") {
+      obsCount += 1;
+      if (obsCount === 1) {
+        return {
+          ok: true,
+          tabId: 3,
+          observation: {
+            url: "https://example.com/check",
+            title: "Verify human",
+            handoff: { required: true, kind: "captcha", reason: "CAPTCHA detected" },
+            elements: [],
+            text: "Please verify you are human",
+          },
+        };
+      }
+      return {
+        ok: true,
+        tabId: 3,
+        observation: {
+          url: "https://example.com/results",
+          title: "Results",
+          elements: [{ id: "e1", tag: "button", label: "Continue" }],
+          text: "Results loaded cleanly.",
+        },
+      };
+    }
+    throw new Error(`unexpected ${command}`);
+  };
+
+  const mcp = createAgateMcpHandler({ relayCaller });
+  try {
+    const drag = await mcp.handleRpc({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "browser_click_at", arguments: { x: 100, y: 200, toX: 300, toY: 200 } },
+    });
+    assert.match(drag.result.content[0].text, /"x":300/);
+
+    const hover = await mcp.handleRpc({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "browser_click_at", arguments: { x: 150, y: 250, action: "hover" } },
+    });
+    assert.match(hover.result.content[0].text, /"x":150/);
+
+    const shot = await mcp.handleRpc({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "browser_screenshot", arguments: { grid: true } },
+    });
+    assert.equal(calls.find((c) => c.command === "page.screenshot").args.grid, true);
+    assert.ok(shot.result.content.some((c) => c.type === "image"));
+
+    const handoff = await mcp.handleRpc({
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: { name: "browser_wait", arguments: { forHuman: true, show: false, timeoutMs: 5000 } },
+    });
+    assert.match(handoff.result.content[0].text, /"handoffCleared":true/);
+    assert.match(handoff.result.content[0].text, /@e1/);
+  } finally {
+    mcp.close();
+  }
+});
+
+test("extension scripts parse cleanly with node --check", () => {
+  for (const file of ["extension/background.js", "extension/content.js", "extension/sidepanel.js"]) {
+    execFileSync(process.execPath, ["--check", file], { stdio: "pipe" });
+  }
+  const bg = readFileSync("extension/background.js", "utf8");
+  assert.match(bg, /observeCrossOriginFrames/);
+  assert.match(bg, /parkMinimizedAgentWindow/);
+  assert.match(bg, /annotateScreenshotWithGrid/);
+  assert.match(bg, /TAKE_CONTROL/);
+});
+
+test("live headless Chromium CDP: OOPIF cross-origin iframe observe + click, and focus-emulation scroll", async (t) => {
+  const chromePath = resolveChromePath();
+  if (!chromePath) {
+    t.skip("No local Chrome/Edge binary found for live CDP test");
+    return;
+  }
+
+  // Two distinct local origins (127.0.0.1 vs localhost) so Chromium spawns a real cross-origin OOPIF!
+  const childServer = http.createServer((_req, res) => {
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    res.end(`<!doctype html><html><body>
+      <h2>Embedded Cross-Origin Widget</h2>
+      <button id="embedBtn" onclick="document.getElementById('status').textContent='EMBED_CLICKED'">Approve Embed</button>
+      <div id="status">waiting</div>
+    </body></html>`);
+  });
+  await new Promise((r) => childServer.listen(0, "127.0.0.1", r));
+  const childPort = childServer.address().port;
+
+  const parentServer = http.createServer((_req, res) => {
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    res.end(`<!doctype html><html><body style="height:2400px">
+      <h1>Host Page</h1>
+      <button id="hostBtn">Host Action</button>
+      <iframe id="xframe" src="http://localhost:${childPort}/" style="width:420px;height:220px;border:1px solid #999"></iframe>
+    </body></html>`);
+  });
+  await new Promise((r) => parentServer.listen(0, "127.0.0.1", r));
+  const parentPort = parentServer.address().port;
+
+  const browser = await launchChrome({ headless: true });
+  let driver = null;
+  try {
+    driver = await CdpDriver.connect(browser.wsUrl);
+    await driver.open(`http://127.0.0.1:${parentPort}/`, { waitUntil: "load" });
+    await new Promise((r) => setTimeout(r, 400));
+
+    const obs = await driver.observe({ includeOopif: true });
+    assert.ok(obs.elements.some((e) => e.label === "Host Action" || e.text === "Host Action"));
+
+    // Verify cross-origin iframe controls were discovered with f<N>e<M> refs!
+    const embedBtn = obs.elements.find((e) => /^f\d+e\d+$/.test(e.id) && /Approve Embed/i.test(e.text || e.label || ""));
+    assert.ok(embedBtn, `Expected cross-origin iframe button in observation, got elements: ${JSON.stringify(obs.elements.map((e) => ({ id: e.id, text: e.text })))}`);
+    assert.ok(obs.frames?.length >= 1, "Expected obs.frames to list the cross-origin iframe");
+
+    // Click the cross-origin button by its f<N>e<M> ref!
+    const clickRes = await driver.click(embedBtn.id);
+    assert.equal(clickRes.ok, true);
+    await new Promise((r) => setTimeout(r, 150));
+
+    const obsAfter = await driver.observe({ includeOopif: true });
+    assert.match(obsAfter.text, /EMBED_CLICKED/, "Expected click inside cross-origin OOPIF to update child frame DOM");
+
+    // Verify scroll works cleanly
+    const scrolled = await driver.scroll(0, 500);
+    assert.equal(scrolled.ok, true);
+    assert.ok(scrolled.y > 0, `Expected page to scroll down, got y=${scrolled.y}`);
+  } finally {
+    try { await driver?.cdp?.close?.(); } catch {}
+    await browser.close();
+    childServer.closeAllConnections?.();
+    parentServer.closeAllConnections?.();
+    childServer.close();
+    parentServer.close();
+  }
+});

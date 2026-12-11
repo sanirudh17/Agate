@@ -966,6 +966,64 @@ async function main() {
     console.log(`agate ${packageVersion(REPO_ROOT)}${m ? ` (installed ${m.version} in ${m.app})` : ""}`);
     return 0;
   }
+  if (command === "dexter") {
+    const sub = String(args._[1] || "status").toLowerCase();
+    const { detectDexterInstallation, DexterMotorClient } = await import("./motor/dexter.js");
+    if (sub === "status") {
+      const info = await detectDexterInstallation();
+      if (args.json) {
+        console.log(JSON.stringify(info, null, 2));
+      } else {
+        console.log(`Dexter-1 0.8B: ${info.available ? "AVAILABLE" : "NOT INSTALLED"} (${info.mode})`);
+        if (info.command) console.log(`  launcher: ${info.command}`);
+        if (info.serverUrl) console.log(`  server:   ${info.serverUrl} (${info.serverReachable ? "online" : "offline"})`);
+        console.log(`  note:     ${info.hint}`);
+      }
+      return info.available ? 0 : 1;
+    }
+    if (sub === "act") {
+      const instruction = args._.slice(2).join(" ").trim();
+      if (!instruction) throw new Error('Usage: agate dexter act "<short mouse instruction>"');
+      const info = await detectDexterInstallation();
+      if (!info.available || !info.command) {
+        throw new Error(`Dexter-1 0.8B is not installed. ${info.hint}`);
+      }
+      const client = new DexterMotorClient({ command: info.command, args: info.args });
+      try {
+        const res = await client.act({ instruction, window: args.window });
+        console.log(JSON.stringify(res, null, 2));
+        return res.ok ? 0 : 1;
+      } finally {
+        await client.close();
+      }
+    }
+    throw new Error("Usage: agate dexter [status | act <instruction>]");
+  }
+  if (command === "atlas") {
+    const sub = String(args._[1] || "list").toLowerCase();
+    const { SiteAtlas } = await import("./core/site-atlas.js");
+    const atlas = new SiteAtlas();
+    if (sub === "list") {
+      const origins = atlas.listOrigins();
+      if (args.json) {
+        console.log(JSON.stringify({ origins }, null, 2));
+      } else if (!origins.length) {
+        console.log("Site Atlas is empty.");
+      } else {
+        for (const o of origins) {
+          console.log(`${o.origin} (${o.affordances.length} affordances${o.limit ? `, 429 limit ${o.limit.retryAfterSec}s` : ""})`);
+          for (const a of o.affordances) console.log(`  - ${a.kind}: ${a.locator} (${a.source}, conf=${a.confidence})`);
+        }
+      }
+      return 0;
+    }
+    if (sub === "clear") {
+      const res = atlas.clearOrigin(args._[2] || null);
+      console.log(`Cleared ${res.deleted} origin(s) from Site Atlas.`);
+      return 0;
+    }
+    throw new Error("Usage: agate atlas [list | clear [origin]]");
+  }
   if (command === "skill") {
     console.log(await readFile(SKILL_PATH, "utf8"));
     return 0;

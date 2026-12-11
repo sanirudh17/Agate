@@ -176,6 +176,7 @@ export function formatStepUserPrompt({ task, step, tools, perception, history })
     todayLine(),
     `STEP: ${step}`,
     ...(perception?.desktopOnly ? [] : siteSearchHint(perception?.url)),
+    ...(perception?.desktopOnly || !Array.isArray(perception?.atlasLines) ? [] : perception.atlasLines),
     ...stepBudgetNote(step),
     "",
     "TOOLS:",

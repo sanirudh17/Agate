@@ -4,11 +4,12 @@ import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { basename, extname, resolve } from "node:path";
 import { CdpDriver, launchChrome } from "../browser/cdp-driver.js";
+import { classifyPageVerdict } from "../browser/verdict.js";
 import { extractDocumentText, isRichDocumentFile } from "../core/doc-extract.js";
 import { detectHandoffGate, fenceUntrustedContent, PROMPT_INJECTION_FENCE_RULE } from "../core/security.js";
 import { extractYouTubeVideoId, fetchYouTubeTranscript } from "../core/youtube.js";
 import { preferredAgateBrowser } from "../core/agate-browser.js";
-import { withBrowserWindowUnderneath } from "../os/window-peek.js";
+import { bringBrowserWindowToFront, withBrowserWindowUnderneath } from "../os/window-peek.js";
 import { DEFAULT_ACP_BRIDGE_PORT, startAcpBridge } from "../daemon/acp-bridge.js";
 
 const MIME_BY_EXT = {
@@ -409,8 +410,7 @@ export const AGATE_MCP_TOOLS = [
   },
   {
     name: "browser_batch",
-    description:
-      'Run several steps in one call; stops at the first failed step. Steps: {op:"fill",target,text} {op:"click",target} {op:"select",target,value} {op:"press",key} {op:"wait",text|selector|urlContains} {op:"upload",filePath}. Returns what changed, or the page text with read:true.',
+    description: 'Run steps in one call ({op:"fill"|"click"|"select"|"press"|"wait"|"upload"}). Stops on first error; read:true returns page text.',
     inputSchema: {
       type: "object",
       properties: { steps: { type: "array", items: { type: "object" } }, read: READ, dialog: DIALOG_PROP, tabId: TAB, browser: BROWSER_PROP },
@@ -419,17 +419,16 @@ export const AGATE_MCP_TOOLS = [
   },
   {
     name: "browser_wait",
-    description: "Wait until text appears, a selector matches, or the URL contains a string.",
+    description: "Wait until text/selector/URL matches, or forHuman handoff clears.",
     inputSchema: {
       type: "object",
-      properties: { text: { type: "string" }, selector: { type: "string" }, urlContains: { type: "string" }, timeoutMs: { type: "integer", description: "Default 8000." }, tabId: TAB, browser: BROWSER_PROP },
+      properties: { text: { type: "string" }, selector: { type: "string" }, urlContains: { type: "string" }, forHuman: { type: "boolean" }, show: { type: "boolean" }, timeoutMs: { type: "integer", description: "Default 8000." }, tabId: TAB, browser: BROWSER_PROP },
     },
   },
   { name: "browser_press", description: "Press a key (Enter, Escape, Tab, ArrowDown...).", inputSchema: { type: "object", properties: { key: { type: "string" }, tabId: TAB, browser: BROWSER_PROP }, required: ["key"] } },
   {
     name: "browser_find",
-    description:
-      "Search the whole page (below the view too) for words: each match with the text around it, and the page scrolled to the first. Faster than scrolling and reading for anything far down a long page.",
+    description: "Search whole page for text, return matches with context, scroll to first.",
     inputSchema: { type: "object", properties: { text: { type: "string" }, tabId: TAB, browser: BROWSER_PROP }, required: ["text"] },
   },
   {
@@ -439,13 +438,13 @@ export const AGATE_MCP_TOOLS = [
   },
   {
     name: "browser_click_at",
-    description: "Click viewport coordinates. Only for canvas or controls with no ref.",
-    inputSchema: { type: "object", properties: { x: { type: "number" }, y: { type: "number" }, tabId: TAB, browser: BROWSER_PROP }, required: ["x", "y"] },
+    description: "Act at coords (click/double/right/hover/drag with toX,toY) or Dexter instruction.",
+    inputSchema: { type: "object", properties: { x: { type: "number" }, y: { type: "number" }, toX: { type: "number" }, toY: { type: "number" }, action: { type: "string", enum: ["click", "double", "right", "hover", "drag"] }, instruction: { type: "string" }, tabId: TAB, browser: BROWSER_PROP } },
   },
   {
     name: "browser_screenshot",
-    description: "Image of the tab. Only when layout or visuals matter; prefer browser_read or browser_snapshot.",
-    inputSchema: { type: "object", properties: { tabId: TAB, format: { type: "string", enum: ["jpeg", "png"] }, browser: BROWSER_PROP } },
+    description: "Image of the tab (grid:true adds CSS pixel grid). Prefer browser_read or browser_snapshot.",
+    inputSchema: { type: "object", properties: { tabId: TAB, format: { type: "string", enum: ["jpeg", "png"] }, grid: { type: "boolean" }, browser: BROWSER_PROP } },
   },
 ];
 
@@ -993,7 +992,8 @@ export function createAgateMcpHandler({
     }
     if (name === "browser_snapshot") {
       const res = await relayCaller("page.observe", { tabId: args.tabId }, relayOpts);
-      return { content: [{ type: "text", text: formatDiffOrFullSnapshot(res.tabId, res.observation, Boolean(args.full)) }] };
+      const obs = res.observation ? { ...res.observation, verdict: classifyPageVerdict(res.observation) } : res.observation;
+      return { content: [{ type: "text", text: formatDiffOrFullSnapshot(res.tabId, obs, Boolean(args.full)) }] };
     }
     if (name === "browser_read") {
       const res = await relayCaller("page.read", { tabId: args.tabId, ...(args.offset ? { offset: Number(args.offset) } : {}) }, relayOpts);
@@ -1188,6 +1188,33 @@ export function createAgateMcpHandler({
       return { content: [{ type: "text", text: JSON.stringify(summary) + snap }], ...(res.ok === false ? { isError: true } : {}) };
     }
     if (name === "browser_wait") {
+      if (args.forHuman === true) {
+        const timeoutMs = Math.max(2000, Math.min(180000, Number(args.timeoutMs) || 60000));
+        const start = Date.now();
+        let tabId = args.tabId;
+        const first = await relayCaller("page.observe", { tabId }, relayOpts);
+        tabId = first.tabId ?? tabId;
+        if (args.show !== false) {
+          if (tabId) await relayCaller("tabs.switch", { tabId, focus: true }, relayOpts).catch(() => {});
+          if (first?.observation?.title) await bringBrowserWindowToFront(first.observation.title).catch(() => {});
+        }
+        let obs = first.observation;
+        let verdict = classifyPageVerdict(obs);
+        while (verdict.humanRequired && Date.now() - start < timeoutMs) {
+          await new Promise((r) => setTimeout(r, 1200));
+          const cur = await relayCaller("page.observe", { tabId }, relayOpts).catch(() => null);
+          if (cur?.observation) {
+            obs = cur.observation;
+            verdict = classifyPageVerdict(obs);
+          }
+        }
+        const cleared = !verdict.humanRequired;
+        const snap = obs ? `\n\n${formatDiffOrFullSnapshot(tabId, { ...obs, verdict }, true)}` : "";
+        return {
+          ...(cleared ? {} : { isError: true }),
+          content: [{ type: "text", text: JSON.stringify({ ok: cleared, handoffCleared: cleared, verdict: verdict.kind, waitedMs: Date.now() - start, tabId }) + snap }],
+        };
+      }
       const res = await relayCaller(
         "page.wait",
         {
@@ -1223,15 +1250,45 @@ export function createAgateMcpHandler({
       return { content: [{ type: "text", text: JSON.stringify(res) }] };
     }
     if (name === "browser_click_at") {
+      if (args.instruction && String(args.instruction).trim()) {
+        const base = String(bridgeUrl).replace(/\/+$/, "");
+        const r = await fetch(`${base}/motor/act`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ instruction: String(args.instruction).trim() }),
+          signal: AbortSignal.timeout(50000),
+        });
+        const data = await r.json().catch(() => ({ ok: false, error: `HTTP ${r.status}` }));
+        return { ...(data?.ok ? {} : { isError: true }), content: [{ type: "text", text: JSON.stringify(data) }] };
+      }
+      const act = String(args.action || (args.toX !== undefined && args.toY !== undefined ? "drag" : "click")).toLowerCase();
+      if (act === "drag") {
+        const res = await relayCaller(
+          "page.dragAt",
+          { x1: Number(args.x), y1: Number(args.y), x2: Number(args.toX), y2: Number(args.toY), tabId: args.tabId },
+          relayOpts,
+        );
+        return { content: [{ type: "text", text: JSON.stringify(res) }] };
+      }
+      if (act === "hover") {
+        const res = await relayCaller("page.hoverAt", { x: Number(args.x), y: Number(args.y), tabId: args.tabId }, relayOpts);
+        return { content: [{ type: "text", text: JSON.stringify(res) }] };
+      }
       const res = await relayCaller(
         "page.clickAt",
-        { x: Number(args.x), y: Number(args.y), tabId: args.tabId },
+        {
+          x: Number(args.x),
+          y: Number(args.y),
+          ...(act === "right" ? { button: "right" } : {}),
+          ...(act === "double" ? { clickCount: 2 } : {}),
+          tabId: args.tabId,
+        },
         relayOpts,
       );
       return { content: [{ type: "text", text: JSON.stringify(res) }] };
     }
     if (name === "browser_screenshot") {
-      const shoot = () => relayCaller("page.screenshot", { tabId: args.tabId, format: args.format || "jpeg" }, relayOpts);
+      const shoot = () => relayCaller("page.screenshot", { tabId: args.tabId, format: args.format || "jpeg", ...(args.grid ? { grid: true } : {}) }, relayOpts);
       let res;
       try {
         res = await shoot();

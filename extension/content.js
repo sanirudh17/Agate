@@ -1929,12 +1929,65 @@
       return { ok: true, verdict: "confirmed", key, ...(submitted ? { submitted: true } : {}) };
     }
 
+    if (tool === "page.dragAt") {
+      const x1 = Math.round(Number(args.x1 ?? args.x));
+      const y1 = Math.round(Number(args.y1 ?? args.y));
+      const x2 = Math.round(Number(args.x2 ?? args.toX));
+      const y2 = Math.round(Number(args.y2 ?? args.toY));
+      if (![x1, y1, x2, y2].every(Number.isFinite)) {
+        return { ok: false, verdict: "error", error: "page.dragAt requires numeric x1, y1, x2, y2 viewport coordinates" };
+      }
+      const steps = Math.max(2, Math.min(30, Math.round(Number(args.steps) || 10)));
+      if (pillLabel) pillLabel.textContent = `Dragging (${x1},${y1}) → (${x2},${y2})`;
+      if (overlayHost && !document.hidden) moveCursor(x1, y1, false);
+      const startEl = elementFromPointDeep(x1, y1) || document.body;
+      if (typeof startEl.focus === "function") startEl.focus({ preventScroll: true });
+      const baseOpts = { bubbles: true, cancelable: true, view: window, button: 0, buttons: 1, pointerId: 1, isPrimary: true };
+      startEl.dispatchEvent(new PointerEvent("pointerdown", { ...baseOpts, clientX: x1, clientY: y1 }));
+      startEl.dispatchEvent(new MouseEvent("mousedown", { ...baseOpts, clientX: x1, clientY: y1 }));
+      for (let i = 1; i <= steps; i++) {
+        const t = i / steps;
+        const cx = Math.round(x1 + (x2 - x1) * t);
+        const cy = Math.round(y1 + (y2 - y1) * t);
+        if (overlayHost && !document.hidden) moveCursor(cx, cy, false);
+        const curEl = elementFromPointDeep(cx, cy) || startEl;
+        curEl.dispatchEvent(new PointerEvent("pointermove", { ...baseOpts, clientX: cx, clientY: cy }));
+        curEl.dispatchEvent(new MouseEvent("mousemove", { ...baseOpts, clientX: cx, clientY: cy }));
+        if (!document.hidden && i < steps) await sleep(12);
+      }
+      const endEl = elementFromPointDeep(x2, y2) || startEl;
+      const upOpts = { ...baseOpts, buttons: 0, clientX: x2, clientY: y2 };
+      endEl.dispatchEvent(new PointerEvent("pointerup", upOpts));
+      endEl.dispatchEvent(new MouseEvent("mouseup", upOpts));
+      return { ok: true, verdict: "confirmed", from: { x: x1, y: y1 }, to: { x: x2, y: y2 }, steps, tag: startEl.tagName?.toLowerCase() };
+    }
+
+    if (tool === "page.hoverAt") {
+      const x = Math.round(Number(args.x));
+      const y = Math.round(Number(args.y));
+      if (!Number.isFinite(x) || !Number.isFinite(y)) {
+        return { ok: false, verdict: "error", error: "page.hoverAt requires numeric x and y viewport coordinates" };
+      }
+      if (pillLabel) pillLabel.textContent = `Hovering (${x}, ${y})`;
+      if (overlayHost && !document.hidden) moveCursor(x, y, false);
+      const hit = elementFromPointDeep(x, y) || document.body;
+      const opts = { bubbles: true, cancelable: true, view: window, clientX: x, clientY: y };
+      hit.dispatchEvent(new PointerEvent("pointerover", opts));
+      hit.dispatchEvent(new MouseEvent("mouseover", opts));
+      hit.dispatchEvent(new PointerEvent("pointermove", opts));
+      hit.dispatchEvent(new MouseEvent("mousemove", opts));
+      return { ok: true, verdict: "confirmed", x, y, tag: hit.tagName?.toLowerCase(), text: clean(hit.innerText || hit.textContent || "").slice(0, 80) };
+    }
+
     if (tool === "page.clickAt" || tool === "page.typeAt") {
       const x = Math.round(Number(args.x));
       const y = Math.round(Number(args.y));
       if (!Number.isFinite(x) || !Number.isFinite(y)) {
         return { ok: false, verdict: "error", error: `${tool} requires numeric x and y viewport coordinates` };
       }
+      const btn = String(args.button || "left").toLowerCase();
+      const buttonCode = btn === "right" ? 2 : btn === "middle" ? 1 : 0;
+      const clickCount = Math.max(1, Math.min(3, Math.round(Number(args.clickCount) || 1)));
       if (pillLabel) pillLabel.textContent = tool === "page.clickAt" ? `Clicking (${x}, ${y})` : `Typing at (${x}, ${y})`;
       if (overlayHost && !document.hidden) {
         moveCursor(x, y, true);
@@ -1942,13 +1995,33 @@
       }
       const hit = elementFromPointDeep(x, y) || document.body;
       if (typeof hit.focus === "function") hit.focus({ preventScroll: true });
-      const opts = { bubbles: true, cancelable: true, view: window, clientX: x, clientY: y };
-      hit.dispatchEvent(new PointerEvent("pointerdown", opts));
-      hit.dispatchEvent(new MouseEvent("mousedown", opts));
-      hit.dispatchEvent(new PointerEvent("pointerup", opts));
-      hit.dispatchEvent(new MouseEvent("mouseup", opts));
-      if (typeof hit.click === "function") hit.click();
-      else hit.dispatchEvent(new MouseEvent("click", opts));
+      const opts = {
+        bubbles: true,
+        cancelable: true,
+        view: window,
+        clientX: x,
+        clientY: y,
+        button: buttonCode,
+        buttons: buttonCode === 2 ? 2 : buttonCode === 1 ? 4 : 1,
+        detail: clickCount,
+      };
+      for (let c = 1; c <= clickCount; c++) {
+        const cOpts = { ...opts, detail: c };
+        hit.dispatchEvent(new PointerEvent("pointerdown", cOpts));
+        hit.dispatchEvent(new MouseEvent("mousedown", cOpts));
+        hit.dispatchEvent(new PointerEvent("pointerup", { ...cOpts, buttons: 0 }));
+        hit.dispatchEvent(new MouseEvent("mouseup", { ...cOpts, buttons: 0 }));
+        if (buttonCode === 2) {
+          hit.dispatchEvent(new MouseEvent("contextmenu", cOpts));
+        } else if (c === 1 && typeof hit.click === "function") {
+          hit.click();
+        } else {
+          hit.dispatchEvent(new MouseEvent("click", cOpts));
+        }
+      }
+      if (clickCount === 2 && buttonCode === 0) {
+        hit.dispatchEvent(new MouseEvent("dblclick", opts));
+      }
 
       if (tool === "page.typeAt") {
         const text = String(args.text ?? "");
@@ -2020,7 +2093,35 @@
     }
 
     const el = resolveEl(args.elementId, args.target || args.label || "", tool === "page.click" ? "action" : "field");
-    if (!el) return { ok: false, code: "STALE_REF", error: `STALE_REF: Element ${args.elementId || args.target} not found` };
+    if (!el) {
+      // OpenBase-style closest-element recovery: return the top matching visible refs so the
+      // model recovers in one step instead of guessing blindly.
+      const wantRaw = String(args.target || args.label || args.elementId || "").trim();
+      const wantTokens = wantRaw.toLowerCase().split(/[^a-z0-9]+/).filter((t) => t.length >= 2);
+      const candidates = [];
+      for (const [refId, node] of elementMap.entries()) {
+        if (!node || !node.isConnected) continue;
+        const lbl = clean(labelFor(node) || node.innerText || node.getAttribute?.("placeholder") || "").slice(0, 60);
+        if (!lbl) continue;
+        const low = lbl.toLowerCase();
+        let score = 0;
+        if (wantRaw && low.includes(wantRaw.toLowerCase())) score += 8;
+        for (const tok of wantTokens) if (low.includes(tok)) score += 3;
+        const role = node.getAttribute?.("role") || node.tagName?.toLowerCase() || "element";
+        candidates.push({ ref: `@${refId}`, role, label: lbl, score });
+      }
+      candidates.sort((a, b) => b.score - a.score);
+      const closest = candidates.slice(0, 5);
+      const hint = closest.length
+        ? ` Closest visible controls: ${closest.map((c) => `${c.ref} ${c.role} "${c.label}"`).join(", ")}`
+        : "";
+      return {
+        ok: false,
+        code: "STALE_REF",
+        error: `STALE_REF: Element ${args.elementId || args.target} not found.${hint}`,
+        closest,
+      };
+    }
 
     el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
     const targetName = (labelFor(el) || clean(el.innerText) || args.elementId || args.target || "").slice(0, 28);
