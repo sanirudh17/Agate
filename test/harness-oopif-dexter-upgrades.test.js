@@ -12,6 +12,7 @@ import { buildStructuralLocator, isSafeStructureValue, SiteAtlas } from "../src/
 import {
   detectDexterInstallation,
   DexterMotorClient,
+  downloadHfModelFast,
   installDexterModel,
   listOptionalModels,
   readModelsManifest,
@@ -797,4 +798,62 @@ test("Electron/OS worker & browser/MCP speed optimizations preserve all safety i
   assert.match(pdSrc, /desktop\.visualAct/, "Panel desktop agent must support desktop.visualAct");
   const baseSrc = readFileSync("src/adapters/base.js", "utf8");
   assert.match(baseSrc, /page\.visualAct/, "Agent Browser BaseAdapter must expose page.visualAct");
+
+  const pyWorker = readFileSync("src/motor/dexter-image-worker.py", "utf8");
+  assert.match(pyWorker, /def detect_best_device/, "Dexter worker must auto-detect CUDA/MPS/CPU");
+  assert.match(pyWorker, /_launch_server_on\("cpu"/, "Dexter worker must auto-fall back to CPU if GPU server fails");
+  assert.match(pyWorker, /fallbackFrom/, "Dexter worker must honestly report fallbackFrom when CPU fallback triggers");
+});
+
+test("downloadHfModelFast supports custom HF_ENDPOINT mirrors and falls back cleanly when a proxy rejects Range requests", async () => {
+  const tmpHf = mkdtempSync(join(tmpdir(), "agate-hf-proxy-"));
+  const payload = Buffer.alloc(21 * 1024 * 1024, 0x41); // 21 MB triggers multi-range path
+  const seenUrls = [];
+  let rangeCalls = 0;
+  let fullCalls = 0;
+
+  const mockFetch = async (url, opts = {}) => {
+    seenUrls.push(String(url));
+    if (String(url).includes("/api/models/")) {
+      if (String(url).includes("/tree/main")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [{ type: "file", path: "model.bin", size: payload.length, oid: "blob123" }],
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ sha: "deadbeef1234" }) };
+    }
+    if (opts?.headers?.Range) {
+      rangeCalls += 1;
+      // Simulate corporate proxy stripping Range and returning 200 OK instead of 206
+      return { ok: true, status: 200, body: { cancel: async () => {} }, arrayBuffer: async () => payload.buffer.slice(payload.byteOffset, payload.byteOffset + payload.byteLength) };
+    }
+    fullCalls += 1;
+    return {
+      ok: true,
+      status: 200,
+      arrayBuffer: async () => payload.buffer.slice(payload.byteOffset, payload.byteOffset + payload.byteLength),
+    };
+  };
+
+  try {
+    const res = await downloadHfModelFast({
+      repo: "Org/TestModel",
+      hfHome: tmpHf,
+      endpoint: "https://hf-mirror.example.com",
+      concurrency: 4,
+      chunkBytes: 8 * 1024 * 1024,
+      fetchImpl: mockFetch,
+      log: () => {},
+    });
+    assert.equal(res.ok, true);
+    assert.ok(seenUrls.every((u) => u.startsWith("https://hf-mirror.example.com/")), "Must honor custom HF_ENDPOINT mirror");
+    assert.ok(rangeCalls >= 1, "Should attempt Range download first");
+    assert.equal(fullCalls, 1, "Should fall back cleanly to single-stream GET when proxy returns 200 for Range");
+    const saved = readFileSync(join(res.snapDir, "model.bin"));
+    assert.equal(saved.length, payload.length);
+  } finally {
+    rmSync(tmpHf, { recursive: true, force: true });
+  }
 });

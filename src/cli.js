@@ -48,7 +48,7 @@ Optional Local Visual-Motor Models (opt-in GPU add-ons; separate from your codin
 MCP Server & Live Extension Relay (strictly browser-only; Chrome default + any Chromium browser):
   agate bridge [--port <n>] [--model <id>]
                                          Start persistent local ACP + Extension Relay bridge (127.0.0.1:49200)
-  agate mcp [--bridge-url <url>]         Start strictly browser-only stdio MCP server (18 browser_* tools)
+  agate mcp [--bridge-url <url>]         Start strictly browser-only stdio MCP server (19 browser_* tools)
   agate read-doc <filePath>              Extract structured text & page count from local .pdf/.docx/.doc files
   agate ext tabs [--browser <name>]      List open tabs in Chrome (or specified Chromium browser)
   agate ext open <url> [--show]          Open a tab in Agate's background window (--show: in yours)
@@ -83,6 +83,7 @@ Direct Persistent Session Mode (agent-browser / agent-desktop workflow):
   node src/cli.js scroll <dy> [--dx <n>] Scroll viewport via real mouseWheel / DOM scroll
   node src/cli.js get <url|title|text>   Read current page URL, title, or visible text
   node src/cli.js screenshot [--out <f>] Capture viewport screenshot
+  node src/cli.js visual-act "<instr>"   Run optional Dexter-1 0.8B pixel click/drag inside the browser tab
   node src/cli.js tabs [list|open <u>|activate <id>|close <id>]
   node src/cli.js close                  Close the persistent session browser and daemon
 
@@ -96,6 +97,7 @@ Desktop OS Computer-Use Mode (Windows UI Automation + SendInput, requires --allo
   node src/cli.js os focus <title> --allow-os-input
   node src/cli.js os clipboard [get|set <text>|clear] --allow-os-input
   node src/cli.js os screenshot [--out <f>] --allow-os-input
+  node src/cli.js os visual "<instr>" [--app <title>] --allow-os-input   Dexter-1 pixel click/drag on desktop/Electron apps
   node src/cli.js os stop [--clear] --allow-os-input   Stop every desktop agent (also Ctrl+Alt+Esc / the pill)
 
 Skill:

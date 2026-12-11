@@ -39,7 +39,8 @@ export const OPTIONAL_MODELS = [
     category: "Optional Local Visual-Motor Model (separate from coding-agent planners)",
     summary:
       "Tiny 0.8B vision-language-action model that directly predicts mouse clicks, drags, and scrolls from screen pixels — for canvas apps, sliders, maps, and non-DOM UI.",
-    requirements: "Windows 10/11 (NVIDIA GPU, ~2.6 GB VRAM, git + uv, ~9 GB download / ~16 GB disk) or macOS/Linux via Steelman-Labs/dexter",
+    requirements:
+      "Windows 10/11, macOS, or Linux (NVIDIA CUDA GPU ~2.6 GB VRAM or Apple Silicon MPS; automatically falls back to CPU on systems without a compatible GPU; git + uv, ~4.2 GB model weights)",
   },
 ];
 
@@ -456,7 +457,16 @@ export class DexterImageMotor {
 
   constructor({ installDir, pythonBin = null, env = process.env, idleMs = 10 * 60 * 1000 } = {}) {
     this.#installDir = installDir;
-    this.#pythonBin = pythonBin || (installDir ? join(installDir, "env", "Scripts", "python.exe") : null);
+    const candidates = installDir
+      ? [
+          join(installDir, "env", "Scripts", "python.exe"),
+          join(installDir, ".venv", "Scripts", "python.exe"),
+          join(installDir, "env", "bin", "python3"),
+          join(installDir, ".venv", "bin", "python3"),
+          join(installDir, "env", "bin", "python"),
+        ]
+      : [];
+    this.#pythonBin = pythonBin || candidates.find((p) => existsSync(p)) || candidates[0] || null;
     this.#env = env;
     this.#idleMs = idleMs;
   }
@@ -659,6 +669,8 @@ export async function executeBrowserVisualAct(driver, instruction, { motor = nul
     verdict: "confirmed",
     mode: "browser-tab-image",
     model: "Dexter-1-0.8B",
+    ...(pred.device ? { device: pred.device } : {}),
+    ...(pred.fallbackFrom ? { fallbackFrom: pred.fallbackFrom } : {}),
     instruction: prompt,
     actions: dispatched,
     inferenceSeconds: pred.inferenceSeconds,
@@ -706,16 +718,18 @@ export async function downloadHfModelFast({
   concurrency = 12,
   chunkBytes = 16 * 1024 * 1024,
   fetchImpl = globalThis.fetch,
+  endpoint = process.env.HF_ENDPOINT || "https://huggingface.co",
   token = process.env.HF_TOKEN || "",
   log = (line) => console.log(line),
 } = {}) {
   if (!hfHome) throw new Error("hfHome is required for downloadHfModelFast");
+  const baseEndpoint = String(endpoint || "https://huggingface.co").replace(/\/+$/, "");
   const headers = { "User-Agent": "agate-fast-hf/1.5" };
   if (token) headers.Authorization = `Bearer ${token}`;
 
   const [metaRes, treeRes] = await Promise.all([
-    fetchImpl(`https://huggingface.co/api/models/${repo}`, { headers, signal: AbortSignal.timeout(20000) }),
-    fetchImpl(`https://huggingface.co/api/models/${repo}/tree/main?recursive=true`, { headers, signal: AbortSignal.timeout(20000) }),
+    fetchImpl(`${baseEndpoint}/api/models/${repo}`, { headers, signal: AbortSignal.timeout(25000) }),
+    fetchImpl(`${baseEndpoint}/api/models/${repo}/tree/main?recursive=true`, { headers, signal: AbortSignal.timeout(25000) }),
   ]);
   if (!metaRes.ok) throw new Error(`HF model metadata failed (${metaRes.status})`);
   if (!treeRes.ok) throw new Error(`HF model tree failed (${treeRes.status})`);
@@ -758,22 +772,34 @@ export async function downloadHfModelFast({
       continue;
     }
 
-    const fileUrl = `https://huggingface.co/${repo}/resolve/${commitSha}/${relPath}`;
+    const fileUrl = `${baseEndpoint}/${repo}/resolve/${commitSha}/${relPath}`;
     const destPath = blobPath || snapPath;
     const tmpPath = `${destPath}.agate.part`;
 
     if (size < 20 * 1024 * 1024) {
-      // Small files: single direct GET
-      const r = await fetchImpl(fileUrl, { headers, signal: AbortSignal.timeout(60000) });
-      if (!r.ok) throw new Error(`Failed downloading ${relPath} (HTTP ${r.status})`);
-      const buf = Buffer.from(await r.arrayBuffer());
+      // Small files: single direct GET with retry for flaky/proxied networks
+      let buf = null;
+      let lastSmallErr = null;
+      for (let attempt = 1; attempt <= 4; attempt++) {
+        try {
+          const r = await fetchImpl(fileUrl, { headers, signal: AbortSignal.timeout(60000) });
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          buf = Buffer.from(await r.arrayBuffer());
+          lastSmallErr = null;
+          break;
+        } catch (err) {
+          lastSmallErr = err;
+          await new Promise((res) => setTimeout(res, 600 * attempt));
+        }
+      }
+      if (lastSmallErr || !buf) throw new Error(`Failed downloading ${relPath}: ${lastSmallErr?.message || "unknown error"}`);
       writeFileSync(tmpPath, buf);
       renameSync(tmpPath, destPath);
       downloadedBytes += buf.length;
     } else {
-      // Large LFS weights: parallel multi-range streaming with per-chunk retry
+      // Large LFS weights: parallel multi-range streaming with proxy/CDN fallback to single-stream GET
       const totalMB = (size / 1048576).toFixed(1);
-      log(`Fast-downloading ${relPath} (${totalMB} MB across ${concurrency} parallel streams)…`);
+      log(`Fast-downloading ${relPath} (${totalMB} MB across up to ${concurrency} parallel streams)…`);
       const chunks = [];
       for (let start = 0; start < size; start += chunkBytes) {
         chunks.push({ start, end: Math.min(size - 1, start + chunkBytes - 1) });
@@ -781,24 +807,32 @@ export async function downloadHfModelFast({
       const fh = await openFile(tmpPath, "w");
       let nextIdx = 0;
       let doneBytes = 0;
+      let rangeRejected = false;
       let lastReportAt = performance.now();
       const fileT0 = performance.now();
 
       try {
         await fh.truncate(size);
         const worker = async () => {
-          while (true) {
+          while (!rangeRejected) {
             const idx = nextIdx++;
             if (idx >= chunks.length) return;
             const { start, end } = chunks[idx];
             const expectedLen = end - start + 1;
             let lastErr = null;
-            for (let attempt = 1; attempt <= 5; attempt++) {
+            for (let attempt = 1; attempt <= 6; attempt++) {
+              if (rangeRejected) return;
               try {
                 const r = await fetchImpl(fileUrl, {
                   headers: { ...headers, Range: `bytes=${start}-${end}` },
                   signal: AbortSignal.timeout(120000),
                 });
+                // Corporate proxies / mirrors that strip Range return 200 with full body -> fall back cleanly to single stream
+                if (r.status === 200 && chunks.length > 1) {
+                  rangeRejected = true;
+                  try { await r.body?.cancel?.(); } catch {}
+                  return;
+                }
                 if (r.status !== 206 && r.status !== 200) {
                   throw new Error(`HTTP ${r.status} for range ${start}-${end}`);
                 }
@@ -823,13 +857,36 @@ export async function downloadHfModelFast({
                 break;
               } catch (err) {
                 lastErr = err;
-                await new Promise((res) => setTimeout(res, 750 * attempt));
+                const jitter = Math.floor(Math.random() * 400);
+                await new Promise((res) => setTimeout(res, Math.min(12000, 700 * 2 ** (attempt - 1)) + jitter));
               }
             }
-            if (lastErr) throw lastErr;
+            if (lastErr && !rangeRejected) throw lastErr;
           }
         };
         await Promise.all(Array.from({ length: Math.min(concurrency, chunks.length) }, () => worker()));
+        if (rangeRejected) {
+          log(`  Proxy/network did not honor Range requests; falling back to single-stream download for ${relPath}…`);
+          await fh.truncate(0);
+          const r = await fetchImpl(fileUrl, { headers, signal: AbortSignal.timeout(30 * 60 * 1000) });
+          if (!r.ok) throw new Error(`Single-stream download failed for ${relPath} (HTTP ${r.status})`);
+          let offset = 0;
+          if (r.body && typeof r.body.getReader === "function") {
+            const reader = r.body.getReader();
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              const buf = Buffer.from(value);
+              await fh.write(buf, 0, buf.length, offset);
+              offset += buf.length;
+            }
+          } else {
+            const buf = Buffer.from(await r.arrayBuffer());
+            await fh.write(buf, 0, buf.length, 0);
+            offset = buf.length;
+          }
+          downloadedBytes += offset;
+        }
       } finally {
         await fh.close();
       }
@@ -923,20 +980,37 @@ export async function installDexterModel({
   }
 
   let command = null;
+  let effectiveCpu = Boolean(cpu);
   if (platform === "win32") {
-    const psArgs = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", join(targetDir, "install.ps1")];
-    if (cpu) psArgs.push("-TorchIndex", "https://download.pytorch.org/whl/cpu");
-    // Always skip install.ps1's slow xet-throttled hf.exe download when using our fast parallel downloader
+    // Auto-detect NVIDIA GPU when --cpu wasn't explicitly set so users on Intel/AMD/laptops get working CPU wheels automatically.
+    if (!effectiveCpu && runImpl === defaultRunSync) {
+      const gpuProbe = runImpl("nvidia-smi", ["--query-gpu=name", "--format=csv,noheader"], { timeout: 6000 });
+      if (gpuProbe.code !== 0 || !String(gpuProbe.stdout || "").trim()) {
+        effectiveCpu = true;
+        log("No NVIDIA GPU detected via nvidia-smi — automatically switching Dexter-1 install to universal CPU mode.");
+      }
+    }
+    const runWinInstall = (useCpu) => {
+      const psArgs = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", join(targetDir, "install.ps1")];
+      if (useCpu) psArgs.push("-TorchIndex", "https://download.pytorch.org/whl/cpu");
+      const useFastWeights = !skipModel && runImpl === defaultRunSync;
+      if (skipModel || useFastWeights) psArgs.push("-SkipModel");
+      if (registerClaude) psArgs.push("-RegisterClaude");
+      log(`Running dexter-windows installer (${useCpu ? "CPU mode" : "CUDA 12.8 GPU mode"})…`);
+      return runImpl("powershell.exe", psArgs, {
+        cwd: targetDir,
+        env: { HF_HUB_DISABLE_XET: "1" },
+        inherit: true,
+        timeout: 45 * 60 * 1000,
+      });
+    };
     const useFastWeights = !skipModel && runImpl === defaultRunSync;
-    if (skipModel || useFastWeights) psArgs.push("-SkipModel");
-    if (registerClaude) psArgs.push("-RegisterClaude");
-    log(`Running dexter-windows installer (${cpu ? "CPU mode" : "CUDA 12.8 GPU mode"})…`);
-    const res = runImpl("powershell.exe", psArgs, {
-      cwd: targetDir,
-      env: { HF_HUB_DISABLE_XET: "1" },
-      inherit: true,
-      timeout: 45 * 60 * 1000,
-    });
+    let res = runWinInstall(effectiveCpu);
+    if (res.code !== 0 && !effectiveCpu && runImpl === defaultRunSync) {
+      log("CUDA installer failed — automatically retrying Dexter-1 install in universal CPU fallback mode…");
+      effectiveCpu = true;
+      res = runWinInstall(true);
+    }
     if (res.code !== 0) {
       return { ok: false, code: "INSTALL_FAILED", error: `dexter-windows install.ps1 failed (exit ${res.code})`, dir: targetDir };
     }
@@ -966,16 +1040,16 @@ export async function installDexterModel({
     role: "local-visual-motor",
     dir: targetDir,
     command,
-    cpu: Boolean(cpu),
+    cpu: effectiveCpu,
     installedAt: new Date().toISOString(),
   };
   writeModelsManifest(manifest, homeDir);
 
   log("");
-  log(`Optional local visual-motor model installed: Dexter-1 0.8B (${targetDir})`);
+  log(`Optional local visual-motor model installed: Dexter-1 0.8B (${targetDir}, ${effectiveCpu ? "CPU" : "GPU+CPU fallback"})`);
   log("  Verify with: agate model test dexter");
   log("  Remove later: agate model remove dexter");
-  return { ok: true, id: "dexter", dir: targetDir, command, cpu: Boolean(cpu) };
+  return { ok: true, id: "dexter", dir: targetDir, command, cpu: effectiveCpu };
 }
 
 /**

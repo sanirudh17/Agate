@@ -2,8 +2,15 @@
 
 Runs Dexter-1 0.8B strictly on an in-memory browser tab or window screenshot (never touches the
 user's OS mouse, keyboard, or live desktop BitBlt), returning scaled click/drag coordinates
-over newline-delimited JSON stdio. Auto-starts `dexter_win.serve` once if not already listening
-and terminates it cleanly on exit so GPU VRAM is released.
+over newline-delimited JSON stdio.
+
+Cross-system reliability:
+- Auto-selects the best available accelerator (CUDA GPU with >= 2.0 GB free VRAM -> Apple MPS -> CPU),
+  honoring explicit DEXTER_DEVICE if set.
+- Automatically falls back from GPU (cuda/mps) to CPU if the GPU server fails to start (missing driver,
+  CUDA mismatch, OOM) or crashes during inference, reporting `device` and `fallbackFrom` honestly.
+- Redirects model server stderr to a log file (never a pipe) so verbose logging never deadlocks on Windows.
+- Terminates any model server it started on exit so GPU VRAM / RAM is always released cleanly.
 """
 
 import atexit
@@ -20,25 +27,69 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw
 
-import dexter_win
+try:
+    import dexter_win
 
-dexter_win.use_install_folder()
-dexter_win.install_mac_stubs()
+    dexter_win.use_install_folder()
+    dexter_win.install_mac_stubs()
+    HOST = dexter_win.HOST
+    PORT = dexter_win.PORT
+    LOCAL_URL = dexter_win.LOCAL_URL
+    DEXTER_HOME = dexter_win.home()
+    HAS_DEXTER_WIN = True
+except ImportError:
+    HOST = "127.0.0.1"
+    PORT = int(os.environ.get("DEXTER_PORT") or 8765)
+    LOCAL_URL = f"ws://{HOST}:{PORT}/ws"
+    DEXTER_HOME = Path(os.environ.get("DEXTER_HOME") or Path.cwd())
+    HAS_DEXTER_WIN = False
 
+from vla_client import session as vla_session_mod  # noqa: E402
 from vla_client.screen import MouseCommand, ScreenPoint  # noqa: E402
 from vla_client.session import FixedEndpoint, Phase, ThinSession  # noqa: E402
 from vla_protocol import Platform, Rect  # noqa: E402
 
 ARROW = ((0, 0), (0, 17), (4, 13), (7, 20), (10, 19), (7, 12), (12, 12))
+MIN_CUDA_FREE_BYTES = 2 * 1024 * 1024 * 1024  # 2.0 GB minimum free VRAM for 0.8B weights + KV cache
+
 _server_proc = None
 _server_log_path = None
 _server_log_fh = None
+_active_device = None
+_fallback_from = None
+_forced_cpu = False
 
 
-def port_open(host: str = dexter_win.HOST, port: int = dexter_win.PORT) -> bool:
+def port_open(host: str = HOST, port: int = PORT) -> bool:
     with socket.socket() as sock:
         sock.settimeout(0.35)
         return sock.connect_ex((host, port)) == 0
+
+
+def detect_best_device() -> tuple[str, str | None]:
+    """Return (device, reason_if_cpu_fallback). Honors DEXTER_DEVICE if explicitly configured."""
+    explicit = str(os.environ.get("DEXTER_DEVICE") or "").strip().lower()
+    if explicit:
+        return explicit, None
+    if _forced_cpu:
+        return "cpu", "previous GPU failure"
+    try:
+        import torch  # noqa: PLC0415
+
+        if torch.cuda.is_available():
+            try:
+                free_b, _total_b = torch.cuda.mem_get_info(0)
+                if free_b >= MIN_CUDA_FREE_BYTES:
+                    return "cuda:0", None
+                return "cpu", f"insufficient free CUDA VRAM ({free_b / (1024**3):.2f} GB < 2.0 GB)"
+            except Exception:
+                return "cuda:0", None
+        mps = getattr(getattr(torch, "backends", None), "mps", None)
+        if mps is not None and mps.is_available():
+            return "mps", None
+        return "cpu", "no CUDA/MPS GPU available"
+    except Exception as exc:
+        return "cpu", f"GPU probe failed ({exc})"
 
 
 def stop_owned_server() -> None:
@@ -65,40 +116,91 @@ def stop_owned_server() -> None:
 atexit.register(stop_owned_server)
 
 
-def ensure_server(timeout_s: float = 120.0) -> None:
-    global _server_proc, _server_log_path, _server_log_fh
-    if port_open():
-        return
-    if _server_proc is None or _server_proc.poll() is not None:
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        log_dir = dexter_win.home() / "logs"
-        log_dir.mkdir(parents=True, exist_ok=True)
-        _server_log_path = log_dir / f"agate-image-server-{os.getpid()}.log"
-        # Redirect stderr to a file (NEVER subprocess.PIPE!) so verbose INFO logging
-        # from dexter_win.serve can never fill Windows' 4 KB pipe buffer and deadlock.
-        _server_log_fh = open(_server_log_path, "wb")
-        _server_proc = subprocess.Popen(
-            [sys.executable, "-I", "-m", "dexter_win.serve", "--idle-exit-s", "0"],
-            cwd=str(dexter_win.home()),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=_server_log_fh,
-            creationflags=flags,
-        )
+def _read_server_log_tail(max_chars: int = 600) -> str:
+    try:
+        if _server_log_path and _server_log_path.exists():
+            return _server_log_path.read_text(encoding="utf-8", errors="replace")[-max_chars:]
+    except Exception:
+        pass
+    return ""
+
+
+def _launch_server_on(device: str, timeout_s: float) -> None:
+    global _server_proc, _server_log_path, _server_log_fh, _active_device
+    stop_owned_server()
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    log_dir = DEXTER_HOME / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    _server_log_path = log_dir / f"agate-image-server-{os.getpid()}-{device.replace(':', '_')}.log"
+    _server_log_fh = open(_server_log_path, "wb")
+    if HAS_DEXTER_WIN:
+        attn = "fast" if device.startswith("cuda") else "stock"
+        cmd = [
+            sys.executable,
+            "-I",
+            "-m",
+            "dexter_win.serve",
+            "--device",
+            device,
+            "--attention",
+            attn,
+            "--idle-exit-s",
+            "0",
+        ]
+    else:
+        cmd = [sys.executable, "-m", "dexter_server.cli", "serve", "--host", HOST, "--port", str(PORT), "--device", device]
+    sub_env = dict(os.environ)
+    sub_env["DEXTER_DEVICE"] = device
+    if device == "cpu":
+        # Hide CUDA completely so lerobot/torch cannot try to re-select a broken or OOM GPU.
+        sub_env["CUDA_VISIBLE_DEVICES"] = ""
+    _server_proc = subprocess.Popen(
+        cmd,
+        cwd=str(DEXTER_HOME),
+        env=sub_env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=_server_log_fh,
+        creationflags=flags,
+    )
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         if port_open():
+            _active_device = device
             return
         if _server_proc is not None and _server_proc.poll() is not None:
-            err = ""
-            try:
-                if _server_log_path and _server_log_path.exists():
-                    err = _server_log_path.read_text(encoding="utf-8", errors="replace")[-600:]
-            except Exception:
-                pass
-            raise RuntimeError(f"dexter_win.serve exited early (code {_server_proc.returncode}): {err}")
+            err = _read_server_log_tail()
+            raise RuntimeError(f"Dexter server on {device} exited early (code {_server_proc.returncode}): {err}")
         time.sleep(0.2)
-    raise RuntimeError(f"Timed out waiting for Dexter model server on {dexter_win.LOCAL_URL}")
+    stop_owned_server()
+    raise RuntimeError(f"Timed out waiting for Dexter server on {device} ({LOCAL_URL})")
+
+
+def ensure_server(timeout_s: float = 120.0, force_cpu: bool = False) -> None:
+    global _active_device, _fallback_from, _forced_cpu
+    if not force_cpu and port_open():
+        if _active_device is None:
+            _active_device = str(os.environ.get("DEXTER_DEVICE") or "external")
+        return
+
+    if force_cpu:
+        _forced_cpu = True
+        desired, _reason = "cpu", "forced CPU fallback"
+    else:
+        desired, reason = detect_best_device()
+        if desired == "cpu" and reason and not os.environ.get("DEXTER_DEVICE"):
+            _fallback_from = reason
+
+    try:
+        _launch_server_on(desired, timeout_s)
+    except Exception as gpu_err:
+        # Automatic GPU -> CPU fallback so Dexter works on every machine even if CUDA/MPS fails.
+        if desired != "cpu" and str(os.environ.get("DEXTER_NO_CPU_FALLBACK") or "") != "1":
+            _forced_cpu = True
+            _fallback_from = f"{desired} ({str(gpu_err)[:180]})"
+            _launch_server_on("cpu", max(timeout_s, 180.0))
+            return
+        raise
 
 
 class StaticImageScreen:
@@ -214,9 +316,43 @@ def scale_actions(actions: list[dict], img_w: int, img_h: int, vp_w: float, vp_h
     return out
 
 
+def _run_predict_once(img: Image.Image, instruction: str, vp_w: float, vp_h: float, cx: int, cy: int, max_s: float) -> dict:
+    # Upstream vla_client defaults ANSWER_TIMEOUT_S to 10s (tuned for GPU); CPU forward passes take ~12-25s.
+    if hasattr(vla_session_mod, "ANSWER_TIMEOUT_S"):
+        vla_session_mod.ANSWER_TIMEOUT_S = 120.0 if _active_device == "cpu" else 20.0
+    img_w, img_h = img.size
+    screen = StaticImageScreen(img, cx, cy)
+    sess = ThinSession(FixedEndpoint(LOCAL_URL, None), screen, screen, Platform.LINUX, "0.1.0")
+    sess.open()
+    try:
+        deadline = time.monotonic() + 90.0
+        while sess.state().phase is not Phase.READY:
+            if sess.state().phase in (Phase.FAILED, Phase.CLOSED) or time.monotonic() > deadline:
+                raise RuntimeError(f"Dexter session failed: {sess.state().shown()}")
+            time.sleep(0.05)
+        end = sess.play_pointer(instruction, None, max_s, threading.Event())
+        screen.finalize()
+        actions = scale_actions(screen.actions, img_w, img_h, vp_w, vp_h)
+        if not actions:
+            actions = scale_actions([{"type": "move", "x": screen.point.x, "y": screen.point.y}], img_w, img_h, vp_w, vp_h)
+        return {
+            "ok": True,
+            "model": "Dexter-1-0.8B",
+            "device": _active_device or "unknown",
+            **({"fallbackFrom": _fallback_from} if _fallback_from else {}),
+            "how": end.how.value,
+            "inferenceSeconds": round(end.seconds, 3),
+            "actions": actions,
+            "imageSize": {"width": img_w, "height": img_h},
+            "viewport": {"width": round(vp_w), "height": round(vp_h)},
+        }
+    finally:
+        sess.close()
+
+
 def handle_predict(req: dict) -> dict:
+    global _fallback_from, _forced_cpu
     t0 = time.perf_counter()
-    ensure_server(float(req.get("serverTimeoutS") or 120.0))
     instruction = str(req.get("instruction") or "").strip()
     if not instruction:
         return {"ok": False, "error": "instruction is required"}
@@ -237,38 +373,37 @@ def handle_predict(req: dict) -> dict:
     vp_h = float(req.get("viewportHeight") or img_h)
     cx = int(req.get("cursorX") if req.get("cursorX") is not None else img_w * 0.22)
     cy = int(req.get("cursorY") if req.get("cursorY") is not None else img_h * 0.25)
-    max_s = max(2.0, min(30.0, float(req.get("maxSeconds") or 15.0)))
+    # CPU inference takes longer per step than CUDA; allow a generous step window on CPU.
+    req_max_s = float(req.get("maxSeconds") or 15.0)
+    ensure_server(float(req.get("serverTimeoutS") or 120.0), force_cpu=bool(req.get("forceCpu")))
+    max_s = max(2.0, min(180.0 if _active_device == "cpu" else 30.0, req_max_s * (6.0 if _active_device == "cpu" else 1.0)))
 
-    screen = StaticImageScreen(img, cx, cy)
-    sess = ThinSession(FixedEndpoint(dexter_win.LOCAL_URL, None), screen, screen, Platform.LINUX, "0.1.0")
-    sess.open()
     try:
-        deadline = time.monotonic() + 90.0
-        while sess.state().phase is not Phase.READY:
-            if sess.state().phase in (Phase.FAILED, Phase.CLOSED) or time.monotonic() > deadline:
-                return {"ok": False, "error": f"Dexter session failed: {sess.state().shown()}"}
-            time.sleep(0.05)
-        end = sess.play_pointer(instruction, None, max_s, threading.Event())
-        screen.finalize()
-        actions = scale_actions(screen.actions, img_w, img_h, vp_w, vp_h)
-        if not actions:
-            actions = scale_actions([{"type": "move", "x": screen.point.x, "y": screen.point.y}], img_w, img_h, vp_w, vp_h)
+        res = _run_predict_once(img, instruction, vp_w, vp_h, cx, cy, max_s)
+        res["elapsedMs"] = round((time.perf_counter() - t0) * 1000)
+        return res
+    except Exception as run_err:
+        # Runtime GPU failure (CUDA OOM, driver reset, server crash) -> seamlessly restart on CPU and retry once!
+        if _active_device and _active_device != "cpu" and str(os.environ.get("DEXTER_NO_CPU_FALLBACK") or "") != "1":
+            prev_dev = _active_device
+            _forced_cpu = True
+            _fallback_from = f"{prev_dev} runtime error ({str(run_err)[:160]})"
+            stop_owned_server()
+            ensure_server(180.0, force_cpu=True)
+            cpu_max_s = max(60.0, min(180.0, req_max_s * 6.0))
+            res = _run_predict_once(img, instruction, vp_w, vp_h, cx, cy, cpu_max_s)
+            res["elapsedMs"] = round((time.perf_counter() - t0) * 1000)
+            return res
         return {
-            "ok": True,
-            "model": "Dexter-1-0.8B",
-            "how": end.how.value,
-            "inferenceSeconds": round(end.seconds, 3),
-            "elapsedMs": round((time.perf_counter() - t0) * 1000),
-            "actions": actions,
-            "imageSize": {"width": img_w, "height": img_h},
-            "viewport": {"width": round(vp_w), "height": round(vp_h)},
+            "ok": False,
+            "device": _active_device or "unknown",
+            **({"fallbackFrom": _fallback_from} if _fallback_from else {}),
+            "error": str(run_err),
         }
-    finally:
-        sess.close()
 
 
 def main() -> int:
-    sys.stdout.write(json.dumps({"ready": True, "url": dexter_win.LOCAL_URL}) + "\n")
+    sys.stdout.write(json.dumps({"ready": True, "url": LOCAL_URL, "hasDexterWin": HAS_DEXTER_WIN}) + "\n")
     sys.stdout.flush()
     for raw in sys.stdin:
         line = raw.strip()
@@ -280,10 +415,16 @@ def main() -> int:
             req_id = req.get("id")
             op = req.get("op")
             if op == "ping":
-                res = {"ok": True, "serverReachable": port_open()}
+                det_dev, det_reason = detect_best_device()
+                res = {
+                    "ok": True,
+                    "serverReachable": port_open(),
+                    "device": _active_device or det_dev,
+                    **({"fallbackFrom": _fallback_from or det_reason} if (_fallback_from or det_reason) else {}),
+                }
             elif op == "warm":
-                ensure_server(float(req.get("serverTimeoutS") or 120.0))
-                res = {"ok": True, "serverReachable": True}
+                ensure_server(float(req.get("serverTimeoutS") or 120.0), force_cpu=bool(req.get("forceCpu")))
+                res = {"ok": True, "serverReachable": True, "device": _active_device, **({"fallbackFrom": _fallback_from} if _fallback_from else {})}
             elif op == "predict":
                 res = handle_predict(req)
             elif op == "close":

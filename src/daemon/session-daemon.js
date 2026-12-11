@@ -21,6 +21,7 @@ import { formatBrowserSnapshot, formatDesktopSnapshot, normalizeRef } from "../b
 import { appendSiteNote, getSiteNote, listSiteNotes, setSiteNote } from "../core/notes.js";
 import { ToolRegistry } from "../core/tools.js";
 import { createComputerUseTools } from "../os/computer-use.js";
+import { closeSharedDexterImageMotor } from "../motor/dexter.js";
 
 const SESSION_DIR = join(tmpdir(), "universal-cua-sessions");
 const DAEMON_ENTRY = fileURLToPath(import.meta.url);
@@ -215,6 +216,7 @@ export async function startDaemonServer({
     clearTimeout(idleShutdownTimer);
     idleShutdownTimer = null;
     computerUse.worker?.close?.();
+    await closeSharedDexterImageMotor().catch(() => {});
     await adapter?.close?.().catch(() => {});
     await chrome?.close?.().catch(() => {});
     if (persistState) {
