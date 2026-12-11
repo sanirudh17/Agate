@@ -21,7 +21,14 @@ import {
 } from "../os/window-peek.js";
 import { classifyPageVerdict } from "../browser/verdict.js";
 import { SiteAtlas } from "../core/site-atlas.js";
-import { detectDexterInstallation, DexterImageMotor, DexterMotorClient } from "../motor/dexter.js";
+import {
+  closeSharedDexterImageMotor,
+  detectDexterInstallation,
+  DexterMotorClient,
+  getSharedDexterImageMotor,
+  isSharedDexterWarm,
+  warmSharedDexterImageMotor,
+} from "../motor/dexter.js";
 import { recalledRelayBrowser, rememberRelayBrowser } from "../core/agate-browser.js";
 import { discoverProviders, getProviderSpec } from "./provider-registry.js";
 
@@ -732,7 +739,12 @@ export async function startAcpBridge({
 
     if (req.method === "GET" && urlPath === "/motor/status") {
       const status = await getDexterStatus(true);
-      sendJson(req, res, 200, { ok: true, ...status, running: Boolean(dexterClient?.isRunning) });
+      sendJson(req, res, 200, {
+        ok: true,
+        ...status,
+        running: Boolean(dexterClient?.isRunning || dexterImageMotor?.isRunning || isSharedDexterWarm()),
+        warm: Boolean(dexterImageMotor?.isWarm || isSharedDexterWarm()),
+      });
       return;
     }
 
@@ -1458,8 +1470,9 @@ export async function startAcpBridge({
           return;
         }
         const status = await getDexterStatus(false);
-        if (!dexterImageMotor) {
-          if (!status?.available || !status.installDir) {
+        if (!dexterImageMotor || !dexterImageMotor.isRunning) {
+          dexterImageMotor = await getSharedDexterImageMotor();
+          if (!dexterImageMotor) {
             sendJson(req, res, 503, {
               ok: false,
               code: "DEXTER_UNAVAILABLE",
@@ -1468,7 +1481,11 @@ export async function startAcpBridge({
             });
             return;
           }
-          dexterImageMotor = new DexterImageMotor({ installDir: status.installDir });
+        }
+        if (body.onlyIfWarm && !dexterImageMotor.isWarm) {
+          void dexterImageMotor.warm();
+          sendJson(req, res, 200, { ok: false, warming: true, code: "DEXTER_WARMING" });
+          return;
         }
         const result = await enqueue(() =>
           dexterImageMotor.predict({
@@ -1492,8 +1509,8 @@ export async function startAcpBridge({
           await dexterClient.close().catch(() => {});
           if (!customDexterClient) dexterClient = null;
         }
-        if (dexterImageMotor) {
-          await dexterImageMotor.close().catch(() => {});
+        if (dexterImageMotor || isSharedDexterWarm()) {
+          await closeSharedDexterImageMotor().catch(() => {});
           dexterImageMotor = null;
         }
         sendJson(req, res, 200, { ok: true, closed: true });
@@ -1625,8 +1642,12 @@ export async function startAcpBridge({
     await new Promise((r) => server.close(() => r()));
   }
   const url = `http://${host}:${actualPort}`;
-  // A real bridge (not a test's port-0 one): build the desktop worker's DLL now if an update needs it.
+  // A real bridge (not a test's port-0 one): pre-warm desktop DLL and optional Dexter-1 in the background
+  // so the user's very first visual click pays 0ms cold launch instead of waiting for weight load.
   if (port !== 0) prewarmDesktopWorker();
+  if (port !== 0 && warmOnStart !== false && process.env.AGATE_NO_DEXTER_PREWARM !== "1") {
+    void warmSharedDexterImageMotor();
+  }
 
   await refreshProviders(true);
   const requestedInfo = cachedProviders.find((p) => p.id === activeProvider);
@@ -1678,7 +1699,10 @@ export async function startAcpBridge({
       clearInterval(brainSweep);
       await unparkAllBrowserWindows().catch(() => {});
       await dexterClient?.close?.().catch(() => {});
-      await dexterImageMotor?.close?.().catch(() => {});
+      if (dexterImageMotor || port !== 0) {
+        await closeSharedDexterImageMotor().catch(() => {});
+        dexterImageMotor = null;
+      }
       await new Promise((resolve) => server.close(() => resolve()));
       osWorker?.close?.();
       panelOsWorker?.close?.();

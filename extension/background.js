@@ -1681,7 +1681,7 @@ async function executeBrowserAction(run, action, { transport, showVisuals }) {
     try {
       // Strictly browser-tab image inference via /motor/predict -> in-tab page.clickAt / page.dragAt
       // (zero OS desktop touch; works in background-parked Chrome windows without moving the user's cursor).
-      const shot = await captureTabScreenshot(run.tabId, { format: "png" }).catch(() => null);
+      const shot = await captureTabScreenshot(run.tabId, { format: "jpeg", quality: 75 }).catch(() => null);
       if (shot?.data) {
         const res = await fetch(`${base}/motor/predict`, {
           method: "POST",

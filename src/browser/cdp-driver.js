@@ -1478,7 +1478,7 @@ export class CdpDriver {
         const p0 = points[i - 1];
         const p1 = points[i];
         const dist = Math.hypot(Number(p1.x) - Number(p0.x), Number(p1.y) - Number(p0.y));
-        const steps = points.length <= 3 && dist > 24 ? Math.min(14, Math.max(6, Math.round(dist / 30))) : 1;
+        const steps = points.length <= 3 && dist > 24 ? Math.min(9, Math.max(5, Math.round(dist / 50))) : 1;
         for (let s = 1; s <= steps; s++) {
           const t = s / steps;
           expanded.push({
@@ -1496,7 +1496,7 @@ export class CdpDriver {
           buttons: 1,
           clickCount: 0,
         });
-        if (expanded.length > 2) await new Promise((r) => setTimeout(r, 4));
+        if (expanded.length > 2) await new Promise((r) => setTimeout(r, 2));
       }
       await this.#send("Input.dispatchMouseEvent", {
         type: "mouseReleased",

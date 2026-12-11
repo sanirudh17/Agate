@@ -21,7 +21,7 @@ import { formatBrowserSnapshot, formatDesktopSnapshot, normalizeRef } from "../b
 import { appendSiteNote, getSiteNote, listSiteNotes, setSiteNote } from "../core/notes.js";
 import { ToolRegistry } from "../core/tools.js";
 import { createComputerUseTools } from "../os/computer-use.js";
-import { closeSharedDexterImageMotor } from "../motor/dexter.js";
+import { closeSharedDexterImageMotor, warmSharedDexterImageMotor } from "../motor/dexter.js";
 
 const SESSION_DIR = join(tmpdir(), "universal-cua-sessions");
 const DAEMON_ENTRY = fileURLToPath(import.meta.url);
@@ -66,6 +66,8 @@ export async function startDaemonServer({
   const computerUse = createComputerUseTools({ session });
   // A desktop session's first command is nearly always right behind the daemon's own start.
   if (allowOsInput) computerUse.worker.warm?.();
+  // Pre-warm optional Dexter-1 0.8B silently in the background on persistent sessions so first visual click pays 0ms cold launch.
+  if (persistState && process.env.AGATE_NO_DEXTER_PREWARM !== "1") void warmSharedDexterImageMotor();
   const osRegistry = new ToolRegistry({ allowOsInput: Boolean(allowOsInput) });
   osRegistry.registerAll(computerUse.tools);
 

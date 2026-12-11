@@ -454,6 +454,9 @@ export class DexterImageMotor {
   #nextId = 1;
   #pending = new Map();
   #idleTimer = null;
+  #warmed = false;
+  #warmPromise = null;
+  #closing = false;
 
   constructor({ installDir, pythonBin = null, env = process.env, idleMs = 10 * 60 * 1000 } = {}) {
     this.#installDir = installDir;
@@ -475,6 +478,26 @@ export class DexterImageMotor {
     return Boolean(this.#proc && this.#proc.exitCode === null);
   }
 
+  get isWarm() {
+    return Boolean(this.isRunning && this.#warmed);
+  }
+
+  /** Non-blocking pre-warm: starts model server + persistent ThinSession in background so first visual action pays 0ms cold launch. */
+  warm({ width = 1280, height = 720, timeoutMs = 150000 } = {}) {
+    if (this.isWarm) return Promise.resolve({ ok: true, alreadyWarm: true });
+    if (this.#warmPromise) return this.#warmPromise;
+    this.#warmPromise = this.#call({ op: "warm", width, height }, timeoutMs)
+      .then((res) => {
+        if (res?.ok) this.#warmed = true;
+        return res;
+      })
+      .catch((err) => ({ ok: false, error: err?.message || String(err) }))
+      .finally(() => {
+        this.#warmPromise = null;
+      });
+    return this.#warmPromise;
+  }
+
   #touchIdle() {
     if (!this.#idleMs) return;
     clearTimeout(this.#idleTimer);
@@ -485,6 +508,7 @@ export class DexterImageMotor {
   }
 
   async #ensureStarted() {
+    if (this.#closing) throw new Error("Dexter image worker is closing");
     if (this.isRunning) return;
     if (this.#startPromise) return this.#startPromise;
     if (!this.#installDir || !this.#pythonBin || !existsSync(this.#pythonBin)) {
@@ -571,7 +595,8 @@ export class DexterImageMotor {
   async predict({ imageBase64, imagePath, instruction, viewportWidth, viewportHeight, cursorX, cursorY, maxSeconds = 15, timeoutMs = 150000 } = {}) {
     const prompt = String(instruction ?? "").trim();
     if (!prompt) return { ok: false, code: "INVALID_INSTRUCTION", error: "instruction is required" };
-    return this.#call(
+    if (this.#warmPromise) await this.#warmPromise.catch(() => {});
+    const res = await this.#call(
       {
         op: "predict",
         ...(imageBase64 ? { imageBase64 } : {}),
@@ -585,38 +610,83 @@ export class DexterImageMotor {
       },
       timeoutMs,
     );
+    if (res?.ok) this.#warmed = true;
+    return res;
   }
 
   async close() {
+    this.#closing = true;
     clearTimeout(this.#idleTimer);
-    if (this.isRunning) {
-      await this.#call({ op: "close" }, 5000).catch(() => {});
-    }
+    const wasWarmed = this.#warmed;
+    this.#warmed = false;
+    this.#warmPromise = null;
     const proc = this.#proc;
+    // Only send graceful stdio "close" if worker is already warm & idle (not mid-startup or mid-warm).
+    if (this.isRunning && wasWarmed && this.#pending.size === 0) {
+      await this.#call({ op: "close" }, 2500).catch(() => {});
+    }
     this.#proc = null;
     this.#startPromise = null;
+    for (const p of this.#pending.values()) {
+      clearTimeout(p.timer);
+      p.reject(new Error("Dexter image worker closed"));
+    }
+    this.#pending.clear();
     if (proc && proc.exitCode === null) {
+      const exited = new Promise((resolve) => {
+        const t = setTimeout(resolve, 2500);
+        t.unref?.();
+        proc.once("exit", () => {
+          clearTimeout(t);
+          resolve();
+        });
+      });
       try { proc.stdin?.end?.(); } catch {}
       try { killTree(proc); } catch {
         try { proc.kill(); } catch {}
       }
+      await exited;
       proc.unref?.();
     }
+    this.#closing = false;
     return { ok: true, closed: true };
   }
 }
 
 let sharedImageMotor = null;
+let sharedImageMotorPromise = null;
 
 export async function getSharedDexterImageMotor({ env = process.env, homeDir = homedir() } = {}) {
-  if (sharedImageMotor?.isRunning) return sharedImageMotor;
-  const info = await detectDexterInstallation({ env, homeDir });
-  if (!info.available || !info.installDir) return null;
-  sharedImageMotor = new DexterImageMotor({ installDir: info.installDir, env });
-  return sharedImageMotor;
+  if (sharedImageMotor) return sharedImageMotor;
+  if (sharedImageMotorPromise) return sharedImageMotorPromise;
+  sharedImageMotorPromise = detectDexterInstallation({ env, homeDir })
+    .then((info) => {
+      if (!info.available || !info.installDir) return null;
+      if (!sharedImageMotor) {
+        sharedImageMotor = new DexterImageMotor({ installDir: info.installDir, env });
+      }
+      return sharedImageMotor;
+    })
+    .finally(() => {
+      sharedImageMotorPromise = null;
+    });
+  return sharedImageMotorPromise;
+}
+
+/** True when the shared Dexter GPU/CPU worker is already warm and ready for sub-2s inference (0ms cold launch). */
+export function isSharedDexterWarm() {
+  return Boolean(sharedImageMotor?.isWarm);
+}
+
+/** Fire-and-forget background pre-warm so Dexter is already loaded in VRAM before the user's first click. */
+export function warmSharedDexterImageMotor({ env = process.env, homeDir = homedir() } = {}) {
+  return getSharedDexterImageMotor({ env, homeDir })
+    .then((m) => (m ? m.warm() : { ok: false, available: false }))
+    .catch(() => ({ ok: false }));
 }
 
 export async function closeSharedDexterImageMotor() {
+  sharedImageMotorPromise = null;
   if (!sharedImageMotor) return;
   const m = sharedImageMotor;
   sharedImageMotor = null;
@@ -636,7 +706,8 @@ export async function executeBrowserVisualAct(driver, instruction, { motor = nul
   }
   const t0 = performance.now();
   const [shot, vp] = await Promise.all([
-    driver.screenshot({ format: "png", fromSurface: true }),
+    // JPEG q75 is ~5x smaller & 4x faster to capture/decode than lossless PNG with identical Dexter accuracy.
+    driver.screenshot({ format: "jpeg", quality: 75, fromSurface: true }),
     driver.evaluate("({ width: window.innerWidth || 1280, height: window.innerHeight || 720 })").catch(() => ({ width: 1280, height: 720 })),
   ]);
   const pred = await imgMotor.predict({

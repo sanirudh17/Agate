@@ -8,6 +8,8 @@ import {
   DexterMotorClient,
   DEXTER_INSTALL_HINT,
   getSharedDexterImageMotor,
+  isSharedDexterWarm,
+  warmSharedDexterImageMotor,
 } from "../motor/dexter.js";
 
 const WORKER_SCRIPT = join(dirname(fileURLToPath(import.meta.url)), "win32-uia-worker.ps1");
@@ -363,17 +365,22 @@ export function createComputerUseTools({
         handler: async ({ ref, app = "", delivery = "auto", waitForWindow = false, preferDexter = true }) => {
           ensureWindows();
           const isExplicitRef = /^@?[dt]\d+$/i.test(String(ref || "").trim());
-          // Dexter-First Priority for named desktop clicks when installed (never overrides explicit @dN refs
-          // or background-only delivery); automatically falls back to Windows UIA if unavailable or on failure.
+          // Dexter-First Priority when Dexter-1 is already warm (0ms cold launch!); if Dexter is installed
+          // but still warming up in the background, kick off background warm() and execute immediately via
+          // Windows UIA so the user never waits 35s on a cold first launch.
           if (!isExplicitRef && preferDexter !== false && delivery !== "background") {
             const dex = await detectDexterInstallation().catch(() => ({ available: false }));
             if (dex?.available) {
-              const visualTool = toolsList.find((t) => t.name === "os.visualAct");
-              if (visualTool) {
-                const vres = await visualTool
-                  .handler({ instruction: `Click "${String(ref).trim()}"`, app, mode: "auto" })
-                  .catch(() => null);
-                if (vres?.ok) return { ...vres, dexterFirst: true };
+              if (isSharedDexterWarm()) {
+                const visualTool = toolsList.find((t) => t.name === "os.visualAct");
+                if (visualTool) {
+                  const vres = await visualTool
+                    .handler({ instruction: `Click "${String(ref).trim()}"`, app, mode: "auto" })
+                    .catch(() => null);
+                  if (vres?.ok) return { ...vres, dexterFirst: true };
+                }
+              } else {
+                void warmSharedDexterImageMotor();
               }
             }
           }

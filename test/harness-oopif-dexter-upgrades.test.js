@@ -859,3 +859,28 @@ test("downloadHfModelFast supports custom HF_ENDPOINT mirrors and falls back cle
     rmSync(tmpHf, { recursive: true, force: true });
   }
 });
+
+test("Dexter zero-cold-stall prewarm, cross-process lock, hybrid virtual clock, and drag-settle invariants", () => {
+  const pyWorker = readFileSync("src/motor/dexter-image-worker.py", "utf8");
+  assert.match(pyWorker, /class _CrossProcessLock/, "Worker must coordinate multi-process GPU startup with a file lock");
+  assert.match(pyWorker, /def _install_fast_virtual_play/, "Worker must accelerate virtual cursor playback");
+  assert.match(pyWorker, /DRAG_SETTLE_TICKS/, "Worker must detect drag-settle arrival on static pre-action screenshots");
+  assert.match(pyWorker, /def ensure_persistent_session/, "Worker must reuse persistent ThinSession across calls");
+  assert.match(pyWorker, /10048/, "Worker must treat port-in-use as concurrent-startup race, not GPU failure");
+
+  const dexJs = readFileSync("src/motor/dexter.js", "utf8");
+  assert.match(dexJs, /export function isSharedDexterWarm/, "dexter.js must expose isSharedDexterWarm()");
+  assert.match(dexJs, /export function warmSharedDexterImageMotor/, "dexter.js must expose background warmSharedDexterImageMotor()");
+  assert.match(dexJs, /sharedImageMotorPromise/, "getSharedDexterImageMotor must deduplicate concurrent callers");
+
+  const bridgeSrc = readFileSync("src/daemon/acp-bridge.js", "utf8");
+  assert.match(bridgeSrc, /body\.onlyIfWarm && !dexterImageMotor\.isWarm/, "/motor/predict must support zero-stall onlyIfWarm mode");
+  assert.match(bridgeSrc, /DEXTER_WARMING/, "/motor/predict must return DEXTER_WARMING while pre-warming in background");
+
+  const mcpSrc = readFileSync("src/mcp/server.js", "utf8");
+  assert.match(mcpSrc, /isSharedDexterWarm\(\)/, "CDP browser_click must avoid cold stall when Dexter is still warming");
+  assert.match(mcpSrc, /onlyIfWarm:/, "Relay browser_click must pass onlyIfWarm to avoid 35s cold stall");
+
+  const cuSrc = readFileSync("src/os/computer-use.js", "utf8");
+  assert.match(cuSrc, /isSharedDexterWarm\(\)/, "OS os.clickRef must avoid cold stall when Dexter is still warming");
+});

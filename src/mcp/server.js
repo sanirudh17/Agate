@@ -5,7 +5,7 @@ import { readFile } from "node:fs/promises";
 import { basename, extname, resolve } from "node:path";
 import { CdpDriver, launchChrome } from "../browser/cdp-driver.js";
 import { classifyPageVerdict, findClosestElements } from "../browser/verdict.js";
-import { detectDexterInstallation, executeBrowserVisualAct } from "../motor/dexter.js";
+import { closeSharedDexterImageMotor, detectDexterInstallation, executeBrowserVisualAct, isSharedDexterWarm, warmSharedDexterImageMotor } from "../motor/dexter.js";
 import { extractDocumentText, isRichDocumentFile } from "../core/doc-extract.js";
 import { detectHandoffGate, fenceUntrustedContent, PROMPT_INJECTION_FENCE_RULE } from "../core/security.js";
 import { extractYouTubeVideoId, fetchYouTubeTranscript } from "../core/youtube.js";
@@ -715,22 +715,36 @@ export function createAgateMcpHandler({
         clickCount: Number(args.clickCount) || 1,
         modifiers: Array.isArray(args.modifiers) ? args.modifiers : [],
       };
-      // Dexter-First Priority: when optional Dexter-1 0.8B is installed and a natural-language target is given
-      // (no explicit @eN ref, preferDexter !== false), execute via Dexter first strictly inside the tab;
-      // if Dexter is not installed or fails, automatically fall back to DOM click + STALE_REF auto-rebind.
+      // Dexter-First Priority with zero cold-launch stall:
+      // - If Dexter-1 is ALREADY WARM -> execute via Dexter first immediately (~0.5-1.5s, strictly in-tab).
+      // - If Dexter-1 is still cold-warming -> kick off background warm() and execute instantly via DOM (4ms)
+      //   so the user NEVER stalls 35s on first launch; if DOM has 0 matches (pure canvas), await Dexter.
+      let dexterAvailable = false;
       if (!args.elementId && args.target && args.preferDexter !== false && args.autoVisual !== false) {
         const dex = await detectDexterInstallation().catch(() => ({ available: false }));
-        if (dex?.available) {
-          const vres = await executeBrowserVisualAct(driver, `Click "${String(args.target).trim()}"`).catch(() => null);
-          if (vres?.ok) {
-            const postState = await fastPostState();
-            return { content: [{ type: "text", text: JSON.stringify({ ...vres, dexterFirst: true, postState }) }] };
+        dexterAvailable = Boolean(dex?.available);
+        if (dexterAvailable) {
+          if (isSharedDexterWarm()) {
+            const vres = await executeBrowserVisualAct(driver, `Click "${String(args.target).trim()}"`).catch(() => null);
+            if (vres?.ok) {
+              const postState = await fastPostState();
+              return { content: [{ type: "text", text: JSON.stringify({ ...vres, dexterFirst: true, postState }) }] };
+            }
+          } else {
+            void warmSharedDexterImageMotor();
           }
         }
       }
       const obsBox = { obs: null };
       const id = await resolveDirectOrObserve(args.elementId, args.target, obsBox);
       if (!id) {
+        if (dexterAvailable && args.target) {
+          const vres = await executeBrowserVisualAct(driver, `Click "${String(args.target).trim()}"`).catch(() => null);
+          if (vres?.ok) {
+            const postState = await fastPostState();
+            return { content: [{ type: "text", text: JSON.stringify({ ...vres, dexterFirst: true, postState }) }] };
+          }
+        }
         const closest = findClosestElements(obsBox.obs?.elements || [], String(args.target || args.elementId || ""), 5);
         throw new Error(
           `Element "${args.elementId || args.target}" not found${closest.length ? `. Closest: ${closest.map((c) => `${c.ref} [${c.role}] ${c.label}`).join(", ")}` : ""}`,
@@ -1157,7 +1171,7 @@ export function createAgateMcpHandler({
         const dex = await detectDexterInstallation().catch(() => ({ available: false }));
         if (dex?.available) {
           try {
-            const shot = await relayCaller("page.screenshot", { tabId: args.tabId, format: "png" }, relayOpts);
+            const shot = await relayCaller("page.screenshot", { tabId: args.tabId, format: "jpeg", quality: 75 }, relayOpts);
             if (shot?.data) {
               const base = String(bridgeUrl).replace(/\/+$/, "");
               const r = await fetch(`${base}/motor/predict`, {
@@ -1168,6 +1182,7 @@ export function createAgateMcpHandler({
                   instruction: `Click "${String(args.target).trim()}"`,
                   viewportWidth: shot.viewport?.width,
                   viewportHeight: shot.viewport?.height,
+                  onlyIfWarm: args.preferDexter !== true,
                 }),
                 signal: AbortSignal.timeout(150000),
               });
@@ -1421,7 +1436,7 @@ export function createAgateMcpHandler({
       if (args.instruction && String(args.instruction).trim()) {
         const instruction = String(args.instruction).trim();
         const base = String(bridgeUrl).replace(/\/+$/, "");
-        const shot = await relayCaller("page.screenshot", { tabId: args.tabId, format: "png" }, relayOpts);
+        const shot = await relayCaller("page.screenshot", { tabId: args.tabId, format: "jpeg", quality: 75 }, relayOpts);
         if (!shot?.data) {
           return { isError: true, content: [{ type: "text", text: JSON.stringify({ ok: false, error: "Could not capture browser tab screenshot for Dexter" }) }] };
         }
@@ -1603,6 +1618,13 @@ export function startMcpServer({
 } = {}) {
   const handler = createAgateMcpHandler({ bridgeUrl });
   let buffer = "";
+  const dexterWarmTimer =
+    process.env.AGATE_NO_DEXTER_PREWARM === "1"
+      ? null
+      : setTimeout(() => {
+          void warmSharedDexterImageMotor();
+        }, 900);
+  dexterWarmTimer?.unref?.();
 
   const writeMessage = (payload) => {
     if (!payload) return;
@@ -1653,7 +1675,9 @@ export function startMcpServer({
 
   return new Promise((resolve) => {
     const finish = () => {
+      clearTimeout(dexterWarmTimer);
       handler.close();
+      void closeSharedDexterImageMotor();
       resolve();
     };
     input.once("end", finish);
