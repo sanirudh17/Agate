@@ -58,19 +58,36 @@ export function classifyPageVerdict(observation = {}) {
   }
 
   // 3. Dedicated error / removed pages (404, 410, 500, 502, 503)
+  const topHay = `${title}\n${text.slice(0, 1400)}`;
   const titleIsError = /\b(404|page not found|not found|410 gone|500 internal server error|502 bad gateway|503 service unavailable)\b/i.test(title);
   const bodyIsError =
-    shortPage &&
-    /\b(404\s*(?:error|not found)?|page (?:not found|doesn'?t exist|could not be found|has been removed)|this (?:course|page|item|listing) (?:is no longer available|has been removed|was not found)|we couldn'?t find the page|sorry,\s+we can'?t find that page)\b/i.test(
-      hay,
+    (shortPage || text.trim().length < 3600) &&
+    /\b(404\s*(?:error|not found)?|page (?:not found|doesn'?t exist|could not be found|has been removed)|this (?:course|page|item|listing) (?:is no longer available|has been removed|was not found)|we (?:couldn'?t|were not able to|are unable to) find (?:the|that) page|sorry,\s+we can'?t find that page)\b/i.test(
+      shortPage ? hay : topHay,
     );
   if (titleIsError || bodyIsError) {
-    const codeMatch = `${title} ${hay}`.match(/\b(404|410|500|502|503)\b/);
+    const codeMatch = `${title} ${topHay}`.match(/\b(404|410|500|502|503)\b/);
     return {
       kind: "error_page",
       statusCode: codeMatch ? Number(codeMatch[1]) : 404,
       humanRequired: false,
       reason: `Error or removed page detected (${codeMatch ? `HTTP ${codeMatch[1]}` : "not found"}).`,
+    };
+  }
+
+  // 3b. Access-blocked / anti-bot interstitial pages (strictly human handoff — never automated bypass)
+  if (
+    shortPage &&
+    elements.length <= 12 &&
+    /\b(experiencing an access issue|access (?:to this page )?(?:has been )?(?:denied|blocked|restricted)|verify you are (?:a )?human|unusual traffic from your computer|checking (?:if the site connection is secure|your browser before accessing)|enable javascript and cookies to continue|pardon our interruption)\b/i.test(
+      hay,
+    )
+  ) {
+    return {
+      kind: "bot_check",
+      subkind: "access_blocked",
+      humanRequired: true,
+      reason: "Site access/bot verification wall detected — hand off to user or continue in an authenticated real browser tab.",
     };
   }
 

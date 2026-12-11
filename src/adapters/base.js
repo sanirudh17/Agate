@@ -64,6 +64,10 @@ export class BaseAdapter {
         return this.driver.activateTab(args.targetId);
       case "tabs.close":
         return this.driver.closeTab(args.targetId);
+      case "page.navigate":
+        return typeof this.driver.navigate === "function"
+          ? this.driver.navigate(args.url)
+          : (await this.driver.open(args.url), { ok: true, url: args.url, navigated: true });
       case "page.click":
         return this.driver.click(args.elementId);
       case "page.clickAt":
@@ -86,9 +90,27 @@ export class BaseAdapter {
         return this.driver.press(args.key);
       case "page.scroll":
         return this.driver.scroll(args.dx ?? 0, args.dy ?? 600);
+      case "page.find":
+        return typeof this.driver.findText === "function"
+          ? this.driver.findText(args.query, { maxMatches: args.maxMatches })
+          : { ok: false, error: "findText unsupported by driver" };
+      case "page.wait":
+        return typeof this.driver.waitFor === "function"
+          ? this.driver.waitFor(args)
+          : { ok: true, matched: true, waitedMs: 0 };
+      case "page.read":
       case "page.getText": {
-        const text = await this.driver.getText();
-        return { ok: true, text: String(text ?? "").slice(0, 12000), length: String(text ?? "").length };
+        const full = String((await this.driver.getText()) ?? "");
+        const offset = Math.max(0, Number(args.offset) || 0);
+        const slice = full.slice(offset, offset + 12000);
+        return {
+          ok: true,
+          text: slice,
+          length: full.length,
+          offset,
+          truncated: offset + slice.length < full.length,
+          ...(offset + slice.length < full.length ? { nextOffset: offset + slice.length } : {}),
+        };
       }
       case "page.screenshot": {
         const shot = await this.screenshot();
@@ -179,6 +201,16 @@ export function createAdapterTools(adapter) {
         required: ["targetId"],
       },
       handler: (args) => run("tabs.close", args),
+    },
+    {
+      name: "page.navigate",
+      description: "Navigate the current tab directly to a URL and wait for it to load.",
+      input: {
+        type: "object",
+        properties: { url: { type: "string", minLength: 1 } },
+        required: ["url"],
+      },
+      handler: (args) => run("page.navigate", args),
     },
     {
       name: "page.click",
@@ -287,6 +319,37 @@ export function createAdapterTools(adapter) {
         },
       },
       handler: (args) => run("page.scroll", args),
+    },
+    {
+      name: "page.find",
+      description: "Search the full page text for a keyword or phrase and return matching snippets.",
+      input: {
+        type: "object",
+        properties: { query: { type: "string", minLength: 1 }, maxMatches: { type: "integer" } },
+        required: ["query"],
+      },
+      handler: (args) => run("page.find", args),
+    },
+    {
+      name: "page.wait",
+      description: "Wait for text or selector to appear, or for textGone / hidden selector to disappear.",
+      input: {
+        type: "object",
+        properties: {
+          text: { type: "string" },
+          textGone: { type: "string" },
+          selector: { type: "string" },
+          hidden: { type: "boolean" },
+          timeoutMs: { type: "integer" },
+        },
+      },
+      handler: (args) => run("page.wait", args),
+    },
+    {
+      name: "page.read",
+      description: "Read the visible text of the current page (pass offset for long pages).",
+      input: { type: "object", properties: { offset: { type: "integer" } } },
+      handler: (args) => run("page.read", args),
     },
     {
       name: "page.getText",

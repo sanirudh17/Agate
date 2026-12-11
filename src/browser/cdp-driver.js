@@ -263,6 +263,27 @@ const OBSERVE_EXPRESSION = String.raw`
     return { context: label, inDialog };
   };
 
+  const SECRET_TOKEN = (t) => t.startsWith('cc-') || t === 'one-time-code' || t === 'current-password' || t === 'new-password';
+  const SECRET_WORDS = /passw|passcode|secret|\btoken\b|\b(api|private|access|signing|auth|ssh|webhook|encryption) ?key\b|\b(security|verification|recovery|backup) ?code\b|card ?(number|num|no)\b|\b(pwd|otp|totp|2fa|mfa|pin|cvv|cvc|ssn)\b/i;
+  const isSecretField = (el, type, lbl) => {
+    if (el.tagName !== 'INPUT') return false;
+    if (type === 'password') return true;
+    try {
+      const ws = getComputedStyle(el).webkitTextSecurity;
+      if (ws && ws !== 'none') return true;
+    } catch {}
+    if (el.maxLength === 1 && /^(text|tel|number)$/.test(type)) return true;
+    if (String(el.getAttribute('autocomplete') || '').toLowerCase().split(/\s+/).some(SECRET_TOKEN)) return true;
+    const parent = el.parentElement;
+    const own = parent && parent.querySelectorAll('input, textarea, [contenteditable]').length === 1;
+    const toggles = own ? Array.from(parent.querySelectorAll('button, [role="button"]'), (b) => b.getAttribute('aria-label') || b.textContent || '') : [];
+    return [el.id, el.getAttribute('name'), el.getAttribute('placeholder'), el.getAttribute('aria-label'), lbl, ...toggles].some((raw) => {
+      if (!raw) return false;
+      const norm = String(raw).replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2').replace(/([a-z])([A-Z])/g, '$1 $2').replace(/[\W_]+/g, ' ').toLowerCase();
+      return SECRET_WORDS.test(norm);
+    });
+  };
+
   // OpenCode refs.ts pattern: stable monotonic refs per document so existing elements
   // keep their @eN ref across DOM mutations instead of shifting.
   const map = window.__agentEls instanceof Map ? window.__agentEls : new Map();
@@ -317,10 +338,11 @@ const OBSERVE_EXPRESSION = String.raw`
         ? el.getAttribute('aria-checked') === 'true'
         : null;
     const expandedAttr = el.getAttribute('aria-expanded');
+    const isSecret = isSecretField(el, type, lbl);
     const controlValue = isFileInput
       ? Array.from(el.files || []).map((f) => f.name).join(', ').slice(0, 140)
       : 'value' in el
-        ? (type === 'password' ? (el.value ? '••••' : '') : String(el.value ?? '').slice(0, 140))
+        ? (isSecret ? (el.value ? '••••' : '') : String(el.value ?? '').slice(0, 140))
         : el.isContentEditable
           ? clean(el.innerText || el.textContent || '').slice(0, 140)
           : null;
@@ -348,7 +370,7 @@ const OBSERVE_EXPRESSION = String.raw`
       ...(scopeInfo.context ? { context: scopeInfo.context } : {}),
       ...(scopeInfo.inDialog ? { inDialog: true } : {}),
       required: Boolean(el.required) || el.getAttribute('aria-required') === 'true',
-      sensitive: type === 'password',
+      sensitive: isSecret,
       disabled: Boolean(el.disabled) || el.getAttribute('aria-disabled') === 'true',
       readonly: Boolean(el.readOnly),
       options: tag === 'select'
@@ -526,6 +548,9 @@ export class CdpDriver {
   #frameSessions = new Map(); // frameNum -> { frameNum, sessionId, targetId, url, origin, crashed }
   #frameBySession = new Map(); // sessionId -> frameNum
   #focusEmulated = false;
+  #diagnosticsHooked = false;
+  #consoleEntries = [];
+  #networkEntries = new Map();
 
   constructor({ cdp, sessionId = null, targetId = null }) {
     this.cdp = cdp;
@@ -723,6 +748,93 @@ export class CdpDriver {
     return { ok: true };
   }
 
+  /** OpenCode diagnostics.ts parity: capture console errors/warnings, uncaught exceptions, and failed HTTP requests. */
+  async enableDiagnostics() {
+    if (!this.#diagnosticsHooked) {
+      this.#diagnosticsHooked = true;
+      const pushConsole = (entry) => {
+        this.#consoleEntries.push({ ...entry, timestampMs: Date.now() });
+        if (this.#consoleEntries.length > 200) this.#consoleEntries.shift();
+      };
+      this.cdp.on("Runtime.consoleAPICalled", (ev) => {
+        const level = ev?.type === "error" || ev?.type === "assert" ? "error" : ev?.type === "warning" ? "warning" : ev?.type === "debug" ? "debug" : "info";
+        const text = (ev?.args || [])
+          .map((a) => (a.type === "string" ? String(a.value) : a.value !== undefined ? JSON.stringify(a.value) : a.description || a.type))
+          .join(" ")
+          .slice(0, 1000);
+        pushConsole({ level, text, source: ev?.stackTrace?.callFrames?.[0]?.url || "" });
+      });
+      this.cdp.on("Runtime.exceptionThrown", (ev) => {
+        const d = ev?.exceptionDetails;
+        pushConsole({
+          level: "error",
+          text: String(d?.exception?.description || d?.text || "Uncaught exception").slice(0, 1000),
+          source: d?.url || "",
+        });
+      });
+      this.cdp.on("Log.entryAdded", (ev) => {
+        const e = ev?.entry;
+        if (!e) return;
+        pushConsole({
+          level: e.level === "verbose" ? "debug" : e.level || "info",
+          text: String(e.text || "").slice(0, 1000),
+          source: e.url || "",
+        });
+      });
+      this.cdp.on("Network.requestWillBeSent", (ev) => {
+        if (!ev?.requestId) return;
+        this.#networkEntries.set(ev.requestId, {
+          requestId: ev.requestId,
+          url: String(ev.request?.url || "").slice(0, 400),
+          method: ev.request?.method || "GET",
+          status: null,
+          failed: false,
+          errorText: "",
+        });
+        while (this.#networkEntries.size > 200) {
+          const oldest = this.#networkEntries.keys().next().value;
+          if (!oldest) break;
+          this.#networkEntries.delete(oldest);
+        }
+      });
+      this.cdp.on("Network.responseReceived", (ev) => {
+        const rec = ev?.requestId ? this.#networkEntries.get(ev.requestId) : null;
+        if (rec && ev.response) {
+          rec.status = Number(ev.response.status) || 0;
+          if (rec.status >= 400) rec.failed = true;
+        }
+      });
+      this.cdp.on("Network.loadingFailed", (ev) => {
+        const rec = ev?.requestId ? this.#networkEntries.get(ev.requestId) : null;
+        if (rec) {
+          rec.failed = true;
+          rec.errorText = String(ev.errorText || "loadingFailed");
+        }
+      });
+    }
+    if (this.sessionId) {
+      await Promise.all([
+        this.#send("Log.enable").catch(() => {}),
+        this.#send("Network.enable").catch(() => {}),
+      ]);
+    }
+    return { ok: true };
+  }
+
+  getDiagnostics({ level = null, failedOnly = false } = {}) {
+    const consoleLogs = level
+      ? this.#consoleEntries.filter((e) => e.level === level)
+      : [...this.#consoleEntries];
+    const allNet = [...this.#networkEntries.values()];
+    const network = failedOnly ? allNet.filter((r) => r.failed || (r.status && r.status >= 400)) : allNet;
+    return {
+      console: consoleLogs,
+      errors: this.#consoleEntries.filter((e) => e.level === "error"),
+      network,
+      failedRequests: allNet.filter((r) => r.failed || (r.status && r.status >= 400)),
+    };
+  }
+
   async attach(targetId) {
     const { sessionId } = await this.cdp.send("Target.attachToTarget", { targetId, flatten: true });
     this.sessionId = sessionId;
@@ -734,6 +846,7 @@ export class CdpDriver {
       this.#send("Runtime.enable"),
     ]);
     await this.enableOopif().catch(() => {});
+    await this.enableDiagnostics().catch(() => {});
     return this;
   }
 
@@ -773,6 +886,77 @@ export class CdpDriver {
       }
     }
     return this;
+  }
+
+  /** Navigate the currently attached tab to a new URL (matches extension page.navigate). */
+  async navigate(url, { waitUntil = "domcontentloaded", timeoutMs = 15000 } = {}) {
+    if (!this.sessionId) return this.open(url, { waitUntil, timeoutMs });
+    this.#frameSessions.clear();
+    this.#frameBySession.clear();
+    const navEvent =
+      waitUntil === "load"
+        ? this.cdp.once(`${this.sessionId}:Page.loadEventFired`, timeoutMs).catch(() => null)
+        : Promise.race([
+            this.cdp.once(`${this.sessionId}:Page.domContentEventFired`, timeoutMs).catch(() => null),
+            this.cdp.once(`${this.sessionId}:Page.loadEventFired`, timeoutMs).catch(() => null),
+          ]);
+    await this.#send("Page.navigate", { url });
+    await navEvent;
+    if (waitUntil === "load") {
+      await this.waitForLoad(Math.min(3000, timeoutMs));
+    }
+    const cur = await this.evaluate("({ url: location.href, title: document.title })").catch(() => ({ url, title: "" }));
+    return { ok: true, navigated: true, url: cur?.url || url, title: cur?.title || "" };
+  }
+
+  /** Search the full page text for matching snippets (matches extension page.find). */
+  async findText(query, { maxMatches = 8 } = {}) {
+    const q = String(query ?? "").trim();
+    if (!q) return { ok: false, error: "query is required" };
+    return this.evaluate(`(() => {
+      const needle = ${JSON.stringify(q.toLowerCase())};
+      const text = String(document.body?.innerText || "");
+      const lower = text.toLowerCase();
+      const matches = [];
+      let pos = 0;
+      while (matches.length < ${Math.max(1, Math.min(20, Number(maxMatches) || 8))}) {
+        const idx = lower.indexOf(needle, pos);
+        if (idx < 0) break;
+        const start = Math.max(0, idx - 120);
+        const end = Math.min(text.length, idx + needle.length + 180);
+        matches.push(text.slice(start, end).replace(/\\s+/g, " ").trim());
+        pos = idx + needle.length;
+      }
+      return { ok: true, query: ${JSON.stringify(q)}, count: matches.length, matches };
+    })()`);
+  }
+
+  /** Wait for text/selector to appear or disappear (OpenCode wait parity: textGone + hidden). */
+  async waitFor({ text = null, textGone = null, selector = null, hidden = false, timeoutMs = 8000 } = {}) {
+    const deadline = Date.now() + Math.max(200, Math.min(30000, Number(timeoutMs) || 8000));
+    const startedAt = Date.now();
+    while (Date.now() < deadline) {
+      const ok = await this.evaluate(`(() => {
+        const bodyText = String(document.body?.innerText || "");
+        const checkVisible = (sel) => {
+          const el = document.querySelector(sel);
+          if (!el) return false;
+          const r = el.getBoundingClientRect();
+          const st = getComputedStyle(el);
+          return r.width > 0 && r.height > 0 && st.display !== "none" && st.visibility !== "hidden";
+        };
+        if (${JSON.stringify(text)} && !bodyText.includes(${JSON.stringify(text || "")})) return false;
+        if (${JSON.stringify(textGone)} && bodyText.includes(${JSON.stringify(textGone || "")})) return false;
+        if (${JSON.stringify(selector)}) {
+          const vis = checkVisible(${JSON.stringify(selector || "")});
+          if (${Boolean(hidden)} ? vis : !vis) return false;
+        }
+        return true;
+      })()`).catch(() => false);
+      if (ok) return { ok: true, matched: true, waitedMs: Date.now() - startedAt };
+      await new Promise((r) => setTimeout(r, 120));
+    }
+    return { ok: false, matched: false, waitedMs: Date.now() - startedAt, error: "wait timeout" };
   }
 
   ownsTarget(targetId = this.targetId) {

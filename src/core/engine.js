@@ -1,8 +1,9 @@
 import { BrainError, StoppedError } from "./errors.js";
+import { classifyPageVerdict } from "../browser/verdict.js";
 
 const TOOL_RESULT_LIMIT = 4000;
 const DEFAULT_MAX_BATCH = 10;
-const NAVIGATION_TOOLS = new Set(["tabs.open", "tabs.activate", "tabs.close"]);
+const NAVIGATION_TOOLS = new Set(["tabs.open", "tabs.activate", "tabs.close", "page.navigate"]);
 
 function roundMs(ms) {
   return Math.round(ms * 10) / 10;
@@ -112,6 +113,10 @@ export async function runAgent({
       const obsStart = performance.now();
       const observeOpts = { includeScreenshot: Boolean(brain?.vision) };
       const perception = await target.observe(observeOpts);
+      if (perception && !perception.verdict) {
+        const verdict = classifyPageVerdict(perception);
+        if (verdict && verdict.kind !== "ok") perception.verdict = verdict;
+      }
       const observeMs = roundMs(performance.now() - obsStart);
       const currFingerprint = summarizeObservationFingerprint(perception);
       const obsDiff = diffFingerprints(prevFingerprint, currFingerprint);

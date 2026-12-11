@@ -106,6 +106,23 @@ test("classifyPageVerdict classifies bot_check, 2fa, sign_in, rate_limited, erro
   assert.equal(notFound.kind, "error_page");
   assert.equal(notFound.statusCode, 404);
 
+  const coursera404 = classifyPageVerdict({
+    url: "https://www.coursera.org/learn/removed",
+    title: "Coursera",
+    elements: [{ id: "e1", tag: "a", label: "Explore" }],
+    text: "We were not able to find the page you're looking for. Try browsing our course catalog.",
+  });
+  assert.equal(coursera404.kind, "error_page");
+
+  const accessBlocked = classifyPageVerdict({
+    url: "https://www.allrecipes.com/",
+    title: "",
+    elements: [{ id: "e1", tag: "a", label: "support" }],
+    text: "If you are a reader experiencing an access issue, please contact support@people.inc.",
+  });
+  assert.equal(accessBlocked.kind, "bot_check");
+  assert.equal(accessBlocked.humanRequired, true);
+
   const canvas = classifyPageVerdict({
     url: "https://excalidraw.com/",
     title: "Excalidraw",
@@ -679,6 +696,67 @@ test("live headless Chromium CDP: stable monotonic refs survive DOM insertion + 
     assert.equal(alpha2.id, alpha1.id, "Hotel Alpha Select ref must stay stable after DOM insertion");
     assert.equal(beta2.id, beta1.id, "Hotel Beta Select ref must stay stable after DOM insertion");
     assert.notEqual(banner.id, alpha1.id);
+  } finally {
+    try { driver?.cdp?.close?.(); } catch {}
+    await browser.close();
+    server.closeAllConnections?.();
+    server.close();
+  }
+});
+
+test("live headless Chromium CDP: smart secret masking and console/network diagnostics", async (t) => {
+  const chromePath = resolveChromePath();
+  if (!chromePath) {
+    t.skip("No local Chrome/Edge binary found");
+    return;
+  }
+  const server = http.createServer((req, res) => {
+    if (req.url === "/api/fail") {
+      res.writeHead(500, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "boom" }));
+      return;
+    }
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    res.end(`<!doctype html><html><body>
+      <input id="normal" type="text" name="city" value="Seattle" />
+      <input id="cssMask" type="text" style="-webkit-text-security: disc" value="supersecret" />
+      <input id="otp1" type="text" maxlength="1" value="7" />
+      <input id="apiKey" type="text" name="apiKey" value="sk-live-123456" />
+      <div>
+        <input id="revealed" type="text" value="my-revealed-pass" />
+        <button type="button" aria-label="Show password">Show</button>
+      </div>
+      <script>
+        console.error("DIAG_CONSOLE_ERROR_42");
+        fetch("/api/fail").catch(() => {});
+        setTimeout(() => { throw new Error("DIAG_UNCAUGHT_BOOM"); }, 20);
+      </script>
+    </body></html>`);
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const browser = await launchChrome({ headless: true });
+  let driver = null;
+  try {
+    driver = await CdpDriver.connect(browser.wsUrl);
+    await driver.open(`http://127.0.0.1:${server.address().port}/`, { waitUntil: "load" });
+    await new Promise((r) => setTimeout(r, 150));
+
+    const obs = await driver.observe({ includeOopif: false });
+    const bySel = (id) => obs.elements.find((e) => e.selector === `#${id}`);
+    assert.equal(bySel("normal").sensitive, false);
+    assert.equal(bySel("normal").value, "Seattle");
+
+    for (const id of ["cssMask", "otp1", "apiKey", "revealed"]) {
+      const el = bySel(id);
+      assert.ok(el, `Expected element #${id}`);
+      assert.equal(el.sensitive, true, `#${id} must be flagged sensitive`);
+      assert.equal(el.value, "••••", `#${id} value must be masked`);
+    }
+
+    const diag = driver.getDiagnostics({ failedOnly: true });
+    assert.ok(diag.errors.some((e) => e.text.includes("DIAG_CONSOLE_ERROR_42")), "Should capture console.error");
+    assert.ok(diag.errors.some((e) => e.text.includes("DIAG_UNCAUGHT_BOOM")), "Should capture uncaught exception");
+    assert.ok(diag.failedRequests.some((r) => r.url.includes("/api/fail") && r.status === 500), "Should capture HTTP 500 request");
   } finally {
     try { driver?.cdp?.close?.(); } catch {}
     await browser.close();

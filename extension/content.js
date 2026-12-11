@@ -757,10 +757,36 @@
   // Password, card and one-time-code fields: their values are never shown to a model, and Agate
   // never types into password or card fields (the user does).
   const SECRET_TOKEN = (t) => t.startsWith("cc-") || t === "one-time-code" || t === "current-password" || t === "new-password";
+  const SECRET_FIELD_WORDS =
+    /passw|passcode|secret|\btoken\b|\b(api|private|access|signing|auth|ssh|webhook|encryption) ?key\b|\b(security|verification|recovery|backup) ?code\b|card ?(number|num|no)\b|\b(pwd|otp|totp|2fa|mfa|pin|cvv|cvc|ssn)\b/i;
+
   function isSecretField(el) {
     if (!el || el.tagName !== "INPUT") return false;
-    if (String(el.type).toLowerCase() === "password") return true;
-    return String(el.getAttribute("autocomplete") || "").toLowerCase().split(/\s+/).some(SECRET_TOKEN);
+    const t = String(el.type || "").toLowerCase();
+    if (t === "password") return true;
+    // OpenCode field-value.ts parity: catch CSS-masked inputs (-webkit-text-security),
+    // split 1-char OTP boxes (maxLength === 1), camelCase apiKey/authToken, and "Show password" toggles.
+    try {
+      const ws = getComputedStyle(el).webkitTextSecurity;
+      if (ws && ws !== "none") return true;
+    } catch { /* ignore */ }
+    if (el.maxLength === 1 && /^(text|tel|number)$/.test(t)) return true;
+    if (String(el.getAttribute("autocomplete") || "").toLowerCase().split(/\s+/).some(SECRET_TOKEN)) return true;
+    const parent = el.parentElement;
+    const own = parent && parent.querySelectorAll("input, textarea, [contenteditable]").length === 1;
+    const toggles = own
+      ? Array.from(parent.querySelectorAll('button, [role="button"]'), (b) => b.getAttribute("aria-label") || b.textContent || "")
+      : [];
+    const hints = [el.id, el.getAttribute("name"), el.getAttribute("placeholder"), el.getAttribute("aria-label"), labelFor(el), ...toggles];
+    return hints.some((raw) => {
+      if (!raw) return false;
+      const norm = String(raw)
+        .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+        .replace(/([a-z])([A-Z])/g, "$1 $2")
+        .replace(/[\W_]+/g, " ")
+        .toLowerCase();
+      return SECRET_FIELD_WORDS.test(norm);
+    });
   }
   function isPrivateInput(el) {
     if (!el || el.tagName !== "INPUT") return false;
