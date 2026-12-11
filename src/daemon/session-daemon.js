@@ -1000,24 +1000,33 @@ export async function callSessionDaemon({
       await rm(sessionFilePath(session), { force: true }).catch(() => {});
       state = null;
     } else {
-      // A busy machine can delay the reply: only a refused connection (or two slow checks in a row)
-      // means the daemon is gone. Replacing a live daemon throws away its refs and costs a cold start.
-      let alive = false;
-      let hung = false;
-      for (const waitMs of [600, 2500]) {
-        try {
-          await sendDaemonRequest(state, "health", {}, waitMs);
-          alive = true;
-          break;
-        } catch (err) {
-          const timedOut = /abort|timeout/i.test(`${err?.name || ""} ${err?.message || ""}`);
-          if (!timedOut) break; // refused/reset: the daemon is gone
-          hung = true;
+      // Fast path: send the actual command directly without burning a sequential /health round-trip
+      // on every CLI call. Only if the connection is refused/reset (or the daemon is genuinely hung),
+      // probe/respawn cleanly so warm `agate os` and browser CLI calls stay snappy.
+      try {
+        return await sendDaemonRequest(state, command, payload);
+      } catch (err) {
+        const msg = `${err?.name || ""} ${err?.message || ""} ${err?.cause?.code || ""}`;
+        const connDead = /ECONNREFUSED|ECONNRESET|EPIPE|fetch failed|socket|connect/i.test(msg);
+        const timedOut = /abort|timeout/i.test(msg);
+        if (!connDead && !timedOut) throw err;
+        // On a timeout, verify via health before replacing a live busy daemon
+        let alive = false;
+        let hung = timedOut;
+        if (timedOut) {
+          for (const waitMs of [600, 2500]) {
+            try {
+              await sendDaemonRequest(state, "health", {}, waitMs);
+              alive = true;
+              break;
+            } catch (hErr) {
+              const hTimedOut = /abort|timeout/i.test(`${hErr?.name || ""} ${hErr?.message || ""}`);
+              if (!hTimedOut) break;
+              hung = true;
+            }
+          }
         }
-      }
-      if (!alive) {
-        // Still listening but not answering: stop it so it can't linger beside its replacement.
-        // (After a refused connection the pid may already belong to another program: leave it.)
+        if (alive) throw err;
         if (hung && state.pid) {
           try {
             process.kill(state.pid);

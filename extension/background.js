@@ -710,7 +710,7 @@ async function waitForTabUsable(tabId, timeoutMs = 12000, expectedUrl = "") {
   let done = false;
   const full = waitForTabReady(tabId, timeoutMs, expectedUrl).catch(() => {}).then(() => { done = true; });
   const early = (async () => {
-    await new Promise((r) => setTimeout(r, 700));
+    await new Promise((r) => setTimeout(r, 220));
     let lastLen = -1;
     while (!done) {
       const tab = await chrome.tabs.get(tabId).catch(() => null);
@@ -723,7 +723,7 @@ async function waitForTabUsable(tabId, timeoutMs = 12000, expectedUrl = "") {
           lastLen = pong.textLen;
         }
       }
-      await new Promise((r) => setTimeout(r, 350));
+      await new Promise((r) => setTimeout(r, 160));
     }
   })();
   await Promise.race([full, early]);

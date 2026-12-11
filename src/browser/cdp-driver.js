@@ -293,6 +293,7 @@ const OBSERVE_EXPRESSION = String.raw`
     if (!node || !node.isConnected) map.delete(k);
   }
   const elements = [];
+  const pendingAttrs = [];
   const nodes = Array.from(document.querySelectorAll(SELECTOR));
   let index = 0;
 
@@ -323,7 +324,8 @@ const OBSERVE_EXPRESSION = String.raw`
       refByEl.set(el, id);
     }
     map.set(id, el);
-    el.setAttribute('data-agent-id', id);
+    // Defer attribute writes until after the layout-read loop to avoid forced synchronous reflows.
+    if (el.getAttribute('data-agent-id') !== id) pendingAttrs.push([el, id]);
 
     const isButtonInput = tag === 'input' && (type === 'submit' || type === 'button' || type === 'reset');
     const isFieldControl = (tag === 'input' && !isButtonInput) || tag === 'textarea' || tag === 'select' || el.isContentEditable;
@@ -388,6 +390,9 @@ const OBSERVE_EXPRESSION = String.raw`
     });
   }
 
+  for (let i = 0; i < pendingAttrs.length; i++) {
+    pendingAttrs[i][0].setAttribute('data-agent-id', pendingAttrs[i][1]);
+  }
   window.__agentEls = map;
   window.__agentElRefMap = refByEl;
   window.__agentNextRef = nextSeq;

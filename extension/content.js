@@ -389,20 +389,20 @@
         const hasClickAttr = el.hasAttribute?.("onclick") || el.hasAttribute?.("data-action") || el.hasAttribute?.("data-choice");
         let isCardClickable = hasClickAttr;
         if (!isCardClickable) {
-          // Only inspect compact leaf-like cards that might be non-semantic buttons (e.g. Copilot quiz options)
+          // Only inspect compact leaf-like cards that might be non-semantic buttons (e.g. Copilot quiz options).
+          // Cheap DOM/text checks first before getBoundingClientRect / getComputedStyle to avoid extra layout work.
           if (el.children.length > 4) continue;
+          const rawTxt = clean(el.textContent || "");
+          if (!rawTxt || rawTxt.length > 120) continue;
+          if (el.querySelector?.("button, a[href], input, textarea, select, [role='button'], [role='radio']")) continue;
           const r = el.getBoundingClientRect();
           if (r.width < 28 || r.height < 22 || r.width > vw * 0.88 || r.height > 200) continue;
           if (r.bottom < -40 || r.top > vh + 40) continue;
-          const txt = clean(el.innerText || el.textContent || "");
-          if (!txt || txt.length > 120) continue;
           const s = getComputedStyle(el);
           if (s.cursor !== "pointer") continue;
           // Exclude children merely inheriting cursor:pointer from a parent container
           const parentCursor = el.parentElement ? getComputedStyle(el.parentElement).cursor : "auto";
           if (parentCursor === "pointer") continue;
-          // Exclude containers that already wrap a real button/link/input
-          if (el.querySelector?.("button, a[href], input, textarea, select, [role='button'], [role='radio']")) continue;
           isCardClickable = true;
         }
         if (isCardClickable) {
@@ -760,14 +760,22 @@
   const SECRET_FIELD_WORDS =
     /passw|passcode|secret|\btoken\b|\b(api|private|access|signing|auth|ssh|webhook|encryption) ?key\b|\b(security|verification|recovery|backup) ?code\b|card ?(number|num|no)\b|\b(pwd|otp|totp|2fa|mfa|pin|cvv|cvc|ssn)\b/i;
 
+  let _secretObsCache = null;
   function isSecretField(el) {
+    if (!el || el.tagName !== "INPUT") return false;
+    if (_secretObsCache?.has(el)) return _secretObsCache.get(el);
+    const res = isSecretFieldFast(el, null, null);
+    if (_secretObsCache) _secretObsCache.set(el, res);
+    return res;
+  }
+  function isSecretFieldFast(el, computedStyle, knownLabel) {
     if (!el || el.tagName !== "INPUT") return false;
     const t = String(el.type || "").toLowerCase();
     if (t === "password") return true;
     // OpenCode field-value.ts parity: catch CSS-masked inputs (-webkit-text-security),
     // split 1-char OTP boxes (maxLength === 1), camelCase apiKey/authToken, and "Show password" toggles.
     try {
-      const ws = getComputedStyle(el).webkitTextSecurity;
+      const ws = (computedStyle || getComputedStyle(el)).webkitTextSecurity;
       if (ws && ws !== "none") return true;
     } catch { /* ignore */ }
     if (el.maxLength === 1 && /^(text|tel|number)$/.test(t)) return true;
@@ -777,7 +785,7 @@
     const toggles = own
       ? Array.from(parent.querySelectorAll('button, [role="button"]'), (b) => b.getAttribute("aria-label") || b.textContent || "")
       : [];
-    const hints = [el.id, el.getAttribute("name"), el.getAttribute("placeholder"), el.getAttribute("aria-label"), labelFor(el), ...toggles];
+    const hints = [el.id, el.getAttribute("name"), el.getAttribute("placeholder"), el.getAttribute("aria-label"), knownLabel ?? labelFor(el), ...toggles];
     return hints.some((raw) => {
       if (!raw) return false;
       const norm = String(raw)
@@ -919,6 +927,7 @@
     }
     refDocOriginPath = docKey;
     observedUrl = location.href;
+    _secretObsCache = new WeakMap();
     const elements = [];
     const nodes = collectDeepInteractiveNodes();
     let idx = 0;
@@ -998,6 +1007,7 @@
           : role === "checkbox" || role === "switch" || role === "radio"
             ? el.getAttribute("aria-checked") === "true"
             : null;
+      _secretObsCache.set(el, isSecretFieldFast(el, s, lbl));
       const controlValue = isFileInput
         ? Array.from(el.files || []).map((f) => f.name).join(", ").slice(0, 140)
         : "value" in el
@@ -1099,7 +1109,7 @@
     const shortPage = String(pageText || "").length < 1800;
     const wallText =
       shortPage &&
-      (/\b(i am human|confirm (?:that )?you(?:'re| are) (?:a )?human|are you a (?:robot|human)|enter the characters you see|type the characters you see|press (?:&|and) hold|our systems have detected unusual traffic|unusual traffic from your computer network|sorry, we just need to make sure you'?re not a robot)\b/i.test(hay) ||
+      (/\b(i am human|confirm (?:that )?you(?:'re| are) (?:a )?human|are you a (?:robot|human)|click the button below to continue shopping|enter the characters you see|type the characters you see|press (?:&|and) hold|our systems have detected unusual traffic|unusual traffic from your computer network|sorry, we just need to make sure you'?re not a robot)\b/i.test(hay) ||
         (/\/checkpoint\b|\/errors\/validatecaptcha|\/sorry\/index/i.test(location.pathname) && /\b(human|robot|captcha|verif)/i.test(hay)));
     if (hasCaptchaWidget || hasWallWidget || wallText || /\b(i'?m not a robot|complete the captcha|solve the puzzle to verify)\b/i.test(hay)) {
       return {

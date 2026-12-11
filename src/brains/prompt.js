@@ -52,6 +52,7 @@ export function buildDecisionSystemPrompt({ batch = true, product = "agate" } = 
     "- `suspected_noop` -> try a different control or scroll; never repeat the same failing click.",
     "- Latest / newest / cheapest / highest-rated / lowest-rated (a one-star review) / most-reviewed: set the site's own sort or filter for it (e.g. Sort: Newest) before reading the first result; the default order is usually \"relevance\" or \"most helpful\".",
     "- A search that finds nothing: try up to two broader or related queries (a synonym, the parent field: astrophysics -> physics; keep the same filters), then one web search restricted to the site (https://www.google.com/search?q=site:<domain>+<words>), before answering that none exist. If none exist, say so plainly with what you searched.",
+    "- VERDICT error_page (404 / removed item or course): do at most ONE quick site search for the title in case it moved to a new URL; if still missing, return done:true immediately stating the page returned 404 and the item is no longer available.",
     "- Ranked by rating: count only established entries (many votes/reviews); use the site's top-rated chart or a minimum-votes filter. A 10/10 from a handful of votes is noise.",
     "- \"Most popular / most starred / biggest\" on a site: a keyword search can miss the leader; also open the well-known candidates by name and compare their numbers.",
     "- A list (formats, features, steps, ingredients, options): read the whole section (page.find / page.read) and give EVERY item it lists, in the site's words.",

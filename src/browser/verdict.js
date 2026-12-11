@@ -78,8 +78,8 @@ export function classifyPageVerdict(observation = {}) {
   // 3b. Access-blocked / anti-bot interstitial pages (strictly human handoff — never automated bypass)
   if (
     shortPage &&
-    elements.length <= 12 &&
-    /\b(experiencing an access issue|access (?:to this page )?(?:has been )?(?:denied|blocked|restricted)|verify you are (?:a )?human|unusual traffic from your computer|checking (?:if the site connection is secure|your browser before accessing)|enable javascript and cookies to continue|pardon our interruption)\b/i.test(
+    elements.length <= 14 &&
+    /\b(experiencing an access issue|access (?:to this page )?(?:has been )?(?:denied|blocked|restricted)|verify you are (?:a )?human|i am human|confirm (?:that )?you(?:'re| are) (?:a )?human|click the button below to continue shopping|sorry,\s*we just need to make sure you'?re not a robot|enter the characters you see|type the characters you see|unusual traffic from your computer|checking (?:if the site connection is secure|your browser before accessing)|enable javascript and cookies to continue|pardon our interruption)\b/i.test(
       hay,
     )
   ) {

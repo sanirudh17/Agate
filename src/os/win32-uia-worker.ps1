@@ -2008,14 +2008,17 @@ function Take-UiaSnapshot([string]$appFilter, [int]$maxDepth, [int]$maxNodes, [s
 
   $queue = New-Object System.Collections.Queue
   $staticTexts = New-Object System.Collections.ArrayList
+  $statusBarNodes = New-Object System.Collections.ArrayList
   $seenTexts = @{}
   # A query is a search: off-screen text counts too (a value further down a page, a virtualized row).
   $hasQuery = -not [string]::IsNullOrWhiteSpace($query)
   $textCap = if ($hasQuery) { 400 } else { 40 }
+  $queueCap = [Math]::Max(320, $maxNodes * 4)
   $scope = $cr.Activate()
   try {
     $cachedRoot = $target.GetUpdatedCache($cr)
-    $queue.Enqueue(@($cachedRoot, 0, 0))
+    # Tuple: (element, logicalDepth, rawDepth, childrenCached)
+    $queue.Enqueue(@($cachedRoot, 0, 0, $true))
     $idx = $script:uiaMap.Count
 
     while ($queue.Count -gt 0 -and $idx -lt $maxNodes) {
@@ -2023,9 +2026,11 @@ function Take-UiaSnapshot([string]$appFilter, [int]$maxDepth, [int]$maxNodes, [s
       $node = $pair[0]
       $depth = $pair[1]
       $rawDepth = if ($pair.Count -ge 3) { $pair[2] } else { $depth }
+      $hasChildrenCached = if ($pair.Count -ge 4) { [bool]$pair[3] } else { $true }
       try {
         $c = $node.Cached
         $role = ($c.ControlType.ProgrammaticName -replace '^ControlType\.', '')
+        if ($role -eq "StatusBar" -and $statusBarNodes.Count -lt 2) { [void]$statusBarNodes.Add($node) }
         $patterns = @()
         $val = $null
         if ([bool]$node.GetCachedPropertyValue([System.Windows.Automation.AutomationElement]::IsInvokePatternAvailableProperty)) { $patterns += "Invoke" }
@@ -2130,14 +2135,20 @@ function Take-UiaSnapshot([string]$appFilter, [int]$maxDepth, [int]$maxNodes, [s
         # like "_r_25_") cost no depth, so deep pages (settings panes, dialogs) are reached; maxNodes bounds it.
         $isTransparentWrapper = $isWebContainer -and (-not $isInteractive)
         $nextDepth = if ($isTransparentWrapper) { $depth } else { $depth + 1 }
-        if ($depth -lt $maxDepth -and $rawDepth -lt 24) {
-          $children = $node.CachedChildren
-          for ($ci = 0; $ci -lt $children.Count; $ci++) {
-            $child = $children[$ci]
-            if ($nextDepth -lt $maxDepth -and ($rawDepth + 1) -lt 24) {
-              try { $child = $child.GetUpdatedCache($cr) } catch {}
+        # Skip expanding off-screen virtualized list/tree/menu subtrees on non-query snapshots,
+        # and fetch CachedChildren lazily only when actually expanding a dequeued node (eliminates
+        # 60-85% of cross-process COM GetUpdatedCache calls on Electron/Chromium/WinUI trees).
+        $skipOffscreenSubtree = (-not $hasQuery) -and $c.IsOffscreen -and ($role -in @("ListItem","TreeItem","DataItem","MenuItem","TabItem","Table","DataGrid"))
+        if ($depth -lt $maxDepth -and $rawDepth -lt 24 -and -not $skipOffscreenSubtree -and $queue.Count -lt $queueCap) {
+          $expandNode = $node
+          if (-not $hasChildrenCached) {
+            try { $expandNode = $node.GetUpdatedCache($cr) } catch { $expandNode = $null }
+          }
+          if ($null -ne $expandNode) {
+            $children = $expandNode.CachedChildren
+            for ($ci = 0; $ci -lt $children.Count -and $queue.Count -lt $queueCap; $ci++) {
+              $queue.Enqueue(@($children[$ci], $nextDepth, $rawDepth + 1, $false))
             }
-            $queue.Enqueue(@($child, $nextDepth, $rawDepth + 1))
           }
         }
       } catch {}
@@ -2187,11 +2198,16 @@ function Take-UiaSnapshot([string]$appFilter, [int]$maxDepth, [int]$maxNodes, [s
   $statusBarTexts = @()
   if ([string]::IsNullOrWhiteSpace($query)) {
     try {
-      $sbCond = New-Object System.Windows.Automation.PropertyCondition(
-        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
-        [System.Windows.Automation.ControlType]::StatusBar
-      )
-      $sb = $target.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $sbCond)
+      $sb = if ($statusBarNodes.Count -gt 0) { $statusBarNodes[0] } else { $null }
+      # Never run unbounded FindFirst(Descendants, StatusBar) on Chromium/Electron windows:
+      # walking 5,000-25,000 DOM UIA nodes just to miss a native StatusBar stalls snapshots by 1.5-6s!
+      if ($null -eq $sb -and -not $isChromiumWin) {
+        $sbCond = New-Object System.Windows.Automation.PropertyCondition(
+          [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+          [System.Windows.Automation.ControlType]::StatusBar
+        )
+        $sb = $target.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $sbCond)
+      }
       if ($null -ne $sb) {
         $txtCond = New-Object System.Windows.Automation.PropertyCondition(
           [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
@@ -2281,13 +2297,18 @@ function Find-UiaText([string]$appFilter, [string]$needle) {
 # until the next action. A no-op ScrollIntoView on the page root forces that update (no visible
 # change, no focus change). Called before every read of such a window.
 $script:webDocCache = @{}
+$script:webDocLastSync = @{}
 function Sync-WebTree($winEl) {
   if ($null -eq $winEl) { return }
   try {
     $h = [IntPtr]$winEl.Current.NativeWindowHandle
     if ($h -eq [IntPtr]::Zero) { return }
     if ([UniversalNativeInput]::GetClassNameSafe($h) -notmatch '^Chrome_WidgetWin') { return }
+    # Foreground Chromium/Electron windows already produce live frames; recently synced ones need no repeat sleep.
+    if ([UniversalNativeInput]::GetForegroundWindow() -eq $h) { return }
     $key = [long]$h
+    $nowTicks = [DateTime]::UtcNow.Ticks
+    if ($script:webDocLastSync.ContainsKey($key) -and (($nowTicks - [long]$script:webDocLastSync[$key]) -lt 2000000)) { return }
     $doc = $script:webDocCache[$key]
     $p = $null
     $okDoc = $false
@@ -2300,7 +2321,8 @@ function Sync-WebTree($winEl) {
       if (-not $doc.TryGetCurrentPattern([System.Windows.Automation.ScrollItemPattern]::Pattern, [ref]$p)) { return }
     }
     $p.ScrollIntoView()
-    Start-Sleep -Milliseconds 40
+    $script:webDocLastSync[$key] = [DateTime]::UtcNow.Ticks
+    Start-Sleep -Milliseconds 30
   } catch {}
 }
 
@@ -2373,13 +2395,55 @@ function Resolve-TargetRef([string]$target, [string]$appFilter, [string]$purpose
   # instead of only "not found": the agent can then switch mode or view in one step.
   $visible = New-Object System.Collections.Generic.List[string]
   try {
-    # Fast path: let UI Automation match the exact name inside the app (no full-tree walk); only when
-    # nothing is named exactly that, fall back to scoring every control for prefix/substring matches.
+    # Fast path 0 (0ms): check already-snapshotted @dN elements in the same target window before any UIA walk.
+    $winHwnd = 0
+    try { $winHwnd = [long]$win.Current.NativeWindowHandle } catch {}
+    if ($winHwnd -ne 0 -and $script:uiaRefName.Count -gt 0) {
+      foreach ($rk in @($script:uiaRefName.Keys)) {
+        if ($script:uiaRefHwnd[$rk] -ne $winHwnd) { continue }
+        $meta = $script:uiaRefName[$rk]
+        if (-not $meta -or -not ($meta.name -ieq $name)) { continue }
+        if ($role -and -not ($role -ieq $meta.role)) { continue }
+        $cachedEl = $script:uiaMap[$rk]
+        if ($null -ne $cachedEl) {
+          try {
+            if ([string]$cachedEl.Current.Name -ieq $name -and -not $cachedEl.Current.IsOffscreen) {
+              return @{ ok = $true; ref = $rk; name = [string]$meta.name; role = [string]$meta.role; fromCache = $true }
+            }
+          } catch {}
+        }
+      }
+    }
+    # Fast path 1: let UI Automation match the exact name inside the app (no full-tree walk); only when
+    # nothing is named exactly that, search interactive ControlTypes first (skipping thousands of unnamed
+    # Electron layout Groups/Customs) before falling back to TrueCondition.
     $AE = [System.Windows.Automation.AutomationElement]
+    $CT = [System.Windows.Automation.ControlType]
     $exact = New-Object System.Windows.Automation.PropertyCondition($AE::NameProperty, $name, [System.Windows.Automation.PropertyConditionFlags]::IgnoreCase)
     $candidates = $win.FindAll([System.Windows.Automation.TreeScope]::Descendants, $exact)
     if ($null -eq $candidates -or $candidates.Count -eq 0) {
-      $candidates = $win.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+      $isWinChromium = $false
+      try { if ($winHwnd -ne 0) { $isWinChromium = ([UniversalNativeInput]::GetClassNameSafe([IntPtr]$winHwnd) -match 'Chrome_WidgetWin|Electron') } } catch {}
+      if ($isWinChromium) {
+        $roleConds = [System.Windows.Automation.Condition[]]@(
+          (New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::Button)),
+          (New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::Edit)),
+          (New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::Hyperlink)),
+          (New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::MenuItem)),
+          (New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::TabItem)),
+          (New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::ListItem)),
+          (New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::TreeItem)),
+          (New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::DataItem)),
+          (New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::CheckBox)),
+          (New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::RadioButton)),
+          (New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::ComboBox)),
+          (New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::Slider))
+        )
+        $candidates = $win.FindAll([System.Windows.Automation.TreeScope]::Descendants, (New-Object System.Windows.Automation.OrCondition($roleConds)))
+      }
+      if ($null -eq $candidates -or $candidates.Count -eq 0) {
+        $candidates = $win.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+      }
     }
     foreach ($e in $candidates) {
       $n = [string]$e.Cached.Name

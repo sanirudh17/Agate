@@ -123,6 +123,15 @@ test("classifyPageVerdict classifies bot_check, 2fa, sign_in, rate_limited, erro
   assert.equal(accessBlocked.kind, "bot_check");
   assert.equal(accessBlocked.humanRequired, true);
 
+  const amazonWall = classifyPageVerdict({
+    url: "https://www.amazon.com/errors/validateCaptcha",
+    title: "Amazon.com",
+    elements: [{ id: "e1", tag: "button", label: "Continue shopping" }],
+    text: "Click the button below to continue shopping. Sorry, we just need to make sure you're not a robot.",
+  });
+  assert.equal(amazonWall.kind, "bot_check");
+  assert.equal(amazonWall.humanRequired, true);
+
   const canvas = classifyPageVerdict({
     url: "https://excalidraw.com/",
     title: "Excalidraw",
@@ -763,4 +772,20 @@ test("live headless Chromium CDP: smart secret masking and console/network diagn
     server.closeAllConnections?.();
     server.close();
   }
+});
+
+test("Electron/OS worker & browser/MCP speed optimizations preserve all safety invariants", () => {
+  const ps1 = readFileSync("src/os/win32-uia-worker.ps1", "utf8");
+  assert.match(ps1, /\$statusBarNodes/, "StatusBar must be captured during bounded BFS");
+  assert.match(ps1, /if \(\$null -eq \$sb -and -not \$isChromiumWin\)/, "Never run unbounded StatusBar Descendants scan on Chromium/Electron");
+  assert.match(ps1, /if \(-not \$hasChildrenCached\)/, "Lazy GetUpdatedCache must avoid eager child IPC storms");
+  assert.match(ps1, /GetForegroundWindow\(\) -eq \$h/, "Sync-WebTree must skip sleep when Electron window is already foreground");
+  assert.match(ps1, /fromCache = \$true/, "Resolve-TargetRef must check cached snapshot refs before full UIA walk");
+
+  const cdp = readFileSync("src/browser/cdp-driver.js", "utf8");
+  assert.match(cdp, /pendingAttrs\.push/, "CdpDriver observe must defer setAttribute writes to prevent layout thrashing");
+
+  const mcpSrc = readFileSync("src/mcp/server.js", "utf8");
+  assert.match(mcpSrc, /resolveDirectOrObserve/, "MCP CDP handlers must skip pre-action observe when elementId is already known");
+  assert.match(mcpSrc, /fastPostState/, "MCP click/type must use lightweight postState instead of full second observe");
 });

@@ -661,29 +661,46 @@ export function createAgateMcpHandler({
       }
       return { content: [{ type: "text", text: fenceUntrustedContent(blocks.join("\n\n"), "read-batch") }] };
     }
+    const fastObserve = () =>
+      driver.observe({ includeAx: false, includeDomSnapshot: false, includeScreenshot: false, includeOopif: false });
+    const resolveDirectOrObserve = async (elementId, target, cacheBox = null) => {
+      const rawId = stripAt(elementId);
+      if (rawId && /^(?:f\d+)?e\d+$/i.test(rawId)) return rawId;
+      let obs = cacheBox?.obs || null;
+      if (!obs) {
+        obs = await fastObserve();
+        if (cacheBox) cacheBox.obs = obs;
+      }
+      return resolveCdpTargetId(obs, elementId, target);
+    };
+    const fastPostState = async () =>
+      driver
+        .evaluate("({ url: location.href, title: document.title, elementCount: window.__agentEls?.size || 0 })")
+        .catch(async () => {
+          const a = await fastObserve();
+          return { url: a.url, title: a.title, elementCount: a.elements?.length || 0 };
+        });
+
     if (name === "browser_click") {
-      const obs = await driver.observe();
-      const id = resolveCdpTargetId(obs, args.elementId, args.target);
+      const id = await resolveDirectOrObserve(args.elementId, args.target);
       if (!id) throw new Error(`Element "${args.elementId || args.target}" not found`);
       const res = await driver.domClick(id, {
         button: args.button || "left",
         clickCount: Number(args.clickCount) || 1,
         modifiers: Array.isArray(args.modifiers) ? args.modifiers : [],
       });
-      const after = await driver.observe();
-      return { content: [{ type: "text", text: JSON.stringify({ ...res, postState: { url: after.url, title: after.title, elementCount: after.elements?.length || 0 } }) }] };
+      const postState = await fastPostState();
+      return { content: [{ type: "text", text: JSON.stringify({ ...res, postState }) }] };
     }
     if (name === "browser_type") {
-      const obs = await driver.observe();
-      const id = resolveCdpTargetId(obs, args.elementId, args.target);
+      const id = await resolveDirectOrObserve(args.elementId, args.target);
       if (!id) throw new Error(`Element "${args.elementId || args.target}" not found`);
       const res = await driver.domType(id, String(args.text ?? ""), { clear: args.clear !== false, submit: Boolean(args.submit) });
-      const after = await driver.observe();
-      return { content: [{ type: "text", text: JSON.stringify({ ...res, postState: { url: after.url, title: after.title, elementCount: after.elements?.length || 0 } }) }] };
+      const postState = await fastPostState();
+      return { content: [{ type: "text", text: JSON.stringify({ ...res, postState }) }] };
     }
     if (name === "browser_select") {
-      const obs = await driver.observe();
-      const id = resolveCdpTargetId(obs, args.elementId, args.target);
+      const id = await resolveDirectOrObserve(args.elementId, args.target);
       if (!id) throw new Error(`Element "${args.elementId || args.target}" not found`);
       const res = await driver.selectOption(id, String(args.value ?? ""));
       return { content: [{ type: "text", text: JSON.stringify(res) }] };
@@ -693,8 +710,7 @@ export function createAgateMcpHandler({
       if (!args.filePath || !existsSync(absPath)) {
         throw new Error(`File not found for browser_upload: ${args.filePath}`);
       }
-      const obs = await driver.observe();
-      const id = args.elementId || args.target ? resolveCdpTargetId(obs, args.elementId, args.target) : "";
+      const id = args.elementId || args.target ? await resolveDirectOrObserve(args.elementId, args.target) : "";
       const res = await driver.uploadFile(id || "", [absPath]);
       let extra = {};
       const fileName = basename(absPath);
@@ -710,13 +726,13 @@ export function createAgateMcpHandler({
     }
     if (name === "browser_batch") {
       const results = [];
+      const cacheBox = { obs: null };
       for (let i = 0; i < (args.steps || []).length; i++) {
         const s = args.steps[i];
         const op = String(s.tool || s.op || s.action || "").replace(/^page\./, "");
         const a = s.args && typeof s.args === "object" ? s.args : s;
         if (op === "click") {
-          const obs = await driver.observe();
-          const id = resolveCdpTargetId(obs, a.elementId || a.ref, a.target);
+          const id = await resolveDirectOrObserve(a.elementId || a.ref, a.target, cacheBox);
           if (!id) throw new Error(`Batch step ${i + 1}: target "${a.elementId || a.target}" not found`);
           results.push({
             step: i + 1,
@@ -727,21 +743,20 @@ export function createAgateMcpHandler({
               modifiers: Array.isArray(a.modifiers) ? a.modifiers : [],
             })),
           });
+          cacheBox.obs = null;
         } else if (op === "type" || op === "fill") {
-          const obs = await driver.observe();
-          const id = resolveCdpTargetId(obs, a.elementId || a.ref, a.target);
+          const id = await resolveDirectOrObserve(a.elementId || a.ref, a.target, cacheBox);
           if (!id) throw new Error(`Batch step ${i + 1}: target "${a.elementId || a.target}" not found`);
           results.push({ step: i + 1, ok: true, ...(await driver.domType(id, String(a.text ?? ""), { clear: a.clear !== false, submit: Boolean(a.submit) })) });
+          if (a.submit) cacheBox.obs = null;
         } else if (op === "select") {
-          const obs = await driver.observe();
-          const id = resolveCdpTargetId(obs, a.elementId || a.ref, a.target);
+          const id = await resolveDirectOrObserve(a.elementId || a.ref, a.target, cacheBox);
           if (!id) throw new Error(`Batch step ${i + 1}: select "${a.elementId || a.target}" not found`);
           results.push({ step: i + 1, ok: true, ...(await driver.selectOption(id, String(a.value ?? ""))) });
         } else if (op === "upload") {
           const absPath = resolve(String(a.filePath || ""));
           if (!a.filePath || !existsSync(absPath)) throw new Error(`Batch step ${i + 1}: file not found: ${a.filePath}`);
-          const obs = await driver.observe();
-          const id = a.elementId || a.ref || a.target ? resolveCdpTargetId(obs, a.elementId || a.ref, a.target) : "";
+          const id = a.elementId || a.ref || a.target ? await resolveDirectOrObserve(a.elementId || a.ref, a.target, cacheBox) : "";
           results.push({ step: i + 1, ok: true, ...(await driver.uploadFile(id || "", [absPath])) });
         } else if (op === "dismissCookies") {
           const dismissed = await driver.evaluate(`(() => {
@@ -760,16 +775,20 @@ export function createAgateMcpHandler({
             return { dismissed: true, label: (hit.innerText || hit.getAttribute('aria-label') || '').trim() };
           })()`).catch(() => ({ dismissed: false }));
           results.push({ step: i + 1, ok: true, ...(dismissed || { dismissed: false }) });
+          cacheBox.obs = null;
         } else if (op === "press" || op === "key") {
           results.push({ step: i + 1, ok: true, ...(await driver.domPress(String(a.key || "Enter"))) });
+          cacheBox.obs = null;
         } else if (op === "scroll") {
           results.push({ step: i + 1, ok: true, ...(await driver.domScroll(Number(a.dx) || 0, Number(a.dy ?? 600))) });
+          cacheBox.obs = null;
         } else if (op === "wait") {
           await new Promise((r) => setTimeout(r, Math.max(50, Math.min(5000, Number(a.ms) || 250))));
           results.push({ step: i + 1, ok: true });
+          cacheBox.obs = null;
         }
       }
-      const after = await driver.observe();
+      const after = await fastObserve();
       return { content: [{ type: "text", text: JSON.stringify({ ok: true, mode: "cdp", completedSteps: results.length, results }) + `\n\n${formatDiffOrFullSnapshot(1, after, false)}` }] };
     }
     if (name === "browser_press") {
