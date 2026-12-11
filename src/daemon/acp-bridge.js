@@ -141,9 +141,12 @@ export function pruneObservationForTask(observation, task = "", maxElements = 65
   const labelCounts = new Map();
 
   const scored = elements.map((el, index) => {
-    const hay = `${el.label || ""} ${el.text || ""} ${el.placeholder || ""} ${el.name || ""} ${el.href || ""}`.toLowerCase();
+    const hay = `${el.label || ""} ${el.text || ""} ${el.placeholder || ""} ${el.name || ""} ${el.context || ""} ${el.href || ""}`.toLowerCase();
     let score = 0;
 
+    // OpenCode snapshot rank(): controls inside an open dialog/modal/alert take top priority
+    if (el.inDialog) score += 260;
+    if (el.invalid) score += 90;
     if (isEditableControl(el)) score += 120;
     if (isToggleControl(el)) score += 95;
     if (el.required) score += 60;

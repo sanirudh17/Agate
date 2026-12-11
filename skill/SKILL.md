@@ -37,6 +37,19 @@ Each word is one control: quote multi-word names (`"Multiply by"`), or a lone `b
 
 No MCP: `agate ext open <url>`, `agate ext read`, `agate ext click "Label"`.
 
+## Optional Local Visual-Motor Model (`Dexter-1 0.8B` — opt-in GPU add-on)
+
+Separate from core Agate and your coding-agent planner. Always prefer DOM (`browser_*`) and Windows UIA (`agate os`) first; use Dexter **only** for pixel-only canvas apps, sliders, maps, or custom controls with no DOM/UIA refs.
+
+| Task | Command / Call |
+|---|---|
+| Check optional models | `agate model list` / `agate model status dexter` |
+| Install optional GPU model (~9 GB, ~2.6 GB VRAM) | `agate model add dexter` (or `agate install --with-dexter`) |
+| Verify GPU model + MCP chain | `agate model test dexter` |
+| Pixel-level mouse/drag action (CLI) | `agate dexter act "drag the slider to 75%"` |
+| Pixel-level mouse/drag action (MCP) | `browser_click_at({ instruction: "drag the slider to 75%" })` or `browser_screenshot({ grid: true })` + `browser_click_at({ x, y, toX, toY })` |
+| Remove optional model (keeps core Agate) | `agate model remove dexter` |
+
 ## If a result says
 
 - `[retry: safe, nothing was changed]`: fix the name/app and retry. A failed batch says which steps were already done: don't repeat them.

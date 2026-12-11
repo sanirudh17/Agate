@@ -245,7 +245,32 @@ const OBSERVE_EXPRESSION = String.raw`
     return '';
   };
 
-  const map = new Map();
+  const contextFor = (el, ownLabel) => {
+    const scope = el.closest && el.closest('dialog[open], [role="dialog"], [role="alertdialog"], tr, [role="row"], li, [role="listitem"], article, form, [role="region"]');
+    if (!scope || scope === el) return { context: '', inDialog: false };
+    const inDialog = Boolean(el.closest && el.closest('dialog[open], [role="dialog"], [role="alertdialog"], [role="alert"]'));
+    let label = clean(scope.getAttribute && (scope.getAttribute('aria-label') || scope.getAttribute('title')) || '');
+    if (!label) {
+      const h = scope.querySelector && scope.querySelector('h1, h2, h3, h4, th, [role="heading"], legend, strong');
+      if (h && !h.contains(el)) label = clean(h.innerText || h.textContent || '');
+    }
+    if (!label && (scope.tagName === 'TR' || scope.getAttribute?.('role') === 'row')) {
+      const firstCell = scope.querySelector && scope.querySelector('td, th, [role="cell"], [role="gridcell"]');
+      if (firstCell && !firstCell.contains(el)) label = clean(firstCell.innerText || '');
+    }
+    label = label.slice(0, 48);
+    if (!label || (ownLabel && label.toLowerCase() === ownLabel.toLowerCase())) return { context: '', inDialog };
+    return { context: label, inDialog };
+  };
+
+  // OpenCode refs.ts pattern: stable monotonic refs per document so existing elements
+  // keep their @eN ref across DOM mutations instead of shifting.
+  const map = window.__agentEls instanceof Map ? window.__agentEls : new Map();
+  const refByEl = window.__agentElRefMap instanceof WeakMap ? window.__agentElRefMap : new WeakMap();
+  let nextSeq = Number(window.__agentNextRef) || 0;
+  for (const [k, node] of map.entries()) {
+    if (!node || !node.isConnected) map.delete(k);
+  }
   const elements = [];
   const nodes = Array.from(document.querySelectorAll(SELECTOR));
   let index = 0;
@@ -270,7 +295,12 @@ const OBSERVE_EXPRESSION = String.raw`
     }
 
     index += 1;
-    const id = 'e' + index;
+    let id = refByEl.get(el);
+    if (!id) {
+      nextSeq += 1;
+      id = 'e' + nextSeq;
+      refByEl.set(el, id);
+    }
     map.set(id, el);
     el.setAttribute('data-agent-id', id);
 
@@ -278,12 +308,15 @@ const OBSERVE_EXPRESSION = String.raw`
     const isFieldControl = (tag === 'input' && !isButtonInput) || tag === 'textarea' || tag === 'select' || el.isContentEditable;
     let text = isFieldControl ? '' : clean(el.innerText || (isButtonInput ? el.value : ''));
     if (!text && !isFieldControl) text = clean(el.getAttribute('aria-label'));
+    const lbl = labelFor(el) || (isFileInput ? 'Attach file' : '');
+    const scopeInfo = contextFor(el, lbl || text);
 
     const checkedState = (type === 'checkbox' || type === 'radio')
       ? Boolean(el.checked)
       : (role === 'checkbox' || role === 'switch' || role === 'radio')
         ? el.getAttribute('aria-checked') === 'true'
         : null;
+    const expandedAttr = el.getAttribute('aria-expanded');
     const controlValue = isFileInput
       ? Array.from(el.files || []).map((f) => f.name).join(', ').slice(0, 140)
       : 'value' in el
@@ -299,7 +332,7 @@ const OBSERVE_EXPRESSION = String.raw`
       type: type || (el.isContentEditable ? 'contenteditable' : null),
       role: role || null,
       name: clean(el.getAttribute('name')) || null,
-      label: labelFor(el) || (isFileInput ? 'Attach file' : ''),
+      label: lbl,
       text: text.slice(0, 140),
       value: controlValue,
       placeholder: clean(el.getAttribute('placeholder')) || null,
@@ -308,6 +341,12 @@ const OBSERVE_EXPRESSION = String.raw`
       src: clean(el.getAttribute('src')) || null,
       selector: buildSelector(el),
       checked: checkedState,
+      ...(expandedAttr === 'true' || expandedAttr === 'false' ? { expanded: expandedAttr === 'true' } : {}),
+      ...(el.getAttribute('aria-selected') === 'true' ? { selected: true } : {}),
+      ...(el.getAttribute('aria-pressed') === 'true' ? { pressed: true } : {}),
+      ...(el.getAttribute('aria-invalid') === 'true' ? { invalid: true } : {}),
+      ...(scopeInfo.context ? { context: scopeInfo.context } : {}),
+      ...(scopeInfo.inDialog ? { inDialog: true } : {}),
       required: Boolean(el.required) || el.getAttribute('aria-required') === 'true',
       sensitive: type === 'password',
       disabled: Boolean(el.disabled) || el.getAttribute('aria-disabled') === 'true',
@@ -328,6 +367,8 @@ const OBSERVE_EXPRESSION = String.raw`
   }
 
   window.__agentEls = map;
+  window.__agentElRefMap = refByEl;
+  window.__agentNextRef = nextSeq;
   const sel = typeof window.getSelection === 'function' ? window.getSelection() : null;
   const selText = sel ? clean(sel.toString()).slice(0, 500) : '';
   const mainEl = document.querySelector('main, [role="main"], article') || document.body;
@@ -641,11 +682,20 @@ export class CdpDriver {
     }
 
     if (this.sessionId) {
+      // OpenCode child-targets.ts pattern: filter auto-attach strictly to iframe targets
+      // so Chromium never spawns wasted sessions for workers/extensions; fall back if unsupported.
       await this.#send("Target.setAutoAttach", {
         autoAttach: true,
         waitForDebuggerOnStart: false,
         flatten: true,
-      }).catch(() => {});
+        filter: [{ type: "iframe", exclude: false }, { exclude: true }],
+      }).catch(() =>
+        this.#send("Target.setAutoAttach", {
+          autoAttach: true,
+          waitForDebuggerOnStart: false,
+          flatten: true,
+        }).catch(() => {}),
+      );
     }
     return { ok: true, frames: this.#frameSessions.size };
   }

@@ -848,9 +848,50 @@
     return { left: x, top: y, right: x + r.width, bottom: y + r.height, width: r.width, height: r.height, x, y };
   }
 
+  // OpenCode refs.ts pattern: stable monotonic refs per document so existing elements keep their
+  // @eN ref across DOM mutations (modals, toasts, lazy rows) instead of shifting under the agent.
+  let stableRefByEl = new WeakMap();
+  let nextRefSeq = 0;
+  let refDocOriginPath = "";
+
+  function scopeContextFor(el, ownLabel) {
+    const scope = el.closest?.('dialog[open], [role="dialog"], [role="alertdialog"], tr, [role="row"], li, [role="listitem"], article, form, [role="region"]');
+    if (!scope || scope === el) return { context: "", inDialog: false };
+    const inDialog = Boolean(el.closest?.('dialog[open], [role="dialog"], [role="alertdialog"], [role="alert"]'));
+    let label = clean(scope.getAttribute?.("aria-label") || scope.getAttribute?.("title") || "");
+    if (!label) {
+      const h = scope.querySelector?.("h1, h2, h3, h4, th, [role='heading'], legend, strong");
+      if (h && !h.contains(el)) label = clean(h.innerText || h.textContent || "");
+    }
+    if (!label && (scope.tagName === "TR" || scope.getAttribute?.("role") === "row")) {
+      const firstCell = scope.querySelector?.("td, th, [role='cell'], [role='gridcell']");
+      if (firstCell && !firstCell.contains(el)) label = clean(firstCell.innerText || "");
+    }
+    label = label.slice(0, 48);
+    if (!label || (ownLabel && label.toLowerCase() === ownLabel.toLowerCase())) return { context: "", inDialog };
+    return { context: label, inDialog };
+  }
+
   function observePage(opts = {}) {
-    elementMap = new Map();
-    elementMetaMap = new Map();
+    const docKey = `${location.origin}${location.pathname}`;
+    if (refDocOriginPath && refDocOriginPath !== docKey) {
+      stableRefByEl = new WeakMap();
+      nextRefSeq = 0;
+      elementMap = new Map();
+      elementMetaMap = new Map();
+    } else {
+      for (const [k, node] of elementMap.entries()) {
+        if (!node || !node.isConnected) {
+          elementMap.delete(k);
+          elementMetaMap.delete(k);
+        }
+      }
+      if (elementMap.size > 4000) {
+        elementMap = new Map();
+        elementMetaMap = new Map();
+      }
+    }
+    refDocOriginPath = docKey;
     observedUrl = location.href;
     const elements = [];
     const nodes = collectDeepInteractiveNodes();
@@ -914,10 +955,17 @@
       }
 
       idx += 1;
-      const id = `e${idx}`;
+      let id = stableRefByEl.get(el);
+      if (!id) {
+        nextRefSeq += 1;
+        id = `e${nextRefSeq}`;
+        stableRefByEl.set(el, id);
+      }
       elementMap.set(id, el);
       elementMetaMap.set(id, { label: lbl, text: text.slice(0, 120), placeholder: ph || "", name: clean(el.getAttribute("name")) });
 
+      const scopeInfo = scopeContextFor(el, lbl || text);
+      const expandedAttr = el.getAttribute("aria-expanded");
       const checkedState =
         type === "checkbox" || type === "radio"
           ? Boolean(el.checked)
@@ -947,6 +995,12 @@
         placeholder: ph,
         href: tag === "a" ? el.getAttribute("href") : null,
         checked: checkedState,
+        ...(expandedAttr === "true" || expandedAttr === "false" ? { expanded: expandedAttr === "true" } : {}),
+        ...(el.getAttribute("aria-selected") === "true" ? { selected: true } : {}),
+        ...(el.getAttribute("aria-pressed") === "true" ? { pressed: true } : {}),
+        ...(el.getAttribute("aria-invalid") === "true" ? { invalid: true } : {}),
+        ...(scopeInfo.context ? { context: scopeInfo.context } : {}),
+        ...(scopeInfo.inDialog ? { inDialog: true } : {}),
         required: Boolean(el.required) || el.getAttribute("aria-required") === "true",
         sensitive: isSecretField(el),
         disabled: Boolean(el.disabled) || el.getAttribute("aria-disabled") === "true",
@@ -2879,14 +2933,30 @@
     }
     if (message?.type === "UA_CHECK_CONDITION") {
       const wantText = clean(message.text || "").toLowerCase();
+      const wantGone = clean(message.textGone || "").toLowerCase();
       const wantSelector = String(message.selector || "").trim();
-      let matched = Boolean(wantSelector || wantText);
+      const wantHidden = Boolean(message.hidden);
+      let matched = Boolean(wantSelector || wantText || wantGone);
       if (wantSelector) {
-        try { if (!document.querySelector(wantSelector)) matched = false; } catch { matched = false; }
+        try {
+          const found = document.querySelector(wantSelector);
+          if (wantHidden) {
+            if (found) {
+              const st = getComputedStyle(found);
+              const r = found.getBoundingClientRect();
+              if (st.display !== "none" && st.visibility !== "hidden" && r.width > 0 && r.height > 0) matched = false;
+            }
+          } else if (!found) {
+            matched = false;
+          }
+        } catch {
+          matched = false;
+        }
       }
-      if (matched && wantText) {
+      if (matched && (wantText || wantGone)) {
         const hay = clean(document.body?.innerText || "").toLowerCase();
-        if (!hay.includes(wantText)) matched = false;
+        if (wantText && !hay.includes(wantText)) matched = false;
+        if (wantGone && hay.includes(wantGone)) matched = false;
       }
       sendResponse({
         ok: true,
@@ -2898,19 +2968,35 @@
     }
     if (message?.type === "UA_WAIT_CONDITION") {
       const wantText = clean(message.text || "").toLowerCase();
+      const wantGone = clean(message.textGone || "").toLowerCase();
       const wantSelector = String(message.selector || "").trim();
+      const wantHidden = Boolean(message.hidden);
       const timeoutMs = Math.max(250, Math.min(30000, Number(message.timeoutMs) || 8000));
       const quietMs = Math.max(80, Math.min(2000, Number(message.quietMs) || 250));
       const t0 = performance.now();
       const matchesNow = () => {
         if (wantSelector) {
-          try { if (!document.querySelector(wantSelector)) return false; } catch { return false; }
+          try {
+            const found = document.querySelector(wantSelector);
+            if (wantHidden) {
+              if (found) {
+                const st = getComputedStyle(found);
+                const r = found.getBoundingClientRect();
+                if (st.display !== "none" && st.visibility !== "hidden" && r.width > 0 && r.height > 0) return false;
+              }
+            } else if (!found) {
+              return false;
+            }
+          } catch {
+            return false;
+          }
         }
-        if (wantText) {
+        if (wantText || wantGone) {
           const hay = clean(document.body?.innerText || "").toLowerCase();
-          if (!hay.includes(wantText)) return false;
+          if (wantText && !hay.includes(wantText)) return false;
+          if (wantGone && hay.includes(wantGone)) return false;
         }
-        return Boolean(wantSelector || wantText);
+        return Boolean(wantSelector || wantText || wantGone);
       };
       if (matchesNow()) {
         sendResponse({ ok: true, matched: true, waitedMs: 0, observation: observePage() });

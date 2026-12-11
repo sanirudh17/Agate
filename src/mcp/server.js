@@ -422,7 +422,7 @@ export const AGATE_MCP_TOOLS = [
     description: "Wait until text/selector/URL matches, or forHuman handoff clears.",
     inputSchema: {
       type: "object",
-      properties: { text: { type: "string" }, selector: { type: "string" }, urlContains: { type: "string" }, forHuman: { type: "boolean" }, show: { type: "boolean" }, timeoutMs: { type: "integer", description: "Default 8000." }, tabId: TAB, browser: BROWSER_PROP },
+      properties: { text: { type: "string" }, textGone: { type: "string" }, selector: { type: "string" }, hidden: { type: "boolean" }, urlContains: { type: "string" }, forHuman: { type: "boolean" }, show: { type: "boolean" }, timeoutMs: { type: "integer" }, tabId: TAB, browser: BROWSER_PROP },
     },
   },
   { name: "browser_press", description: "Press a key (Enter, Escape, Tab, ArrowDown...).", inputSchema: { type: "object", properties: { key: { type: "string" }, tabId: TAB, browser: BROWSER_PROP }, required: ["key"] } },
@@ -1219,7 +1219,9 @@ export function createAgateMcpHandler({
         "page.wait",
         {
           text: args.text || "",
+          textGone: args.textGone || "",
           selector: args.selector || "",
+          hidden: Boolean(args.hidden),
           urlContains: args.urlContains || "",
           quietMs: args.quietMs || 250,
           timeoutMs: args.timeoutMs || 8000,

@@ -104,8 +104,14 @@ export function formatBrowserSnapshot(perception, { interactiveOnly = true, incl
     }
     if (el.placeholder) parts.push(`placeholder=${quote(el.placeholder, 50)}`);
     if (el.checked !== null && el.checked !== undefined) parts.push(`checked=${el.checked}`);
+    if (el.expanded === true || el.expanded === false) parts.push(`expanded=${el.expanded}`);
+    if (el.selected === true) parts.push("selected");
+    if (el.pressed === true) parts.push("pressed");
+    if (el.invalid === true) parts.push("invalid");
+    if (el.required === true) parts.push("required");
     if (el.disabled) parts.push("disabled");
     if (el.readonly) parts.push("readonly");
+    if (el.context) parts.push(`in ${quote(el.context, 48)}`);
     if (el.frameOrigin) parts.push(`frame=${quote(el.frameOrigin, 40)}`);
     if (el.href) parts.push(`href=${quote(el.href, 60)}`);
     if (Array.isArray(el.options) && el.options.length) {

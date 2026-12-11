@@ -29,11 +29,21 @@ const SKILL_PATH = join(REPO_ROOT, "skill", "SKILL.md");
 const HELP = `Agate — Local-First Browser & Windows Desktop Computer-Use Agent
 
 Install, update, remove (npx @sanirudh17/agate install, or npx github:sanirudh17/Agate install):
-  agate install [--force] [--no-skill] [--no-mcp]
+  agate install [--force] [--no-skill] [--no-mcp] [--with-dexter]
                                          Copy Agate to ~/.agate/app, add the agate command, the skill and the MCP server to your agents
   agate update [--check] [--force]       Install the newest version (npm, else GitHub) and reload the extension
   agate uninstall [--purge]              Remove what install added (--purge: also notes and settings in ~/.agate)
   agate version                          Show the version
+
+Optional Local Visual-Motor Models (opt-in GPU add-ons; separate from your coding-agent planners):
+  agate model list [--json]              List optional local models and their install status
+  agate model add dexter [--dir <path>] [--cpu] [--skip-model]
+                                         Install optional Dexter-1 0.8B visual-motor model (~9 GB download, ~2.6 GB VRAM)
+  agate model status [dexter] [--json]   Show local visual-motor model readiness
+  agate model test [dexter] [--json]     Verify Agate <-> Dexter MCP handshake and run drawn-screen GPU inference check
+  agate model remove dexter              Remove the optional Dexter-1 0.8B installation (keeps core Agate untouched)
+  agate dexter act "<instruction>"       Delegate a short pixel-level mouse/drag task to Dexter-1 0.8B
+  agate atlas [list | clear [origin]]    Inspect or clear Agate's privacy-safe per-origin Site Atlas
 
 MCP Server & Live Extension Relay (strictly browser-only; Chrome default + any Chromium browser):
   agate bridge [--port <n>] [--model <id>]
@@ -940,6 +950,15 @@ async function main() {
   if (command === "install" || command === "setup") {
     const { install } = await import("./install/installer.js");
     install({}, { force: Boolean(args.force), skill: !args["no-skill"], mcp: !args["no-mcp"], source: typeof args.source === "string" ? args.source : null });
+    if (args["with-dexter"]) {
+      const { installDexterModel } = await import("./motor/dexter.js");
+      const res = await installDexterModel({
+        dir: typeof args.dir === "string" ? args.dir : null,
+        cpu: Boolean(args.cpu),
+        skipModel: Boolean(args["skip-model"]),
+      });
+      if (!res.ok) throw new Error(res.error || "Optional Dexter-1 install failed");
+    }
     return 0;
   }
   if (command === "update" || command === "upgrade") {
@@ -966,15 +985,108 @@ async function main() {
     console.log(`agate ${packageVersion(REPO_ROOT)}${m ? ` (installed ${m.version} in ${m.app})` : ""}`);
     return 0;
   }
-  if (command === "dexter") {
-    const sub = String(args._[1] || "status").toLowerCase();
-    const { detectDexterInstallation, DexterMotorClient } = await import("./motor/dexter.js");
+  if (command === "model" || command === "models") {
+    const sub = String(args._[1] || "list").toLowerCase();
+    const target = String(args._[2] || "dexter").toLowerCase();
+    const {
+      detectDexterInstallation,
+      installDexterModel,
+      listOptionalModels,
+      testDexterModel,
+      uninstallDexterModel,
+    } = await import("./motor/dexter.js");
+
+    if (sub === "list") {
+      const models = await listOptionalModels();
+      if (args.json) {
+        console.log(JSON.stringify({ role: "optional-local-models", models }, null, 2));
+      } else {
+        console.log("Optional local models (opt-in add-ons — separate from coding-agent planners like Claude/Codex/OpenCode):");
+        for (const m of models) {
+          console.log(`- ${m.id} (${m.name}, ${m.hfRepo}) [${m.installed ? "INSTALLED" : "NOT INSTALLED"}]`);
+          console.log(`    role:         ${m.role}`);
+          console.log(`    purpose:      ${m.summary}`);
+          console.log(`    requirements: ${m.requirements}`);
+          if (m.installed && m.status?.command) console.log(`    launcher:     ${m.status.command}`);
+          else console.log(`    install:      agate model add ${m.id}`);
+        }
+      }
+      return 0;
+    }
+    if (target !== "dexter" && target !== "dexter-1") {
+      throw new Error(`Unknown optional model "${target}". Available optional models: dexter`);
+    }
+    if (sub === "add" || sub === "install") {
+      const res = await installDexterModel({
+        dir: typeof args.dir === "string" ? args.dir : null,
+        cpu: Boolean(args.cpu),
+        skipModel: Boolean(args["skip-model"]),
+        registerClaude: Boolean(args["register-claude"]),
+      });
+      if (args.json) console.log(JSON.stringify(res, null, 2));
+      if (!res.ok) throw new Error(res.error || "Failed to install Dexter-1 0.8B");
+      return 0;
+    }
+    if (sub === "remove" || sub === "uninstall") {
+      const res = uninstallDexterModel({ dir: typeof args.dir === "string" ? args.dir : null });
+      if (args.json) console.log(JSON.stringify(res, null, 2));
+      return 0;
+    }
     if (sub === "status") {
       const info = await detectDexterInstallation();
       if (args.json) {
         console.log(JSON.stringify(info, null, 2));
       } else {
-        console.log(`Dexter-1 0.8B: ${info.available ? "AVAILABLE" : "NOT INSTALLED"} (${info.mode})`);
+        console.log(`Optional Local Visual-Motor Model — Dexter-1 0.8B: ${info.available ? "AVAILABLE" : "NOT INSTALLED"} (${info.mode})`);
+        if (info.installDir) console.log(`  dir:      ${info.installDir}`);
+        if (info.command) console.log(`  launcher: ${info.command}`);
+        if (info.serverUrl) console.log(`  server:   ${info.serverUrl} (${info.serverReachable ? "online" : "offline"})`);
+        console.log(`  note:     ${info.hint}`);
+      }
+      return info.available ? 0 : 1;
+    }
+    if (sub === "test") {
+      const res = await testDexterModel({ skipDrawnScreen: Boolean(args["skip-gpu"]) });
+      if (args.json) console.log(JSON.stringify(res, null, 2));
+      return res.ok ? 0 : 1;
+    }
+    throw new Error("Usage: agate model [list | add dexter | status [dexter] | test [dexter] | remove dexter]");
+  }
+  if (command === "dexter") {
+    const sub = String(args._[1] || "status").toLowerCase();
+    const {
+      detectDexterInstallation,
+      DexterMotorClient,
+      installDexterModel,
+      testDexterModel,
+      uninstallDexterModel,
+    } = await import("./motor/dexter.js");
+    if (sub === "install" || sub === "add") {
+      const res = await installDexterModel({
+        dir: typeof args.dir === "string" ? args.dir : null,
+        cpu: Boolean(args.cpu),
+        skipModel: Boolean(args["skip-model"]),
+        registerClaude: Boolean(args["register-claude"]),
+      });
+      if (!res.ok) throw new Error(res.error || "Failed to install Dexter-1 0.8B");
+      return 0;
+    }
+    if (sub === "uninstall" || sub === "remove") {
+      uninstallDexterModel({ dir: typeof args.dir === "string" ? args.dir : null });
+      return 0;
+    }
+    if (sub === "test") {
+      const res = await testDexterModel({ skipDrawnScreen: Boolean(args["skip-gpu"]) });
+      if (args.json) console.log(JSON.stringify(res, null, 2));
+      return res.ok ? 0 : 1;
+    }
+    if (sub === "status") {
+      const info = await detectDexterInstallation();
+      if (args.json) {
+        console.log(JSON.stringify(info, null, 2));
+      } else {
+        console.log(`Optional Local Visual-Motor Model — Dexter-1 0.8B: ${info.available ? "AVAILABLE" : "NOT INSTALLED"} (${info.mode})`);
+        if (info.installDir) console.log(`  dir:      ${info.installDir}`);
         if (info.command) console.log(`  launcher: ${info.command}`);
         if (info.serverUrl) console.log(`  server:   ${info.serverUrl} (${info.serverReachable ? "online" : "offline"})`);
         console.log(`  note:     ${info.hint}`);
@@ -997,7 +1109,7 @@ async function main() {
         await client.close();
       }
     }
-    throw new Error("Usage: agate dexter [status | act <instruction>]");
+    throw new Error("Usage: agate dexter [status | install | test | act <instruction> | uninstall]");
   }
   if (command === "atlas") {
     const sub = String(args._[1] || "list").toLowerCase();

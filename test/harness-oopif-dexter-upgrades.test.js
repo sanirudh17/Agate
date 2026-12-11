@@ -9,8 +9,15 @@ import { execFileSync } from "node:child_process";
 import { formatBrowserSnapshot, parseFrameRef } from "../src/browser/snapshot.js";
 import { classifyPageVerdict, findClosestElements } from "../src/browser/verdict.js";
 import { buildStructuralLocator, isSafeStructureValue, SiteAtlas } from "../src/core/site-atlas.js";
-import { detectDexterInstallation, DexterMotorClient } from "../src/motor/dexter.js";
-import { startAcpBridge } from "../src/daemon/acp-bridge.js";
+import {
+  detectDexterInstallation,
+  DexterMotorClient,
+  installDexterModel,
+  listOptionalModels,
+  readModelsManifest,
+  uninstallDexterModel,
+} from "../src/motor/dexter.js";
+import { startAcpBridge, pruneObservationForTask } from "../src/daemon/acp-bridge.js";
 import { AGATE_MCP_TOOLS, createAgateMcpHandler } from "../src/mcp/server.js";
 import { CdpDriver, launchChrome, resolveChromePath } from "../src/browser/cdp-driver.js";
 
@@ -502,5 +509,180 @@ test("live headless Chromium CDP: OOPIF cross-origin iframe observe + click, and
     parentServer.closeAllConnections?.();
     childServer.close();
     parentServer.close();
+  }
+});
+
+test("optional model CLI/installer cleanly separates Dexter-1 0.8B from core Agate in models.json", async () => {
+  const fakeHome = mkdtempSync(join(tmpdir(), "agate-model-opt-"));
+  const origAgateHome = process.env.AGATE_HOME;
+  process.env.AGATE_HOME = join(fakeHome, ".agate");
+  try {
+    const before = await listOptionalModels({ env: {}, homeDir: fakeHome, existsFn: () => false, probeFn: async () => false });
+    assert.equal(before.length, 1);
+    assert.equal(before[0].id, "dexter");
+    assert.equal(before[0].role, "local-visual-motor");
+    assert.equal(before[0].installed, false);
+
+    // Missing prerequisite reports a clean error without touching disk
+    const missRes = await installDexterModel({
+      homeDir: fakeHome,
+      platform: "win32",
+      runImpl: (cmd, args) => (args[0] === "uv" ? { code: 1, stdout: "", stderr: "" } : { code: 0, stdout: "ok", stderr: "" }),
+      log: () => {},
+    });
+    assert.equal(missRes.ok, false);
+    assert.equal(missRes.code, "MISSING_PREREQUISITE");
+
+    // Mock successful Windows opt-in install writes ~/.agate/models.json separately
+    const calls = [];
+    const okRes = await installDexterModel({
+      homeDir: fakeHome,
+      platform: "win32",
+      cpu: true,
+      skipModel: true,
+      runImpl: (cmd, args) => {
+        calls.push({ cmd, args });
+        if (cmd === "git" && args[0] === "clone") {
+          const target = args[2];
+          mkdirSync(join(target, ".git"), { recursive: true });
+          writeFileSync(join(target, "dexter.exe"), "stub", "utf8");
+        }
+        return { code: 0, stdout: "ok", stderr: "" };
+      },
+      log: () => {},
+    });
+    assert.equal(okRes.ok, true);
+    const psCall = calls.find((c) => c.cmd === "powershell.exe");
+    assert.ok(psCall, "Expected powershell.exe install.ps1 call");
+    assert.ok(psCall.args.includes("-TorchIndex"));
+    assert.ok(psCall.args.includes("https://download.pytorch.org/whl/cpu"));
+    assert.ok(psCall.args.includes("-SkipModel"));
+
+    const manifest = readModelsManifest(fakeHome);
+    assert.equal(manifest.models.dexter.role, "local-visual-motor");
+
+    const detected = await detectDexterInstallation({ env: {}, homeDir: fakeHome, probeFn: async () => false });
+    assert.equal(detected.available, true);
+    assert.equal(detected.role, "local-visual-motor");
+
+    // Clean uninstall removes the model dir and manifest entry
+    const un = uninstallDexterModel({ homeDir: fakeHome, platform: "win32", log: () => {} });
+    assert.equal(un.ok, true);
+    assert.equal(un.removedDir, true);
+    assert.equal(readModelsManifest(fakeHome).models.dexter, undefined);
+
+    // SKILL.md properly distinguishes the optional GPU visual-motor model from core DOM/UIA tools
+    const skillText = readFileSync("skill/SKILL.md", "utf8");
+    assert.match(skillText, /Optional Local Visual-Motor Model/);
+    assert.match(skillText, /agate model add dexter/);
+  } finally {
+    if (origAgateHome === undefined) delete process.env.AGATE_HOME;
+    else process.env.AGATE_HOME = origAgateHome;
+    rmSync(fakeHome, { recursive: true, force: true });
+  }
+});
+
+test("OpenCode upgrades: row/dialog context, ARIA flags, dialog pruning priority, and textGone/hidden wait", async () => {
+  // 1. formatBrowserSnapshot renders OpenCode ARIA flags + enclosing row/dialog context
+  const snap = formatBrowserSnapshot({
+    url: "https://booking.example.com/results",
+    title: "Hotels",
+    elements: [
+      { id: "e1", tag: "button", role: "button", label: "Select", context: "Hotel Alpha", expanded: false },
+      { id: "e2", tag: "button", role: "button", label: "Select", context: "Hotel Beta", selected: true },
+      { id: "e3", tag: "input", role: "textbox", label: "Email", invalid: true, required: true, inDialog: true },
+    ],
+    text: "Results",
+  });
+  assert.match(snap, /\[@e1\].*expanded=false.*in "Hotel Alpha"/);
+  assert.match(snap, /\[@e2\].*selected.*in "Hotel Beta"/);
+  assert.match(snap, /\[@e3\].*invalid required/);
+
+  // 2. pruneObservationForTask preserves open dialog controls (OpenCode rank 1) even on crowded pages
+  const crowded = Array.from({ length: 100 }, (_, i) => ({
+    id: `e${i + 1}`,
+    tag: "a",
+    role: "link",
+    label: `Nav link ${i + 1}`,
+    rect: { x: 0, y: 10, width: 80, height: 20 },
+  }));
+  crowded.push({
+    id: "e101",
+    tag: "button",
+    role: "button",
+    label: "Confirm modal",
+    inDialog: true,
+    rect: { x: 300, y: 600, width: 120, height: 36 },
+  });
+  const pruned = pruneObservationForTask({ url: "https://example.com", elements: crowded, text: "" }, "finish action", 20);
+  assert.ok(pruned.elements.some((e) => e.id === "e101"), "Dialog control must survive pruning");
+
+  // 3. MCP browser_wait forwards textGone & hidden cleanly
+  const seen = [];
+  const mcp = createAgateMcpHandler({
+    relayCaller: async (cmd, args) => {
+      seen.push({ cmd, args });
+      return { ok: true, matched: true, waitedMs: 120, tabId: 4 };
+    },
+  });
+  try {
+    const res = await mcp.handleRpc({
+      jsonrpc: "2.0",
+      id: 9,
+      method: "tools/call",
+      params: { name: "browser_wait", arguments: { textGone: "Loading...", selector: ".spinner", hidden: true } },
+    });
+    assert.match(res.result.content[0].text, /"matched":true/);
+    assert.equal(seen[0].args.textGone, "Loading...");
+    assert.equal(seen[0].args.hidden, true);
+  } finally {
+    mcp.close();
+  }
+});
+
+test("live headless Chromium CDP: stable monotonic refs survive DOM insertion + row context disambiguation", async (t) => {
+  const chromePath = resolveChromePath();
+  if (!chromePath) {
+    t.skip("No local Chrome/Edge binary found");
+    return;
+  }
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    res.end(`<!doctype html><html><body>
+      <div id="top"></div>
+      <table>
+        <tr><td>Hotel Alpha</td><td><button id="b1">Select</button></td></tr>
+        <tr><td>Hotel Beta</td><td><button id="b2">Select</button></td></tr>
+      </table>
+      <button id="insertBtn" onclick="const b=document.createElement('button');b.textContent='Banner Close';document.getElementById('top').appendChild(b);">Insert Banner</button>
+    </body></html>`);
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const browser = await launchChrome({ headless: true });
+  let driver = null;
+  try {
+    driver = await CdpDriver.connect(browser.wsUrl);
+    await driver.open(`http://127.0.0.1:${server.address().port}/`, { waitUntil: "load" });
+    const obs1 = await driver.observe({ includeOopif: false });
+    const alpha1 = obs1.elements.find((e) => e.context === "Hotel Alpha");
+    const beta1 = obs1.elements.find((e) => e.context === "Hotel Beta");
+    const insertBtn = obs1.elements.find((e) => /Insert Banner/.test(e.text || e.label || ""));
+    assert.ok(alpha1 && beta1 && insertBtn, "Expected row-disambiguated buttons");
+
+    // Insert a brand-new button ABOVE the table and re-observe
+    await driver.click(insertBtn.id);
+    const obs2 = await driver.observe({ includeOopif: false });
+    const alpha2 = obs2.elements.find((e) => e.context === "Hotel Alpha");
+    const beta2 = obs2.elements.find((e) => e.context === "Hotel Beta");
+    const banner = obs2.elements.find((e) => /Banner Close/.test(e.text || e.label || ""));
+    assert.ok(banner, "New banner button discovered");
+    assert.equal(alpha2.id, alpha1.id, "Hotel Alpha Select ref must stay stable after DOM insertion");
+    assert.equal(beta2.id, beta1.id, "Hotel Beta Select ref must stay stable after DOM insertion");
+    assert.notEqual(banner.id, alpha1.id);
+  } finally {
+    try { driver?.cdp?.close?.(); } catch {}
+    await browser.close();
+    server.closeAllConnections?.();
+    server.close();
   }
 });

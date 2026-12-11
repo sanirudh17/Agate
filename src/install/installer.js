@@ -297,6 +297,7 @@ export function install(overrides = {}, { force = false, skill = true, mcp = tru
   L("Browser extension (once): open edge://extensions or chrome://extensions, turn on Developer mode,");
   L(`  click "Load unpacked" and choose: ${join(ctx.appDir, "extension")}`);
   L("Then start the bridge: agate bridge     Update later: agate update     Remove: agate uninstall");
+  L("Optional local visual-motor model (Dexter-1 0.8B for canvas/pixel UI, ~9 GB GPU add-on): agate model add dexter");
   return { ctx, manifest, copied, shims, skills, mcp: mcpNow };
 }
 

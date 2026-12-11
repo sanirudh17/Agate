@@ -3910,16 +3910,26 @@ async function handleRelayCommand(command, args = {}) {
     }
     const res = await sendTabMessage(
       tabId,
-      { type: "UA_WAIT_CONDITION", text: args.text || "", selector: args.selector || "", quietMs: args.quietMs || 250, timeoutMs },
+      {
+        type: "UA_WAIT_CONDITION",
+        text: args.text || "",
+        textGone: args.textGone || "",
+        selector: args.selector || "",
+        hidden: Boolean(args.hidden),
+        quietMs: args.quietMs || 250,
+        timeoutMs,
+      },
       timeoutMs + 2500,
     );
     // If tab is hidden/backgrounded (user switched apps or tabs), drive deterministic polling from the
     // MV3 Service Worker (never throttled!) instead of bailing out early with matched:false!
     if (res?.background && !res?.matched) {
       const wantText = String(args.text || "").trim();
+      const wantGone = String(args.textGone || "").trim();
       const wantSelector = String(args.selector || "").trim();
+      const wantHidden = Boolean(args.hidden);
       const t0 = Date.now();
-      if (!wantText && !wantSelector) {
+      if (!wantText && !wantGone && !wantSelector) {
         const settleMs = Math.max(120, Math.min(2000, Number(args.quietMs) || 250));
         await new Promise((r) => setTimeout(r, settleMs));
         const obs = (await sendTabMessage(tabId, { type: "UA_OBSERVE" }, 5000).catch(() => null))?.observation;
@@ -3930,7 +3940,7 @@ async function handleRelayCommand(command, args = {}) {
         await new Promise((r) => setTimeout(r, 150));
         const chk = await sendTabMessage(
           tabId,
-          { type: "UA_CHECK_CONDITION", text: wantText, selector: wantSelector, includeObs: true },
+          { type: "UA_CHECK_CONDITION", text: wantText, textGone: wantGone, selector: wantSelector, hidden: wantHidden, includeObs: true },
           5000,
         ).catch(() => null);
         if (chk?.matched) {
