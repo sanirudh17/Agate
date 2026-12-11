@@ -4,8 +4,8 @@ import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { basename, extname, resolve } from "node:path";
 import { CdpDriver, launchChrome } from "../browser/cdp-driver.js";
-import { classifyPageVerdict } from "../browser/verdict.js";
-import { executeBrowserVisualAct } from "../motor/dexter.js";
+import { classifyPageVerdict, findClosestElements } from "../browser/verdict.js";
+import { detectDexterInstallation, executeBrowserVisualAct } from "../motor/dexter.js";
 import { extractDocumentText, isRichDocumentFile } from "../core/doc-extract.js";
 import { detectHandoffGate, fenceUntrustedContent, PROMPT_INJECTION_FENCE_RULE } from "../core/security.js";
 import { extractYouTubeVideoId, fetchYouTubeTranscript } from "../core/youtube.js";
@@ -59,7 +59,7 @@ export const AGATE_MCP_INSTRUCTIONS = [
   "Agate drives the user's real, logged-in browser (browser only, never the desktop). Pick the one obvious tool and call it; don't plan or re-check.",
   "- Read a page: browser_open({ url, read: true }). Several pages: browser_read_batch({ urls }).",
   "- One fact on a long page (a review, a row, a section): browser_find({ text }) instead of reading or scrolling it all.",
-  "- Act: browser_click / browser_type by visible label (target); no snapshot needed first.",
+  "- Act: browser_click / browser_type by visible label (target); no snapshot needed first. When optional Dexter-1 0.8B is installed, browser_click({ target }) and browser_click_at({ instruction }) prioritize Dexter-1 first (strictly in-tab, auto GPU->CPU fallback) and fall back automatically to DOM if unavailable or on failure.",
   "- Forms or 2+ steps: ONE browser_batch; add read:true when you need the result. Files: browser_upload({ filePath }). Fill every required field from the user's data; never invent values.",
   "- Wait for something: browser_wait({ text|selector|urlContains }), never sleep.",
   "- Results are verified: ok:true means it happened. Snapshot again only on STALE_REF or when you need refs.",
@@ -478,6 +478,7 @@ export function createAgateMcpHandler({
   const lastShotHashByTab = new Map();
   let cdpChrome = null;
   let cdpDriver = null;
+  const cdpRefMeta = new Map();
   let cdpBrowserName = null;
   let cdpOverlayHideTimer = null;
 
@@ -589,6 +590,10 @@ export function createAgateMcpHandler({
     }
     if (name === "browser_snapshot") {
       const obs = await driver.observe();
+      for (const el of obs?.elements || []) {
+        const k = stripAt(el.id || el.ref);
+        if (k) cdpRefMeta.set(k, { role: el.role || el.tag || "", label: el.label || el.text || el.placeholder || el.name || "" });
+      }
       return { content: [{ type: "text", text: formatDiffOrFullSnapshot(1, obs, Boolean(args.full)) }] };
     }
     if (name === "browser_read") {
@@ -662,8 +667,15 @@ export function createAgateMcpHandler({
       }
       return { content: [{ type: "text", text: fenceUntrustedContent(blocks.join("\n\n"), "read-batch") }] };
     }
-    const fastObserve = () =>
-      driver.observe({ includeAx: false, includeDomSnapshot: false, includeScreenshot: false, includeOopif: false });
+    const rememberCdpRefs = (obs) => {
+      for (const el of obs?.elements || []) {
+        const k = stripAt(el.id || el.ref);
+        if (k) cdpRefMeta.set(k, { role: el.role || el.tag || "", label: el.label || el.text || el.placeholder || el.name || "" });
+      }
+      return obs;
+    };
+    const fastObserve = async () =>
+      rememberCdpRefs(await driver.observe({ includeAx: false, includeDomSnapshot: false, includeScreenshot: false, includeOopif: false }));
     const resolveDirectOrObserve = async (elementId, target, cacheBox = null) => {
       const rawId = stripAt(elementId);
       if (rawId && /^(?:f\d+)?e\d+$/i.test(rawId)) return rawId;
@@ -674,6 +686,21 @@ export function createAgateMcpHandler({
       }
       return resolveCdpTargetId(obs, elementId, target);
     };
+    const runWithStaleRebind = async (id, targetHint, execFn) => {
+      try {
+        return { res: await execFn(id), rebound: null };
+      } catch (err) {
+        const isStale = err?.code === "STALE_REF" || /STALE_REF|no longer on the page|not found/i.test(String(err?.message || ""));
+        if (!isStale) throw err;
+        const meta = cdpRefMeta.get(stripAt(id));
+        const query = String(targetHint || meta?.label || "").trim();
+        if (!query) throw err;
+        const fresh = await fastObserve();
+        const newId = resolveCdpTargetId(fresh, "", query);
+        if (!newId) throw err;
+        return { res: await execFn(newId), rebound: `@${stripAt(id)}->@${newId}` };
+      }
+    };
     const fastPostState = async () =>
       driver
         .evaluate("({ url: location.href, title: document.title, elementCount: window.__agentEls?.size || 0 })")
@@ -683,28 +710,62 @@ export function createAgateMcpHandler({
         });
 
     if (name === "browser_click") {
-      const id = await resolveDirectOrObserve(args.elementId, args.target);
-      if (!id) throw new Error(`Element "${args.elementId || args.target}" not found`);
-      const res = await driver.domClick(id, {
+      const clickOpts = {
         button: args.button || "left",
         clickCount: Number(args.clickCount) || 1,
         modifiers: Array.isArray(args.modifiers) ? args.modifiers : [],
-      });
+      };
+      // Dexter-First Priority: when optional Dexter-1 0.8B is installed and a natural-language target is given
+      // (no explicit @eN ref, preferDexter !== false), execute via Dexter first strictly inside the tab;
+      // if Dexter is not installed or fails, automatically fall back to DOM click + STALE_REF auto-rebind.
+      if (!args.elementId && args.target && args.preferDexter !== false && args.autoVisual !== false) {
+        const dex = await detectDexterInstallation().catch(() => ({ available: false }));
+        if (dex?.available) {
+          const vres = await executeBrowserVisualAct(driver, `Click "${String(args.target).trim()}"`).catch(() => null);
+          if (vres?.ok) {
+            const postState = await fastPostState();
+            return { content: [{ type: "text", text: JSON.stringify({ ...vres, dexterFirst: true, postState }) }] };
+          }
+        }
+      }
+      const obsBox = { obs: null };
+      const id = await resolveDirectOrObserve(args.elementId, args.target, obsBox);
+      if (!id) {
+        const closest = findClosestElements(obsBox.obs?.elements || [], String(args.target || args.elementId || ""), 5);
+        throw new Error(
+          `Element "${args.elementId || args.target}" not found${closest.length ? `. Closest: ${closest.map((c) => `${c.ref} [${c.role}] ${c.label}`).join(", ")}` : ""}`,
+        );
+      }
+      const { res, rebound } = await runWithStaleRebind(id, args.target, (eid) => driver.domClick(eid, clickOpts));
       const postState = await fastPostState();
-      return { content: [{ type: "text", text: JSON.stringify({ ...res, postState }) }] };
+      return { content: [{ type: "text", text: JSON.stringify({ ...res, ...(rebound ? { rebound } : {}), postState }) }] };
     }
     if (name === "browser_type") {
-      const id = await resolveDirectOrObserve(args.elementId, args.target);
-      if (!id) throw new Error(`Element "${args.elementId || args.target}" not found`);
-      const res = await driver.domType(id, String(args.text ?? ""), { clear: args.clear !== false, submit: Boolean(args.submit) });
+      const obsBox = { obs: null };
+      const id = await resolveDirectOrObserve(args.elementId, args.target, obsBox);
+      if (!id) {
+        const closest = findClosestElements(obsBox.obs?.elements || [], String(args.target || args.elementId || ""), 5);
+        throw new Error(
+          `Element "${args.elementId || args.target}" not found${closest.length ? `. Closest: ${closest.map((c) => `${c.ref} [${c.role}] ${c.label}`).join(", ")}` : ""}`,
+        );
+      }
+      const { res, rebound } = await runWithStaleRebind(id, args.target, (eid) =>
+        driver.domType(eid, String(args.text ?? ""), { clear: args.clear !== false, submit: Boolean(args.submit) }),
+      );
       const postState = await fastPostState();
-      return { content: [{ type: "text", text: JSON.stringify({ ...res, postState }) }] };
+      return { content: [{ type: "text", text: JSON.stringify({ ...res, ...(rebound ? { rebound } : {}), postState }) }] };
     }
     if (name === "browser_select") {
-      const id = await resolveDirectOrObserve(args.elementId, args.target);
-      if (!id) throw new Error(`Element "${args.elementId || args.target}" not found`);
-      const res = await driver.selectOption(id, String(args.value ?? ""));
-      return { content: [{ type: "text", text: JSON.stringify(res) }] };
+      const obsBox = { obs: null };
+      const id = await resolveDirectOrObserve(args.elementId, args.target, obsBox);
+      if (!id) {
+        const closest = findClosestElements(obsBox.obs?.elements || [], String(args.target || args.elementId || ""), 5);
+        throw new Error(
+          `Element "${args.elementId || args.target}" not found${closest.length ? `. Closest: ${closest.map((c) => `${c.ref} [${c.role}] ${c.label}`).join(", ")}` : ""}`,
+        );
+      }
+      const { res, rebound } = await runWithStaleRebind(id, args.target, (eid) => driver.selectOption(eid, String(args.value ?? "")));
+      return { content: [{ type: "text", text: JSON.stringify({ ...res, ...(rebound ? { rebound } : {}) }) }] };
     }
     if (name === "browser_upload") {
       const absPath = resolve(String(args.filePath || ""));
@@ -1087,6 +1148,68 @@ export function createAgateMcpHandler({
       return { content: [{ type: "text", text: fenceUntrustedContent(blocks.join("\n\n"), "read-batch") }] };
     }
     if (name === "browser_click") {
+      const useDexterFirst =
+        !args.elementId &&
+        Boolean(args.target) &&
+        args.preferDexter !== false &&
+        (relayCaller === callExtensionRelay || args.preferDexter === true);
+      if (useDexterFirst) {
+        const dex = await detectDexterInstallation().catch(() => ({ available: false }));
+        if (dex?.available) {
+          try {
+            const shot = await relayCaller("page.screenshot", { tabId: args.tabId, format: "png" }, relayOpts);
+            if (shot?.data) {
+              const base = String(bridgeUrl).replace(/\/+$/, "");
+              const r = await fetch(`${base}/motor/predict`, {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({
+                  imageBase64: shot.data,
+                  instruction: `Click "${String(args.target).trim()}"`,
+                  viewportWidth: shot.viewport?.width,
+                  viewportHeight: shot.viewport?.height,
+                }),
+                signal: AbortSignal.timeout(150000),
+              });
+              const pred = await r.json().catch(() => null);
+              if (pred?.ok && Array.isArray(pred.actions) && pred.actions.length) {
+                const dispatched = [];
+                for (const a of pred.actions) {
+                  if (a.type === "drag") {
+                    await relayCaller("page.dragAt", { x1: a.x1, y1: a.y1, x2: a.x2, y2: a.y2, tabId: shot.tabId ?? args.tabId }, relayOpts);
+                    dispatched.push(a);
+                  } else if (a.type === "click") {
+                    await relayCaller("page.clickAt", { x: a.x, y: a.y, ...(a.button === "right" ? { button: "right" } : {}), tabId: shot.tabId ?? args.tabId }, relayOpts);
+                    dispatched.push(a);
+                  }
+                }
+                if (dispatched.length) {
+                  return {
+                    content: [
+                      {
+                        type: "text",
+                        text: JSON.stringify({
+                          ok: true,
+                          dexterFirst: true,
+                          mode: "browser-tab-image",
+                          model: "Dexter-1-0.8B",
+                          ...(pred.device ? { device: pred.device } : {}),
+                          ...(pred.fallbackFrom ? { fallbackFrom: pred.fallbackFrom } : {}),
+                          target: String(args.target),
+                          actions: dispatched,
+                          inferenceSeconds: pred.inferenceSeconds,
+                        }),
+                      },
+                    ],
+                  };
+                }
+              }
+            }
+          } catch {
+            /* Fall back seamlessly to DOM page.click below */
+          }
+        }
+      }
       const res = await relayCaller(
         "page.click",
         {

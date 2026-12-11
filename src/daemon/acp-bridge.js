@@ -53,7 +53,8 @@ const UIA_FALLBACK_TOOLS_DOC = [
 ].join("\n");
 
 const DEXTER_MOTOR_TOOLS_DOC = [
-  '- page.visualAct({ instruction, region? }): Delegate a short pixel-level mouse/drag/slider task (e.g. "drag the slider to 75%") to the local Dexter-1 0.8B visual-motor model.',
+  '- DEXTER-FIRST VISUAL-MOTOR PRIORITY (Dexter-1 0.8B is installed): prefer `page.visualAct({ instruction })` as your FIRST choice for mouse clicks, drags, sliders, toggles, dropdowns, modals, and canvas widgets (runs strictly inside the browser tab, zero OS touch). Fall back to DOM `page.click` / `page.type` / `page.select` only if `page.visualAct` fails or for multi-field text entry.',
+  '- page.visualAct({ instruction, region? }): Execute a visual-motor click or drag (e.g. "Click the Apply button", "Drag the volume slider to 75%") via Dexter-1 0.8B (auto GPU -> CPU fallback).',
 ].join("\n");
 
 const STOP_WORDS = new Set([

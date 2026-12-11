@@ -37,9 +37,9 @@ Each word is one control: quote multi-word names (`"Multiply by"`), or a lone `b
 
 No MCP: `agate ext open <url>`, `agate ext read`, `agate ext click "Label"`.
 
-## Optional Local Visual-Motor Model (`Dexter-1 0.8B` — opt-in GPU add-on)
+## Optional Local Visual-Motor Model (`Dexter-1 0.8B` — opt-in add-on, Dexter-First Priority when installed)
 
-Separate from core Agate and your coding-agent planner. Always prefer DOM (`browser_*`) and Windows UIA (`agate os`) first; use Dexter **only** for pixel-only canvas apps, sliders, maps, or custom controls with no DOM/UIA refs.
+Separate from core Agate and your coding-agent planner. **When Dexter-1 0.8B is installed, it is the FIRST choice** for mouse clicks, drags, sliders, modals, and interactive UI across Browser MCP, Agent Browser, and Computer-Use (with automatic GPU -> CPU fallback across all systems). If Dexter is **not installed** or a visual action fails, Agate **automatically falls back** to DOM (`browser_*`) and Windows UIA (`agate os`).
 
 | Task | Command / Call |
 |---|---|

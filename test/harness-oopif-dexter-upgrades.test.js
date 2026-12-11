@@ -803,6 +803,8 @@ test("Electron/OS worker & browser/MCP speed optimizations preserve all safety i
   assert.match(pyWorker, /def detect_best_device/, "Dexter worker must auto-detect CUDA/MPS/CPU");
   assert.match(pyWorker, /_launch_server_on\("cpu"/, "Dexter worker must auto-fall back to CPU if GPU server fails");
   assert.match(pyWorker, /fallbackFrom/, "Dexter worker must honestly report fallbackFrom when CPU fallback triggers");
+  assert.match(mcpSrc, /dexterFirst:\s*true/, "Browser MCP must prioritize Dexter-1 first when installed with automatic DOM fallback");
+  assert.match(cuSrc, /dexterFirst:\s*true/, "Computer-Use os.clickRef must prioritize Dexter-1 first when installed with automatic UIA fallback");
 });
 
 test("downloadHfModelFast supports custom HF_ENDPOINT mirrors and falls back cleanly when a proxy rejects Range requests", async () => {

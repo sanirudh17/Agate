@@ -20,7 +20,7 @@ export const DESKTOP_TOOLS_DOC = [
   '- Excel shows the sheet\'s cells under "Cells:" (row numbers, column letters): read values there; no scrolling or Name Box needed.',
   '- Office in the background: Excel: desktop.fill a cell by its name ("B6", text "=SUM(B2:B5)") or click it, then desktop.type/key (Enter, Tab, arrows) work; Word: desktop.key Ctrl+End then desktop.type text and Enter add text at the cursor. desktop.key Ctrl+S saves in Excel, Word and PowerPoint.',
   '- desktop.scroll({ to }): Bring a control or text into view by name ("About", "Windows specifications"), or "end" / "top". Use it for anything below the visible part of a page; clicking a Pane does not scroll.',
-  '- desktop.visualAct({ instruction, app? }): Delegate a short pixel-level click/drag on a canvas or custom-rendered Windows/Electron app (where UIA has no named control) to optional local Dexter-1 0.8B.',
+  '- desktop.visualAct({ instruction, app? }): FIRST CHOICE when optional local Dexter-1 0.8B is installed — pixel-level click/drag on Windows & Electron apps (auto GPU -> CPU fallback). Fall back to UIA desktop.click/desktop.fill if unavailable or for bulk background text entry.',
   '- desktop.wait({ text, timeoutMs?: 8000 }): Wait until text appears in the app.  desktop.read({ query? }): Fresh controls and text of the app.',
   '- A value you need but do not see in DESKTOP APP (an edition, a version, a total): desktop.read({ query: "<its label>" }) searches the whole page, off-screen too, and returns the label with the value after it. Never guess a value.',
   '- Optional app on any desktop.* action ({ app: "Notepad" }) switches the target window. Batch several desktop.* actions in one `actions` array (e.g. click Seven, Plus, Two, Equals) — they run in one trip.',

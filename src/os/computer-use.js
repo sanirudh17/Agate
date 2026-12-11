@@ -247,9 +247,7 @@ export function createComputerUseTools({
     }
   };
 
-  return {
-    worker,
-    tools: [
+  const toolsList = [
       {
         name: "os.windows",
         description: "List visible top-level desktop windows with hwnd, title, and bounds.",
@@ -353,11 +351,32 @@ export function createComputerUseTools({
         permission: "os",
         input: {
           type: "object",
-          properties: { ref: { type: "string", minLength: 1 }, app: { type: "string" }, delivery: { type: "string", enum: ["auto", "background", "foreground"] }, waitForWindow: { type: "boolean" } },
+          properties: {
+            ref: { type: "string", minLength: 1 },
+            app: { type: "string" },
+            delivery: { type: "string", enum: ["auto", "background", "foreground"] },
+            waitForWindow: { type: "boolean" },
+            preferDexter: { type: "boolean" },
+          },
           required: ["ref"],
         },
-        handler: async ({ ref, app = "", delivery = "auto", waitForWindow = false }) => {
+        handler: async ({ ref, app = "", delivery = "auto", waitForWindow = false, preferDexter = true }) => {
           ensureWindows();
+          const isExplicitRef = /^@?[dt]\d+$/i.test(String(ref || "").trim());
+          // Dexter-First Priority for named desktop clicks when installed (never overrides explicit @dN refs
+          // or background-only delivery); automatically falls back to Windows UIA if unavailable or on failure.
+          if (!isExplicitRef && preferDexter !== false && delivery !== "background") {
+            const dex = await detectDexterInstallation().catch(() => ({ available: false }));
+            if (dex?.available) {
+              const visualTool = toolsList.find((t) => t.name === "os.visualAct");
+              if (visualTool) {
+                const vres = await visualTool
+                  .handler({ instruction: `Click "${String(ref).trim()}"`, app, mode: "auto" })
+                  .catch(() => null);
+                if (vres?.ok) return { ...vres, dexterFirst: true };
+              }
+            }
+          }
           return worker.call("clickRef", { ref, app, delivery, waitForWindow });
         },
       },
@@ -776,6 +795,6 @@ export function createComputerUseTools({
           }
         },
       },
-    ],
-  };
+    ];
+  return { worker, tools: toolsList };
 }
