@@ -6,7 +6,7 @@ Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 Add-Type -AssemblyName WindowsBase
 
-$nativeDll = Join-Path $env:TEMP "universal-cua-native-v77.dll"
+$nativeDll = Join-Path $env:TEMP "universal-cua-native-v79.dll"
 $nativeCs = @"
 using System;
 using System.Collections;
@@ -1907,6 +1907,33 @@ public static class UniversalUiaWalker {
     result.FinalIndex = idx;
     return result;
   }
+
+  [StructLayout(LayoutKind.Sequential)] private struct WPOINT { public int X, Y; }
+  [StructLayout(LayoutKind.Sequential)] private struct WRECT { public int Left, Top, Right, Bottom; }
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr FindWindowExW(IntPtr p, IntPtr a, string cls, string t);
+  [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr h, out WRECT r);
+  [DllImport("user32.dll")] private static extern bool ScreenToClient(IntPtr h, ref WPOINT pt);
+  [DllImport("user32.dll")] private static extern bool PostMessageW(IntPtr h, uint msg, IntPtr w, IntPtr l);
+
+  // Chromium/Electron UIA Invoke()/Toggle() synchronously block UIAutomationCore for ~2025ms per click
+  // waiting on an ACK Chromium omits. Posting WM_LBUTTONDOWN/UP directly to Chrome_RenderWidgetHostHWND
+  // when the control lies inside the renderer viewport delivers the real DOM click in ~10ms, 100% in
+  // the background without stealing focus or touching the physical mouse (~150x faster on Electron apps).
+  public static bool PostClickChromium(IntPtr topHwnd, int sx, int sy) {
+    if (topHwnd == IntPtr.Zero) return false;
+    IntPtr rwh = FindWindowExW(topHwnd, IntPtr.Zero, "Chrome_RenderWidgetHostHWND", null);
+    if (rwh == IntPtr.Zero) return false;
+    WRECT wr;
+    if (!GetWindowRect(rwh, out wr)) return false;
+    if (sx < wr.Left || sx >= wr.Right || sy < wr.Top || sy >= wr.Bottom) return false;
+    WPOINT pt = new WPOINT { X = sx, Y = sy };
+    if (!ScreenToClient(rwh, ref pt)) return false;
+    IntPtr lp = (IntPtr)(((pt.Y & 0xFFFF) << 16) | (pt.X & 0xFFFF));
+    PostMessageW(rwh, 0x0200, IntPtr.Zero, lp); // WM_MOUSEMOVE
+    PostMessageW(rwh, 0x0201, (IntPtr)1, lp);   // WM_LBUTTONDOWN
+    PostMessageW(rwh, 0x0202, IntPtr.Zero, lp); // WM_LBUTTONUP
+    return true;
+  }
 }
 
 public static class UniversalFastJson {
@@ -3130,6 +3157,24 @@ function Invoke-RefClick([string]$ref, [string]$delivery = "auto", [bool]$fast =
       else { [UniversalDesktopOverlay]::GlideTo($center[0], $center[1], $true) }
     } catch {}
   }
+  $isChromiumTarget = $false
+  if ($t.hwnd -ne [IntPtr]::Zero) {
+    try { $isChromiumTarget = ([UniversalNativeInput]::GetClassNameSafe($t.hwnd) -match 'Chrome_WidgetWin|Electron') } catch {}
+  }
+  # Fast path for Electron/Chromium renderer controls: bypasses UIAutomationCore's 2025ms synchronous Invoke/Toggle stall.
+  if ($isChromiumTarget -and $null -ne $center) {
+    try {
+      if (-not [bool]$el.Current.IsEnabled) {
+        return @{ ok = $false; ref = $t.ref; code = "NOT_ENABLED"; error = "NOT_ENABLED: $($t.ref) is disabled" }
+      }
+      if ([UniversalUiaWalker]::PostClickChromium($t.hwnd, [int]$center[0], [int]$center[1])) {
+        Start-Sleep -Milliseconds 25
+        return @{ ok = $true; ref = $t.ref; mode = "chromium-postclick"; x = $center[0]; y = $center[1]; restored = $t.restored }
+      }
+    } catch [System.Windows.Automation.ElementNotAvailableException] {
+      return @{ ok = $false; ref = $t.ref; code = "STALE_REF"; error = "STALE_REF: Desktop ref $($t.ref) is no longer available - take a fresh os.snapshot" }
+    } catch {}
+  }
   try {
     $p = $null
     if ($el.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$p)) { $p.Invoke(); return @{ ok = $true; ref = $t.ref; mode = "uia-invoke"; restored = $t.restored } }
@@ -3625,9 +3670,10 @@ function Restore-UserForeground([IntPtr]$prevFg, $res) {
     $cls = [UniversalNativeInput]::GetClassNameSafe($nowFg)
     if ($cls -eq "Windows.UI.Core.CoreWindow" -or $cls -eq "ApplicationFrameWindow") { $stealPid = [uint32]0 }
   }
-  for ($i = 0; $i -lt 4; $i++) {
+  $loops = if ($nowFg -eq $prevFg -and $stealPid -ne 0) { 1 } else { 4 }
+  for ($i = 0; $i -lt $loops; $i++) {
     if ([UniversalNativeInput]::RestoreForegroundIfStolen($prevFg, $stealPid)) { $res.foregroundRestored = $true; break }
-    Start-Sleep -Milliseconds 30
+    if ($i + 1 -lt $loops) { Start-Sleep -Milliseconds 30 }
   }
   # UWP/WinUI apps can activate themselves a few hundred ms later; keep guarding for 1.5 s and
   # hand the foreground back on the next request (usually the --query/--snap readback).

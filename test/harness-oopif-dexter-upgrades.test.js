@@ -872,6 +872,7 @@ test("Dexter direct in-process runner, 1024x768 + TF32, multi-core CPU, shared d
 
   const ps1 = readFileSync("src/os/win32-uia-worker.ps1", "utf8");
   assert.match(ps1, /public static class UniversalUiaWalker/, "Windows OS worker must include compiled C# UniversalUiaWalker");
+  assert.match(ps1, /public static bool PostClickChromium/, "Windows OS worker must bypass Chromium/Electron 2025ms UIA Invoke stall via background PostClickChromium");
   assert.match(ps1, /public static class UniversalFastJson/, "Windows OS worker must include compiled C# UniversalFastJson serializer");
   assert.match(ps1, /\[UniversalUiaWalker\]::Walk\(/, "Take-UiaSnapshot must invoke compiled C# UniversalUiaWalker with PS fallback");
 
