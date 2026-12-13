@@ -3842,6 +3842,41 @@ function Start-AppInBackground([string]$app, [string]$title, [bool]$allowLaunch 
   return $r
 }
 
+$script:protectedOverlayRx = '(?i)(?:\bconsent\b|credentialuibroker|\blockapp\b|\blogonui\b|1password|onepassword|bitwarden|keepass|dashlane|lastpass|proton\s*pass|nordpass|enpass|roboform|windows\s+security|user\s+account\s+control)'
+$script:fgProcCache = @{}
+function Test-ProtectedForegroundOverlay {
+  try {
+    $fg = [UniversalNativeInput]::GetForegroundWindow()
+    if ($fg -eq [IntPtr]::Zero) { return $null }
+    $len = [UniversalNativeInput]::GetWindowTextLength($fg)
+    $title = ""
+    if ($len -gt 0 -and $len -lt 512) {
+      $sb = New-Object System.Text.StringBuilder ($len + 2)
+      [void][UniversalNativeInput]::GetWindowText($fg, $sb, $sb.Capacity)
+      $title = $sb.ToString()
+    }
+    if ($title -and ($title -match $script:protectedOverlayRx)) {
+      return "PROTECTED_SURFACE: Protected foreground window '$title' is active — complete it manually."
+    }
+    $fpid = [uint32][UniversalNativeInput]::PidOf($fg)
+    if ($fpid -gt 0) {
+      $pname = $script:fgProcCache[$fpid]
+      if (-not $pname) {
+        try {
+          $p = [System.Diagnostics.Process]::GetProcessById([int]$fpid)
+          $pname = [string]$p.ProcessName
+          if ($script:fgProcCache.Count -gt 64) { $script:fgProcCache.Clear() }
+          $script:fgProcCache[$fpid] = $pname
+        } catch {}
+      }
+      if ($pname -and ($pname -match $script:protectedOverlayRx)) {
+        return "PROTECTED_SURFACE: Protected foreground process '$pname' is active — complete it manually."
+      }
+    }
+  } catch {}
+  return $null
+}
+
 try { [UniversalDesktopOverlay]::SetAgent([string]$env:AGATE_SESSION) } catch {}
 try { [UniversalNativeInput]::StartSentinel() } catch {}
 try { [AgatePresence]::Start() } catch {}
@@ -3863,6 +3898,14 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
       $out = @{ id = $id; ok = $true; result = @{ ok = $false; code = "STOPPED_BY_USER"; error = $script:stoppedError } } | ConvertTo-Json -Compress -Depth 4
       [Console]::Out.WriteLine($out); [Console]::Out.Flush()
       continue
+    }
+    if ($req.op -in @("click", "clickRef", "fillRef", "type", "key", "paste", "drag", "scroll", "batch")) {
+      $protReason = Test-ProtectedForegroundOverlay
+      if ($protReason) {
+        $out = @{ id = $id; ok = $true; result = @{ ok = $false; code = "PROTECTED_SURFACE"; forHuman = $true; retryable = $false; error = $protReason } } | ConvertTo-Json -Compress -Depth 4
+        [Console]::Out.WriteLine($out); [Console]::Out.Flush()
+        continue
+      }
     }
     $sentinelOp = $req.delivery -ne "foreground" -and $req.op -notin @("focus", "windows", "screenshot", "clipboard", "ping", "close", "stop", "stopState")
     if ($sentinelOp) {
@@ -4442,6 +4485,8 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
           try {
           if ([AgatePresence]::StopActive()) {
             $sres = @{ ok = $false; code = "STOPPED_BY_USER"; error = $script:stoppedError }
+          } elseif ($sop -in @("click", "clickRef", "fillRef", "type", "key", "paste", "drag", "scroll") -and ($protStep = Test-ProtectedForegroundOverlay)) {
+            $sres = @{ ok = $false; code = "PROTECTED_SURFACE"; forHuman = $true; retryable = $false; error = $protStep }
           } elseif ($sop -eq "clickRef") {
             # The same control clicked again in one batch ("next month" x3, "+" x5): let the app's
             # animation settle first, or the repeat lands mid-transition and is dropped.

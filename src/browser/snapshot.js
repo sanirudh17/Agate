@@ -41,8 +41,36 @@ function browserRoleFor(el) {
   return el.tag || "element";
 }
 
+export function stripSnapshotNoise(value) {
+  return String(value ?? "")
+    .replace(/\[cursor=pointer\]/gi, "")
+    .replace(/[\u200B-\u200D\uFEFF]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Filter console and network diagnostics to only actionable signals:
+ * warning/error console logs and failed (>=400 or transport error) network requests.
+ */
+export function filterCompactDiagnostics({ consoleEntries = [], networkEntries = [], maxConsole = 12, maxNetwork = 12 } = {}) {
+  const consoleErrors = (Array.isArray(consoleEntries) ? consoleEntries : [])
+    .filter((c) => {
+      const lvl = String(c?.level || c?.type || "").toLowerCase();
+      return lvl === "error" || lvl === "warning" || lvl === "warn" || lvl === "exception";
+    })
+    .slice(-maxConsole);
+  const failedNetwork = (Array.isArray(networkEntries) ? networkEntries : [])
+    .filter((n) => {
+      const status = Number(n?.status || 0);
+      return Boolean(n?.failed || n?.errorText || n?.error) || status >= 400;
+    })
+    .slice(-maxNetwork);
+  return { consoleErrors, failedNetwork };
+}
+
 function quote(value, max = 80) {
-  const clean = String(value ?? "").replace(/\s+/g, " ").trim();
+  const clean = stripSnapshotNoise(value);
   if (!clean) return '""';
   const clipped = clean.length > max ? `${clean.slice(0, max)}…` : clean;
   return JSON.stringify(clipped);
@@ -52,7 +80,10 @@ function quote(value, max = 80) {
  * Format a browser perception object into a compact `agent-browser`-style
  * interactive snapshot tree with `@eN` refs.
  */
-export function formatBrowserSnapshot(perception, { interactiveOnly = true, includeText = true, textLimit = 1200 } = {}) {
+export function formatBrowserSnapshot(
+  perception,
+  { interactiveOnly = true, includeText = true, textLimit = 1200, compact = false, maxChars = 14000 } = {},
+) {
   if (!perception) return "(empty observation)";
   const lines = [];
   lines.push(`URL: ${perception.url ?? ""}`);
@@ -131,16 +162,46 @@ export function formatBrowserSnapshot(perception, { interactiveOnly = true, incl
     }
   }
 
-  if (includeText && perception.text) {
+  const skipDuplicateText = compact && (elements.length >= 6 || Boolean(perception.axSummary?.nodes?.length));
+  if (includeText && perception.text && !skipDuplicateText) {
     // Line breaks stay: appended sections (joined table rows, image text) are one item per line.
-    const excerpt = String(perception.text).replace(/[^\S\n]+/g, " ").replace(/ ?\n\s*/g, "\n").trim().slice(0, textLimit);
+    const effectiveLimit = compact ? Math.min(textLimit, 400) : textLimit;
+    const excerpt = String(perception.text)
+      .replace(/\[cursor=pointer\]/gi, "")
+      .replace(/[^\S\n]+/g, " ")
+      .replace(/ ?\n\s*/g, "\n")
+      .trim()
+      .slice(0, effectiveLimit);
     if (excerpt) {
       lines.push("");
       lines.push(`Visible text: ${excerpt}`);
     }
   }
 
-  return lines.join("\n");
+  if (perception.consoleErrors || perception.failedNetwork || perception.console || perception.network) {
+    const diag = filterCompactDiagnostics({
+      consoleEntries: perception.consoleErrors ?? perception.console ?? [],
+      networkEntries: perception.failedNetwork ?? perception.network ?? [],
+    });
+    if (diag.consoleErrors.length) {
+      lines.push(`Console warnings/errors (${diag.consoleErrors.length}):`);
+      for (const c of diag.consoleErrors) {
+        lines.push(`  [${c.level || c.type || "error"}] ${stripSnapshotNoise(c.text || c.message || "").slice(0, 140)}`);
+      }
+    }
+    if (diag.failedNetwork.length) {
+      lines.push(`Failed network (${diag.failedNetwork.length}):`);
+      for (const n of diag.failedNetwork) {
+        lines.push(`  ${n.status || "ERR"} ${n.method || "GET"} ${String(n.url || "").slice(0, 120)}${n.errorText ? ` (${n.errorText})` : ""}`);
+      }
+    }
+  }
+
+  const out = lines.join("\n");
+  if (compact && maxChars > 0 && out.length > maxChars) {
+    return `${out.slice(0, maxChars)}\n... [truncated to ${maxChars} chars]`;
+  }
+  return out;
 }
 
 /**

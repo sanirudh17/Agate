@@ -11,6 +11,7 @@ import {
   isSharedDexterWarm,
   warmSharedDexterImageMotor,
 } from "../motor/dexter.js";
+import { checkHardDenyDesktopTarget } from "../core/security.js";
 
 const WORKER_SCRIPT = join(dirname(fileURLToPath(import.meta.url)), "win32-uia-worker.ps1");
 
@@ -249,6 +250,30 @@ export function createComputerUseTools({
     }
   };
 
+  let osGeneration = 0;
+  const osBatchResultsById = new Map();
+
+  const assertAllowedDesktopTarget = ({ app = "", title = "" } = {}) => {
+    const deny = checkHardDenyDesktopTarget({ app, title });
+    if (deny) {
+      const err = new Error(`PROTECTED_SURFACE: ${deny.reason}`);
+      err.code = "PROTECTED_SURFACE";
+      err.forHuman = true;
+      throw err;
+    }
+  };
+
+  const recordOsBatch = (batchId, result) => {
+    const key = String(batchId || "").trim();
+    if (!key) return;
+    osBatchResultsById.set(key, result);
+    while (osBatchResultsById.size > 100) {
+      const oldest = osBatchResultsById.keys().next().value;
+      if (!oldest) break;
+      osBatchResultsById.delete(oldest);
+    }
+  };
+
   const toolsList = [
       {
         name: "os.windows",
@@ -278,7 +303,10 @@ export function createComputerUseTools({
         },
         handler: async ({ app = "", query = "", rootRef = "", disableDiffing = false, maxDepth = 5, maxNodes = 120 } = {}) => {
           ensureWindows();
-          return worker.call("snapshot", { app, query, rootRef, disableDiffing, maxDepth, maxNodes }, 20000);
+          assertAllowedDesktopTarget({ app });
+          const res = await worker.call("snapshot", { app, query, rootRef, disableDiffing, maxDepth, maxNodes }, 20000);
+          osGeneration += 1;
+          return res && typeof res === "object" ? { ...res, generation: res.generation ?? res.gen ?? osGeneration } : res;
         },
       },
       {
@@ -364,6 +392,7 @@ export function createComputerUseTools({
         },
         handler: async ({ ref, app = "", delivery = "auto", waitForWindow = false, preferDexter = true }) => {
           ensureWindows();
+          assertAllowedDesktopTarget({ app });
           const isExplicitRef = /^@?[dt]\d+$/i.test(String(ref || "").trim());
           // Dexter-First Priority when Dexter-1 is already warm (0ms cold launch!); if Dexter is installed
           // but still warming up in the background, kick off background warm() and execute immediately via
@@ -404,6 +433,7 @@ export function createComputerUseTools({
         },
         handler: async ({ ref, app = "", text, delivery = "auto" }) => {
           ensureWindows();
+          assertAllowedDesktopTarget({ app });
           return worker.call("fillRef", { ref, app, text, delivery });
         },
       },
@@ -421,6 +451,7 @@ export function createComputerUseTools({
         },
         handler: async ({ title, launchIfMissing = false }) => {
           ensureWindows();
+          assertAllowedDesktopTarget({ title });
           return worker.call("focus", { title, launchIfMissing: Boolean(launchIfMissing) });
         },
       },
@@ -438,6 +469,7 @@ export function createComputerUseTools({
         },
         handler: async ({ app, title }) => {
           ensureWindows();
+          assertAllowedDesktopTarget({ app, title });
           return worker.call("launch", { app, ...(title ? { title } : {}) }, 15000);
         },
       },
@@ -456,6 +488,7 @@ export function createComputerUseTools({
         },
         handler: async ({ query, app = "Chrome", match }) => {
           ensureWindows();
+          assertAllowedDesktopTarget({ app });
           return worker.call("omnibox", { query, app, ...(match ? { match } : {}) }, 15000);
         },
       },
@@ -469,19 +502,46 @@ export function createComputerUseTools({
           properties: {
             steps: { type: "array" },
             delivery: { type: "string", enum: ["auto", "background", "foreground"] },
+            batchId: { type: "string" },
           },
           required: ["steps"],
         },
-        handler: async ({ steps, delivery = "auto" }) => {
+        handler: async ({ steps, delivery = "auto", batchId = "" }) => {
           ensureWindows();
-          const prepared = (Array.isArray(steps) ? steps : []).map((step) => {
+          const bKey = String(batchId || "").trim();
+          if (bKey && osBatchResultsById.has(bKey)) {
+            const cached = osBatchResultsById.get(bKey);
+            return cached && typeof cached === "object" ? { ...cached, replayedFromBatchId: true } : cached;
+          }
+          const rawSteps = Array.isArray(steps) ? steps : [];
+          for (const step of rawSteps) {
+            if (step && typeof step === "object") {
+              assertAllowedDesktopTarget({ app: step.app, title: step.title });
+            }
+          }
+          const prepared = rawSteps.map((step) => {
             if (step?.op === "key" && typeof step.key === "string" && step.vk === undefined) {
               const parsed = parseKeyChord(step.key);
               return { ...step, ...parsed };
             }
             return step;
           });
-          return worker.call("batch", { steps: prepared, delivery }, 30000);
+          const res = await worker.call("batch", { steps: prepared, delivery }, 30000);
+          osGeneration += 1;
+          let enriched = res;
+          if (res && typeof res === "object") {
+            const list = Array.isArray(res.results) ? res.results : [];
+            const failIdx = list.findIndex((r) => r && r.ok === false);
+            const completedCount = failIdx >= 0 ? failIdx : list.filter((r) => r?.ok !== false).length;
+            enriched = {
+              ...res,
+              generation: osGeneration,
+              completedCount,
+              ...(failIdx >= 0 ? { failedIndex: failIdx } : {}),
+            };
+          }
+          if (bKey) recordOsBatch(bKey, enriched);
+          return enriched;
         },
       },
       {
@@ -719,6 +779,7 @@ export function createComputerUseTools({
         },
         handler: async ({ app, path } = {}) => {
           ensureWindows();
+          assertAllowedDesktopTarget({ app });
           return worker.call("screenshot", { ...(app ? { app } : {}), ...(path ? { path } : {}) }, 20000);
         },
       },
@@ -739,6 +800,7 @@ export function createComputerUseTools({
         },
         handler: async ({ instruction, app = "", mode = "auto", timeoutMs = 60000 } = {}) => {
           ensureWindows();
+          assertAllowedDesktopTarget({ app });
           const prompt = String(instruction ?? "").trim();
           if (!prompt) return { ok: false, code: "INVALID_INSTRUCTION", error: "instruction is required" };
           const info = await detectDexterInstallation();

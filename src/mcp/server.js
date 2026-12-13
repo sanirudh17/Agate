@@ -6,10 +6,11 @@ import { basename, dirname, extname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { packageVersion } from "../install/installer.js";
 import { CdpDriver, launchChrome } from "../browser/cdp-driver.js";
+import { filterCompactDiagnostics, stripSnapshotNoise } from "../browser/snapshot.js";
 import { classifyPageVerdict, findClosestElements } from "../browser/verdict.js";
 import { closeSharedDexterImageMotor, detectDexterInstallation, executeBrowserVisualAct, isSharedDexterWarm, warmSharedDexterImageMotor } from "../motor/dexter.js";
 import { extractDocumentText, isRichDocumentFile } from "../core/doc-extract.js";
-import { detectHandoffGate, fenceUntrustedContent, PROMPT_INJECTION_FENCE_RULE } from "../core/security.js";
+import { checkHardDenyBrowserUrl, detectHandoffGate, fenceUntrustedContent, PROMPT_INJECTION_FENCE_RULE } from "../core/security.js";
 import { extractYouTubeVideoId, fetchYouTubeTranscript } from "../core/youtube.js";
 import { preferredAgateBrowser } from "../core/agate-browser.js";
 import { bringBrowserWindowToFront, withBrowserWindowUnderneath } from "../os/window-peek.js";
@@ -106,6 +107,14 @@ const BROWSER_EXECUTABLES = {
     `${LOCAL_APP_DATA}\\Vivaldi\\Application\\vivaldi.exe`,
     "C:\\Program Files\\Vivaldi\\Application\\vivaldi.exe",
   ],
+  dia: [
+    `${LOCAL_APP_DATA}\\Dia\\Application\\dia.exe`,
+    "/Applications/Dia.app/Contents/MacOS/Dia",
+  ],
+  arc: [
+    `${LOCAL_APP_DATA}\\Arc\\Application\\Arc.exe`,
+    "/Applications/Arc.app/Contents/MacOS/Arc",
+  ],
 };
 
 export function normalizeBrowserName(raw) {
@@ -113,6 +122,8 @@ export function normalizeBrowserName(raw) {
   if (!s || s === "google chrome" || s === "chromium") return "chrome";
   if (s === "msedge" || s === "microsoft edge") return "edge";
   if (s === "brave browser") return "brave";
+  if (s === "dia browser") return "dia";
+  if (s === "arc browser") return "arc";
   return s;
 }
 
@@ -290,59 +301,89 @@ export async function callExtensionRelay(
   return resp.data.result;
 }
 
-export function formatSnapshotText(tabId, obs, { full = false } = {}) {
+export function formatSnapshotText(tabId, obs, { full = false, generation = null } = {}) {
   if (!obs) return `Tab ${tabId}: (empty observation)`;
   const handoff = obs.handoff?.required ? obs.handoff : detectHandoffGate(obs);
   const allEls = Array.isArray(obs.elements) ? obs.elements : [];
 
-  // Ultra-compact snapshot: cap default interactive dump so dense pages
-  // (like Hacker News) stay ~3.5k-4.5k chars instead of bloating context to 20k+ chars!
+  // Ultra-compact snapshot: strip cursor/whitespace noise, omit duplicate Page text when
+  // interactive controls already represent the page, and cap dense pages tightly.
   const maxItems = full ? 140 : 65;
-  const maxExcerpt = full ? 2400 : 900;
   const lines = [];
-  let charBudget = full ? 14000 : 4200;
+  let charBudget = full ? 13600 : 3400;
 
   for (const el of allEls.slice(0, maxItems)) {
     const id = el.id || el.ref || "";
     const tag = el.role || el.tag || "el";
-    const text = String(el.label || el.text || el.placeholder || el.name || "").replace(/\s+/g, " ").trim().slice(0, full ? 100 : 72);
+    const text = stripSnapshotNoise(el.label || el.text || el.placeholder || el.name || "").slice(0, full ? 100 : 68);
     const val = el.value ? ` val=${JSON.stringify(String(el.value).slice(0, 48))}` : "";
     const chk = el.checked ? " [x]" : "";
+    if (!text && !val && !chk && (tag === "generic" || tag === "none" || tag === "div" || tag === "span")) continue;
     const line = `  @${id} [${tag}] ${text}${val}${chk}`;
     if (!full && charBudget - line.length < 0 && lines.length >= 20) break;
     lines.push(line);
     charBudget -= line.length + 1;
   }
 
-  const omitted = allEls.length - lines.length;
+  const omitted = Math.max(0, allEls.length - lines.length);
+  const genTag = typeof generation === "number" ? ` (gen=${generation})` : "";
   const header = [
-    `Tab #${tabId}: ${obs.title || "(untitled)"}`,
+    `Tab #${tabId}${genTag}: ${stripSnapshotNoise(obs.title || "(untitled)")}`,
     `URL: ${obs.url || ""}`,
     ...(handoff ? [`HANDOFF REQUIRED [${handoff.kind}]: ${handoff.reason}`] : []),
     `Elements (${lines.length}${omitted > 0 ? ` of ${allEls.length}; pass full:true for all` : ""}):`,
   ];
-  const excerpt = obs.text ? `\nPage text:\n${String(obs.text).slice(0, maxExcerpt)}` : "";
-  const body = [...header, ...lines].join("\n") + excerpt;
+
+  // Omit redundant page text dump on interactive-heavy pages (cuts ~40-60% tokens); keep excerpt on text-heavy pages or handoff walls.
+  let excerpt = "";
+  if (obs.text) {
+    const cleanText = stripSnapshotNoise(obs.text);
+    const skipDuplicate = !full && !handoff && lines.length >= 12;
+    if (cleanText && !skipDuplicate) {
+      const maxExcerpt = full ? 2000 : lines.length >= 6 ? 320 : 850;
+      excerpt = `\nPage text:\n${cleanText.slice(0, maxExcerpt)}`;
+    }
+  }
+
+  const diagLines = [];
+  if (obs.consoleErrors || obs.failedNetwork || obs.console || obs.network) {
+    const diag = filterCompactDiagnostics({
+      consoleEntries: obs.consoleErrors ?? obs.console ?? [],
+      networkEntries: obs.failedNetwork ?? obs.network ?? [],
+      maxConsole: 8,
+      maxNetwork: 8,
+    });
+    for (const c of diag.consoleErrors) {
+      diagLines.push(`  [console:${c.level || c.type || "error"}] ${stripSnapshotNoise(c.text || c.message || "").slice(0, 120)}`);
+    }
+    for (const n of diag.failedNetwork) {
+      diagLines.push(`  [net:${n.status || "ERR"}] ${n.method || "GET"} ${String(n.url || "").slice(0, 100)}`);
+    }
+  }
+  const diagBlock = diagLines.length ? `\nDiagnostics (${diagLines.length}):\n${diagLines.join("\n")}` : "";
+  const rawBody = [...header, ...lines].join("\n") + excerpt + diagBlock;
+  const maxTotal = full ? 14000 : 5200;
+  const body = rawBody.length > maxTotal ? `${rawBody.slice(0, maxTotal)}\n... [truncated]` : rawBody;
   return fenceUntrustedContent(body, `tab-${tabId}`);
 }
 
-const BROWSER_PROP = { type: "string", description: "Only if the user names one." };
-const DIALOG_PROP = { type: "string", enum: ["dismiss", "accept"], description: "Answer for a JS confirm/prompt it opens (default dismiss)." };
+const BROWSER_PROP = { type: "string", description: "Only if user names one." };
+const DIALOG_PROP = { type: "string", enum: ["dismiss", "accept"], description: "Confirm/prompt answer (default dismiss)." };
 const TAB = { type: "integer" };
 const REF = { type: "string", description: "@eN" };
-const TARGET = { type: "string", description: "Visible label, instead of a ref" };
-const SNAP = { type: "boolean", description: "Also return the @eN snapshot." };
-const READ = { type: "boolean", description: "Also return the page text." };
-const ISOLATED = { type: "boolean", description: "Use a clean, logged-out test browser instead of the user's." };
+const TARGET = { type: "string", description: "Visible label" };
+const SNAP = { type: "boolean", description: "Also return @eN snapshot." };
+const READ = { type: "boolean", description: "Also return page text." };
+const ISOLATED = { type: "boolean", description: "Use clean, zero-extension local Chromium." };
 
 export const AGATE_MCP_TOOLS = [
   { name: "browser_tabs", description: "List open tabs.", inputSchema: { type: "object", properties: { browser: BROWSER_PROP } } },
   {
     name: "browser_open",
-    description: "Open a URL in a new tab. Add read or snapshot to inspect it in the same call.",
+    description: "Open a URL in a new tab. Add read or snapshot to inspect in one call.",
     inputSchema: {
       type: "object",
-      properties: { url: { type: "string" }, read: READ, snapshot: SNAP, show: { type: "boolean", description: "Open in the user's own window and switch to it. Default: Agate's background window." }, isolated: ISOLATED, browser: BROWSER_PROP },
+      properties: { url: { type: "string" }, read: READ, snapshot: SNAP, show: { type: "boolean", description: "Open in user's window. Default: background." }, isolated: ISOLATED, browser: BROWSER_PROP },
       required: ["url"],
     },
   },
@@ -353,16 +394,16 @@ export const AGATE_MCP_TOOLS = [
   },
   {
     name: "browser_switch_tab",
-    description: "Make a tab the current one (never focuses the window unless focus:true).",
+    description: "Switch active tab (never focuses window unless focus:true).",
     inputSchema: { type: "object", properties: { tabId: { type: "integer" }, focus: { type: "boolean" }, browser: BROWSER_PROP }, required: ["tabId"] },
   },
   { name: "browser_close_tab", description: "Close a tab.", inputSchema: { type: "object", properties: { tabId: { type: "integer" }, browser: BROWSER_PROP }, required: ["tabId"] } },
   {
     name: "browser_snapshot",
-    description: "Interactive elements as @eN refs plus page text. Repeat calls return only what changed unless full:true.",
+    description: "Compact @eN refs + page text. Repeat calls return diff unless full:true.",
     inputSchema: { type: "object", properties: { tabId: TAB, full: { type: "boolean" }, browser: BROWSER_PROP } },
   },
-  { name: "browser_read", description: "Clean page text: use this to answer questions about a page. Long pages come in parts: pass offset to continue.", inputSchema: { type: "object", properties: { tabId: TAB, offset: { type: "integer", description: "Character offset to continue a long page from (the previous read says where)." }, browser: BROWSER_PROP } } },
+  { name: "browser_read", description: "Clean page text. Long pages continue via offset.", inputSchema: { type: "object", properties: { tabId: TAB, offset: { type: "integer", description: "Char offset for next part." }, browser: BROWSER_PROP } } },
   {
     name: "browser_read_batch",
     description: "Read up to 8 tabs or URLs in parallel.",
@@ -379,7 +420,7 @@ export const AGATE_MCP_TOOLS = [
   },
   {
     name: "browser_click",
-    description: "Click by ref or label. Returns the page state after the click.",
+    description: "Click by ref or label. Add snapshot:true for inline refs after click.",
     inputSchema: {
       type: "object",
       properties: {
@@ -389,6 +430,7 @@ export const AGATE_MCP_TOOLS = [
         clickCount: { type: "integer" },
         modifiers: { type: "array", items: { type: "string" } },
         dialog: DIALOG_PROP,
+        snapshot: SNAP,
         tabId: TAB,
         browser: BROWSER_PROP,
       },
@@ -396,7 +438,7 @@ export const AGATE_MCP_TOOLS = [
   },
   {
     name: "browser_type",
-    description: "Replace the text of a field (input, textarea, rich editor) by ref or label.",
+    description: "Replace text of a field (input, textarea, rich editor) by ref or label.",
     inputSchema: {
       type: "object",
       properties: { elementId: REF, target: TARGET, text: { type: "string" }, submit: { type: "boolean", description: "Press Enter after." }, clear: { type: "boolean", description: "Default true." }, tabId: TAB, browser: BROWSER_PROP },
@@ -415,10 +457,10 @@ export const AGATE_MCP_TOOLS = [
   },
   {
     name: "browser_batch",
-    description: 'Run steps in one call ({op:"fill"|"click"|"select"|"press"|"wait"|"upload"}). Stops on first error; read:true returns page text.',
+    description: 'Run steps in one call ({op:"fill"|"click"|"select"|"press"|"wait"|"upload"}). Stops on first error; read/snapshot returns result.',
     inputSchema: {
       type: "object",
-      properties: { steps: { type: "array", items: { type: "object" } }, read: READ, dialog: DIALOG_PROP, tabId: TAB, browser: BROWSER_PROP },
+      properties: { steps: { type: "array", items: { type: "object" } }, read: READ, snapshot: SNAP, batchId: { type: "string", description: "Idempotency key." }, dialog: DIALOG_PROP, tabId: TAB, browser: BROWSER_PROP },
       required: ["steps"],
     },
   },
@@ -480,11 +522,64 @@ export function createAgateMcpHandler({
 } = {}) {
   const lastSnapshotsByTab = new Map();
   const lastShotHashByTab = new Map();
+  const generationByTab = new Map();
+  const batchResultsById = new Map();
   let cdpChrome = null;
   let cdpDriver = null;
   const cdpRefMeta = new Map();
   let cdpBrowserName = null;
   let cdpOverlayHideTimer = null;
+
+  function bumpTabGeneration(tabId) {
+    const key = String(tabId ?? "active");
+    const next = (generationByTab.get(key) || 0) + 1;
+    generationByTab.set(key, next);
+    return next;
+  }
+
+  function currentTabGeneration(tabId) {
+    return generationByTab.get(String(tabId ?? "active")) || 0;
+  }
+
+  function recordBatchResult(batchId, response) {
+    const key = String(batchId || "").trim();
+    if (!key) return;
+    batchResultsById.set(key, response);
+    while (batchResultsById.size > 100) {
+      const oldest = batchResultsById.keys().next().value;
+      if (!oldest) break;
+      batchResultsById.delete(oldest);
+    }
+  }
+
+  function replayBatchIfSeen(batchId) {
+    const key = String(batchId || "").trim();
+    if (!key || !batchResultsById.has(key)) return null;
+    const cached = batchResultsById.get(key);
+    const firstText = cached?.content?.[0]?.text || "";
+    try {
+      const splitIdx = firstText.indexOf("\n\n");
+      const jsonPart = splitIdx >= 0 ? firstText.slice(0, splitIdx) : firstText;
+      const tail = splitIdx >= 0 ? firstText.slice(splitIdx) : "";
+      const parsed = JSON.parse(jsonPart);
+      return {
+        ...(cached.isError ? { isError: true } : {}),
+        content: [{ type: "text", text: JSON.stringify({ ...parsed, replayedFromBatchId: true }) + tail }],
+      };
+    } catch {
+      return cached;
+    }
+  }
+
+  function assertAllowedBrowserUrl(url) {
+    const deny = checkHardDenyBrowserUrl(url);
+    if (deny) {
+      const err = new Error(`PROTECTED_SURFACE: ${deny.reason}`);
+      err.code = "PROTECTED_SURFACE";
+      err.forHuman = true;
+      throw err;
+    }
+  }
 
   function bumpCdpOverlayAutoHide(driver, delayMs = 1500) {
     clearTimeout(cdpOverlayHideTimer);
@@ -508,9 +603,9 @@ export function createAgateMcpHandler({
     }
     const chromePath = resolveBrowserExecutable(wanted);
     if (!chromePath) {
-      throw new Error(`Could not find browser executable for "${wanted}". Install Google Chrome or pass another installed browser.`);
+      throw new Error(`Could not find browser executable for "${wanted}". Install Google Chrome, Dia, Arc, or Edge.`);
     }
-    cdpChrome = await launchChrome({ chromePath, headless: false });
+    cdpChrome = await launchChrome({ chromePath, headless: process.env.AGATE_HEADLESS === "1", background: true });
     cdpDriver = await CdpDriver.connect(cdpChrome.wsUrl);
     cdpBrowserName = wanted;
     return cdpDriver;
@@ -755,8 +850,10 @@ export function createAgateMcpHandler({
         );
       }
       const { res, rebound } = await runWithStaleRebind(id, args.target, (eid) => driver.domClick(eid, clickOpts));
+      const generation = bumpTabGeneration(1);
       const postState = await fastPostState();
-      return { content: [{ type: "text", text: JSON.stringify({ ...res, ...(rebound ? { rebound } : {}), postState }) }] };
+      const snapTail = args.snapshot ? `\n\n${formatDiffOrFullSnapshot(1, await fastObserve(), false)}` : "";
+      return { content: [{ type: "text", text: JSON.stringify({ ...res, generation, ...(rebound ? { rebound } : {}), postState }) + snapTail }] };
     }
     if (name === "browser_type") {
       const obsBox = { obs: null };
@@ -807,69 +904,108 @@ export function createAgateMcpHandler({
     if (name === "browser_batch") {
       const results = [];
       const cacheBox = { obs: null };
-      for (let i = 0; i < (args.steps || []).length; i++) {
-        const s = args.steps[i];
+      const stepsList = Array.isArray(args.steps) ? args.steps : [];
+      let failedIndex = -1;
+      let failedError = null;
+      let failedCode = null;
+      for (let i = 0; i < stepsList.length; i++) {
+        const s = stepsList[i];
         const op = String(s.tool || s.op || s.action || "").replace(/^page\./, "");
         const a = s.args && typeof s.args === "object" ? s.args : s;
-        if (op === "click") {
-          const id = await resolveDirectOrObserve(a.elementId || a.ref, a.target, cacheBox);
-          if (!id) throw new Error(`Batch step ${i + 1}: target "${a.elementId || a.target}" not found`);
-          results.push({
-            step: i + 1,
-            ok: true,
-            ...(await driver.domClick(id, {
-              button: a.button || "left",
-              clickCount: Number(a.clickCount) || 1,
-              modifiers: Array.isArray(a.modifiers) ? a.modifiers : [],
-            })),
-          });
-          cacheBox.obs = null;
-        } else if (op === "type" || op === "fill") {
-          const id = await resolveDirectOrObserve(a.elementId || a.ref, a.target, cacheBox);
-          if (!id) throw new Error(`Batch step ${i + 1}: target "${a.elementId || a.target}" not found`);
-          results.push({ step: i + 1, ok: true, ...(await driver.domType(id, String(a.text ?? ""), { clear: a.clear !== false, submit: Boolean(a.submit) })) });
-          if (a.submit) cacheBox.obs = null;
-        } else if (op === "select") {
-          const id = await resolveDirectOrObserve(a.elementId || a.ref, a.target, cacheBox);
-          if (!id) throw new Error(`Batch step ${i + 1}: select "${a.elementId || a.target}" not found`);
-          results.push({ step: i + 1, ok: true, ...(await driver.selectOption(id, String(a.value ?? ""))) });
-        } else if (op === "upload") {
-          const absPath = resolve(String(a.filePath || ""));
-          if (!a.filePath || !existsSync(absPath)) throw new Error(`Batch step ${i + 1}: file not found: ${a.filePath}`);
-          const id = a.elementId || a.ref || a.target ? await resolveDirectOrObserve(a.elementId || a.ref, a.target, cacheBox) : "";
-          results.push({ step: i + 1, ok: true, ...(await driver.uploadFile(id || "", [absPath])) });
-        } else if (op === "dismissCookies") {
-          const dismissed = await driver.evaluate(`(() => {
-            const els = Array.from(document.querySelectorAll('button, a, [role="button"]'));
-            const rx = /\\b(accept all|accept cookies|accept|agree|got it|allow all|reject all|i understand|ok)\\b/i;
-            const hit = els.find((el) => {
-              const r = el.getBoundingClientRect();
-              if (r.width < 10 || r.height < 10) return false;
-              const txt = (el.innerText || el.getAttribute('aria-label') || '').trim();
-              if (!txt || txt.length > 40 || !rx.test(txt)) return false;
-              const box = el.closest('[id*="cookie" i],[class*="cookie" i],[id*="consent" i],[class*="consent" i],[role="dialog"],[aria-modal="true"]');
-              return Boolean(box);
+        try {
+          if (op === "navigate") {
+            const rawUrl = String(a.url || "");
+            assertAllowedBrowserUrl(rawUrl);
+            const url = /^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
+            await driver.navigate(url);
+            results.push({ step: i + 1, ok: true, url });
+            cacheBox.obs = null;
+          } else if (op === "click") {
+            const id = await resolveDirectOrObserve(a.elementId || a.ref, a.target, cacheBox);
+            if (!id) throw new Error(`Batch step ${i + 1}: target "${a.elementId || a.target}" not found`);
+            results.push({
+              step: i + 1,
+              ok: true,
+              ...(await driver.domClick(id, {
+                button: a.button || "left",
+                clickCount: Number(a.clickCount) || 1,
+                modifiers: Array.isArray(a.modifiers) ? a.modifiers : [],
+              })),
             });
-            if (!hit) return { dismissed: false };
-            hit.click();
-            return { dismissed: true, label: (hit.innerText || hit.getAttribute('aria-label') || '').trim() };
-          })()`).catch(() => ({ dismissed: false }));
-          results.push({ step: i + 1, ok: true, ...(dismissed || { dismissed: false }) });
-          cacheBox.obs = null;
-        } else if (op === "press" || op === "key") {
-          results.push({ step: i + 1, ok: true, ...(await driver.domPress(String(a.key || "Enter"))) });
-          cacheBox.obs = null;
-        } else if (op === "scroll") {
-          results.push({ step: i + 1, ok: true, ...(await driver.domScroll(Number(a.dx) || 0, Number(a.dy ?? 600))) });
-          cacheBox.obs = null;
-        } else if (op === "wait") {
-          await new Promise((r) => setTimeout(r, Math.max(50, Math.min(5000, Number(a.ms) || 250))));
-          results.push({ step: i + 1, ok: true });
-          cacheBox.obs = null;
+            cacheBox.obs = null;
+          } else if (op === "type" || op === "fill") {
+            const id = await resolveDirectOrObserve(a.elementId || a.ref, a.target, cacheBox);
+            if (!id) throw new Error(`Batch step ${i + 1}: target "${a.elementId || a.target}" not found`);
+            results.push({ step: i + 1, ok: true, ...(await driver.domType(id, String(a.text ?? ""), { clear: a.clear !== false, submit: Boolean(a.submit) })) });
+            if (a.submit) cacheBox.obs = null;
+          } else if (op === "select") {
+            const id = await resolveDirectOrObserve(a.elementId || a.ref, a.target, cacheBox);
+            if (!id) throw new Error(`Batch step ${i + 1}: select "${a.elementId || a.target}" not found`);
+            results.push({ step: i + 1, ok: true, ...(await driver.selectOption(id, String(a.value ?? ""))) });
+          } else if (op === "upload") {
+            const absPath = resolve(String(a.filePath || ""));
+            if (!a.filePath || !existsSync(absPath)) throw new Error(`Batch step ${i + 1}: file not found: ${a.filePath}`);
+            const id = a.elementId || a.ref || a.target ? await resolveDirectOrObserve(a.elementId || a.ref, a.target, cacheBox) : "";
+            results.push({ step: i + 1, ok: true, ...(await driver.uploadFile(id || "", [absPath])) });
+          } else if (op === "dismissCookies") {
+            const dismissed = await driver.evaluate(`(() => {
+              const els = Array.from(document.querySelectorAll('button, a, [role="button"]'));
+              const rx = /\\b(accept all|accept cookies|accept|agree|got it|allow all|reject all|i understand|ok)\\b/i;
+              const hit = els.find((el) => {
+                const r = el.getBoundingClientRect();
+                if (r.width < 10 || r.height < 10) return false;
+                const txt = (el.innerText || el.getAttribute('aria-label') || '').trim();
+                if (!txt || txt.length > 40 || !rx.test(txt)) return false;
+                const box = el.closest('[id*="cookie" i],[class*="cookie" i],[id*="consent" i],[class*="consent" i],[role="dialog"],[aria-modal="true"]');
+                return Boolean(box);
+              });
+              if (!hit) return { dismissed: false };
+              hit.click();
+              return { dismissed: true, label: (hit.innerText || hit.getAttribute('aria-label') || '').trim() };
+            })()`).catch(() => ({ dismissed: false }));
+            results.push({ step: i + 1, ok: true, ...(dismissed || { dismissed: false }) });
+            cacheBox.obs = null;
+          } else if (op === "press" || op === "key") {
+            results.push({ step: i + 1, ok: true, ...(await driver.domPress(String(a.key || "Enter"))) });
+            cacheBox.obs = null;
+          } else if (op === "scroll") {
+            results.push({ step: i + 1, ok: true, ...(await driver.domScroll(Number(a.dx) || 0, Number(a.dy ?? 600))) });
+            cacheBox.obs = null;
+          } else if (op === "wait") {
+            await new Promise((r) => setTimeout(r, Math.max(50, Math.min(5000, Number(a.ms) || 250))));
+            results.push({ step: i + 1, ok: true });
+            cacheBox.obs = null;
+          }
+        } catch (err) {
+          failedIndex = i;
+          failedError = err?.message || String(err);
+          failedCode = err?.code || null;
+          results.push({ step: i + 1, ok: false, error: failedError, ...(failedCode ? { code: failedCode } : {}) });
+          break;
         }
       }
-      const after = await fastObserve();
-      return { content: [{ type: "text", text: JSON.stringify({ ok: true, mode: "cdp", completedSteps: results.length, results }) + `\n\n${formatDiffOrFullSnapshot(1, after, false)}` }] };
+      const generation = bumpTabGeneration(1);
+      const ok = failedIndex < 0;
+      const completedCount = ok ? results.length : failedIndex;
+      let tail = "";
+      if (args.read && ok) {
+        const txt = await driver.getText().catch(() => "");
+        const obs = await fastObserve();
+        tail = `\n\n${fenceUntrustedContent(`Title: ${obs.title || ""}\nURL: ${obs.url || ""}\n\n${txt || obs.text || ""}`, "read")}`;
+      } else if (args.snapshot || !ok) {
+        const after = await fastObserve();
+        tail = `\n\n${formatDiffOrFullSnapshot(1, after, false)}`;
+      }
+      const payload = {
+        ok,
+        mode: "cdp",
+        generation,
+        completedCount,
+        completedSteps: completedCount,
+        ...(ok ? {} : { failedIndex, failedStep: failedIndex + 1, error: failedError, ...(failedCode ? { code: failedCode } : {}) }),
+        results,
+      };
+      return { ...(ok ? {} : { isError: true }), content: [{ type: "text", text: JSON.stringify(payload) + tail }] };
     }
     if (name === "browser_press") {
       const res = await driver.domPress(String(args.key || "Enter"));
@@ -975,6 +1111,7 @@ export function createAgateMcpHandler({
 
   function formatDiffOrFullSnapshot(tabId, obs, full = false) {
     if (!obs) return `Tab ${tabId}: (empty observation)`;
+    const generation = bumpTabGeneration(tabId);
     const prev = !full ? lastSnapshotsByTab.get(tabId) : null;
     const prevSigById = new Map();
     if (prev && prev.url === obs.url) {
@@ -994,39 +1131,66 @@ export function createAgateMcpHandler({
       }
       const textChanged = prev.text !== undefined && prev.text !== String(obs.text || "");
       if (changed.length === 0 && !textChanged) {
-        return `Tab #${tabId}: no visible change (${obs.elements?.length || 0} controls; refs unchanged).`;
+        return `Tab #${tabId} (gen=${generation}): no visible change (${obs.elements?.length || 0} controls; refs unchanged).`;
       }
       if (changed.length > 0 && changed.length < Math.max(8, Math.floor((obs.elements?.length || 0) * 0.55))) {
         const lines = changed.slice(0, 60).map(({ el, tag }) => {
-          const text = String(el.label || el.text || el.placeholder || el.name || "").replace(/\s+/g, " ").trim().slice(0, 100);
+          const text = stripSnapshotNoise(el.label || el.text || el.placeholder || el.name || "").slice(0, 100);
           const val = el.value ? ` value=${JSON.stringify(String(el.value).slice(0, 60))}` : "";
           const chk = el.checked ? " [checked]" : "";
           return `  [${tag}] @${el.id} [${el.role || el.tag}] ${text}${val}${chk}`;
         });
         return [
-          `Tab #${tabId} (incremental diff — ${changed.length} changed of ${obs.elements?.length || 0} controls; pass full:true for all):`,
+          `Tab #${tabId} (gen=${generation}, incremental diff — ${changed.length} changed of ${obs.elements?.length || 0} controls; pass full:true for all):`,
           `URL: ${obs.url || ""}`,
           ...lines,
         ].join("\n");
       }
     }
-    return formatSnapshotText(tabId, obs, { full });
+    return formatSnapshotText(tabId, obs, { full, generation });
   }
 
   async function executeTool(name, args = {}) {
     if (!name || !name.startsWith("browser_")) {
       throw new Error(`Unknown Agate Browser MCP tool: ${name}. Agate MCP is strictly browser-only.`);
     }
+    // Hard-deny browser-internal URLs across every navigation entry point (SurfacePolicy).
+    if ((name === "browser_open" || name === "browser_navigate") && args.url) {
+      assertAllowedBrowserUrl(args.url);
+    }
+    if (name === "browser_read_batch" && Array.isArray(args.urls)) {
+      for (const u of args.urls) assertAllowedBrowserUrl(u);
+    }
+    if (name === "browser_batch") {
+      if (Array.isArray(args.steps)) {
+        for (const s of args.steps) {
+          const op = String(s?.tool || s?.op || s?.action || "").replace(/^page\./, "");
+          const a = s?.args && typeof s.args === "object" ? s.args : s;
+          if (op === "navigate" && a?.url) assertAllowedBrowserUrl(a.url);
+        }
+      }
+      if (args.batchId) {
+        const replayed = replayBatchIfSeen(args.batchId);
+        if (replayed) return replayed;
+      }
+    }
+
     const targetBrowser = normalizeBrowserName(args.browser);
-    // If already running a CDP browser session (or user passed isolated:true for localhost testing), route directly to it!
-    if (args.isolated || (cdpDriver && cdpBrowserName === targetBrowser)) {
-      return executeViaCdpFallback(name, args, targetBrowser);
+    const zeroExtOptIn = process.env.AGATE_ZERO_EXT === "1" || process.env.AGATE_ZERO_EXT === "true";
+    const finalizeBatch = (res) => {
+      if (name === "browser_batch" && args.batchId) recordBatchResult(args.batchId, res);
+      return res;
+    };
+
+    // If already running a CDP browser session, user passed isolated:true, or AGATE_ZERO_EXT=1, route directly to local Chromium CDP!
+    if (args.isolated || zeroExtOptIn || (cdpDriver && cdpBrowserName === targetBrowser)) {
+      return finalizeBatch(await executeViaCdpFallback(name, args, targetBrowser));
     }
     // No browser named -> use whichever browser has the Agate extension connected (bridge routes it).
     const browserExplicit = Boolean(String(args.browser || "").trim());
     const relayOpts = { bridgeUrl, browser: targetBrowser, browserExplicit, autoLaunchBrowser: cdpFallbackEnabled };
     try {
-      return await executeViaRelay(name, args, relayOpts);
+      return finalizeBatch(await executeViaRelay(name, args, relayOpts));
     } catch (err) {
       // Never silently switch to a clean, logged-out temporary browser: the agent would act on the
       // wrong profile. Say exactly what is wrong and how to get the isolated browser on purpose.
@@ -1242,7 +1406,15 @@ export function createAgateMcpHandler({
         },
         relayOpts,
       );
-      return { content: [{ type: "text", text: JSON.stringify(res) }] };
+      const generation = bumpTabGeneration(res?.tabId ?? args.tabId);
+      let snapTail = "";
+      if (args.snapshot && res?.ok !== false) {
+        const obsRes = await relayCaller("page.observe", { tabId: res?.tabId ?? args.tabId }, relayOpts).catch(() => null);
+        if (obsRes?.observation) {
+          snapTail = `\n\n${formatDiffOrFullSnapshot(obsRes.tabId ?? res?.tabId ?? args.tabId, obsRes.observation, false)}`;
+        }
+      }
+      return { content: [{ type: "text", text: JSON.stringify({ ...res, generation }) + snapTail }] };
     }
     if (name === "browser_type") {
       const res = await relayCaller(
@@ -1354,14 +1526,24 @@ export function createAgateMcpHandler({
         const r = await relayCaller("page.read", { tabId: res.tabId }, relayOpts).catch(() => null);
         if (r?.page) snap = `\n\n${fenceUntrustedContent(`Title: ${r.page.title || ""}\nURL: ${r.page.url || ""}\n\n${r.page.text || ""}`, "read")}`;
       }
+      if (!snap && args.snapshot && !res.observation) {
+        const obsRes = await relayCaller("page.observe", { tabId: res.tabId ?? args.tabId }, relayOpts).catch(() => null);
+        if (obsRes?.observation) snap = `\n\n${formatDiffOrFullSnapshot(obsRes.tabId ?? res.tabId ?? args.tabId, obsRes.observation, false)}`;
+      }
       if (!snap && res.observation) snap = `\n\n${formatDiffOrFullSnapshot(res.tabId, res.observation, false)}`;
+      const generation = bumpTabGeneration(res.tabId ?? args.tabId);
       const results = Array.isArray(res.results) ? res.results : [];
       const dialogs = results.flatMap((r) => r.dialogs || []);
+      const completedCount = res.completedSteps ?? results.filter((r) => r.ok).length;
+      const failedIndex = typeof res.failedStep === "number" ? Math.max(0, res.failedStep - 1) : res.ok === false ? completedCount : undefined;
       const summary = {
         ok: res.ok,
         tabId: res.tabId,
-        steps: `${res.completedSteps ?? results.filter((r) => r.ok).length}/${steps.length} ok`,
+        generation,
+        completedCount,
+        steps: `${completedCount}/${steps.length} ok`,
         ...(res.failedStep ? { failedStep: res.failedStep } : {}),
+        ...(failedIndex !== undefined ? { failedIndex } : {}),
         ...(res.error ? { error: res.error, code: res.code } : {}),
         ...(res.navigations?.length ? { navigations: res.navigations } : {}),
         ...(dialogs.length ? { dialogs } : {}),

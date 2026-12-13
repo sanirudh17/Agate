@@ -7,18 +7,26 @@ import { CdpConnection } from "./cdp.js";
 import { buildOverlayScript, OVERLAY_REMOVE_SCRIPT } from "./overlay.js";
 import { normalizeRef, parseFrameRef } from "./snapshot.js";
 import { ToolError } from "../core/errors.js";
+import { checkHardDenyBrowserUrl } from "../core/security.js";
 
 export function resolveChromePath(explicit) {
+  const local = process.env.LOCALAPPDATA ?? "";
   const candidates = [
     explicit,
     process.env.CHROME_PATH,
     "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
     "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
-    `${process.env.LOCALAPPDATA ?? ""}\\Google\\Chrome\\Application\\chrome.exe`,
+    `${local}\\Google\\Chrome\\Application\\chrome.exe`,
+    `${local}\\Dia\\Application\\dia.exe`,
+    `${local}\\Arc\\Application\\Arc.exe`,
     "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+    "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Dia.app/Contents/MacOS/Dia",
+    "/Applications/Arc.app/Contents/MacOS/Arc",
     "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
     "/usr/bin/google-chrome",
+    "/usr/bin/google-chrome-stable",
     "/usr/bin/chromium",
     "/usr/bin/chromium-browser",
   ].filter(Boolean);
@@ -124,6 +132,7 @@ export async function resolveCdpWsUrl(portOrUrl = 9222) {
 export async function launchChrome({
   chromePath,
   headless = true,
+  background = false,
   incognito = false,
   port = 0,
   userDataDir: customUserDataDir = null,
@@ -133,7 +142,7 @@ export async function launchChrome({
 } = {}) {
   const executable = resolveChromePath(chromePath);
   if (!executable) {
-    throw new Error("Could not find Chrome or Edge. Pass --chrome <path> or set CHROME_PATH.");
+    throw new Error("Could not find Chrome, Dia, Arc, or Edge. Pass --chrome <path> or set CHROME_PATH.");
   }
 
   const userDataDir = customUserDataDir || (await mkdtemp(join(tmpdir(), "universal-cua-")));
@@ -158,7 +167,11 @@ export async function launchChrome({
     "--password-store=basic",
     "--disable-features=Translate,MediaRouter,OptimizationHints",
     ...(incognito ? ["--incognito"] : []),
-    ...(headless ? ["--headless=new", "--disable-gpu", "--window-size=1280,900"] : ["--start-maximized"]),
+    ...(headless
+      ? ["--headless=new", "--disable-gpu", "--window-size=1280,900"]
+      : background
+        ? ["--window-size=1280,900", "--window-position=-2400,-2400"]
+        : ["--start-maximized"]),
     ...extraArgs,
     "about:blank",
   ];
@@ -294,7 +307,24 @@ const OBSERVE_EXPRESSION = String.raw`
   }
   const elements = [];
   const pendingAttrs = [];
-  const nodes = Array.from(document.querySelectorAll(SELECTOR));
+  const collectDeep = (root, out = [], seen = new Set()) => {
+    if (!root || out.length >= 400) return out;
+    let matched = [];
+    try { matched = root.querySelectorAll(SELECTOR); } catch {}
+    for (let i = 0; i < matched.length && out.length < 400; i++) {
+      const m = matched[i];
+      if (!seen.has(m)) { seen.add(m); out.push(m); }
+    }
+    let all = [];
+    try { all = root.querySelectorAll('*'); } catch {}
+    for (let i = 0; i < all.length && out.length < 400; i++) {
+      const host = all[i];
+      if (host.id === '__agent_overlay_host') continue;
+      if (host.shadowRoot) collectDeep(host.shadowRoot, out, seen);
+    }
+    return out;
+  };
+  const nodes = collectDeep(document);
   let index = 0;
 
   for (const el of nodes) {
@@ -396,6 +426,9 @@ const OBSERVE_EXPRESSION = String.raw`
   window.__agentEls = map;
   window.__agentElRefMap = refByEl;
   window.__agentNextRef = nextSeq;
+  if (!window.__agateDocToken) {
+    window.__agateDocToken = Math.random().toString(36).slice(2) + '-' + Date.now().toString(36);
+  }
   const sel = typeof window.getSelection === 'function' ? window.getSelection() : null;
   const selText = sel ? clean(sel.toString()).slice(0, 500) : '';
   const mainEl = document.querySelector('main, [role="main"], article') || document.body;
@@ -407,6 +440,7 @@ const OBSERVE_EXPRESSION = String.raw`
   return {
     url: location.href,
     title: document.title,
+    docToken: window.__agateDocToken,
     viewport: { width: window.innerWidth, height: window.innerHeight },
     scroll: {
       x: Math.round(window.scrollX),
@@ -556,6 +590,9 @@ export class CdpDriver {
   #diagnosticsHooked = false;
   #consoleEntries = [];
   #networkEntries = new Map();
+  #isolatedWorldBySession = new Map(); // sessionId -> executionContextId
+  #backendNodeByRef = new Map(); // fullId (e.g. "e3" or "f1e2") -> { backendNodeId, sessionId, docToken }
+  #docTokenBySession = new Map(); // sessionId -> docToken
 
   constructor({ cdp, sessionId = null, targetId = null }) {
     this.cdp = cdp;
@@ -846,6 +883,9 @@ export class CdpDriver {
     this.targetId = targetId;
     this.#frameSessions.clear();
     this.#frameBySession.clear();
+    this.#isolatedWorldBySession.clear();
+    this.#backendNodeByRef.clear();
+    this.#docTokenBySession.clear();
     await Promise.all([
       this.#send("Page.enable"),
       this.#send("Runtime.enable"),
@@ -856,6 +896,15 @@ export class CdpDriver {
   }
 
   async open(url, { agentOwned = true, group = true, waitUntil = "domcontentloaded", timeoutMs = 10000 } = {}) {
+    if (url) {
+      const deny = checkHardDenyBrowserUrl(url);
+      if (deny) {
+        const err = new ToolError(`PROTECTED_SURFACE: ${deny.reason}`, "page.open");
+        err.code = "PROTECTED_SURFACE";
+        err.forHuman = true;
+        throw err;
+      }
+    }
     let targetId = null;
     // Reuse Chrome's initial blank page tab on first open to avoid spawning a second renderer process
     if (!this.targetId) {
@@ -895,9 +944,21 @@ export class CdpDriver {
 
   /** Navigate the currently attached tab to a new URL (matches extension page.navigate). */
   async navigate(url, { waitUntil = "domcontentloaded", timeoutMs = 15000 } = {}) {
+    if (url) {
+      const deny = checkHardDenyBrowserUrl(url);
+      if (deny) {
+        const err = new ToolError(`PROTECTED_SURFACE: ${deny.reason}`, "page.navigate");
+        err.code = "PROTECTED_SURFACE";
+        err.forHuman = true;
+        throw err;
+      }
+    }
     if (!this.sessionId) return this.open(url, { waitUntil, timeoutMs });
     this.#frameSessions.clear();
     this.#frameBySession.clear();
+    this.#isolatedWorldBySession.clear();
+    this.#backendNodeByRef.clear();
+    this.#docTokenBySession.clear();
     const navEvent =
       waitUntil === "load"
         ? this.cdp.once(`${this.sessionId}:Page.loadEventFired`, timeoutMs).catch(() => null)
@@ -1291,6 +1352,15 @@ export class CdpDriver {
       .filter(Boolean)
       .join("\n\n");
 
+    if (dom?.docToken) {
+      const prevTok = this.#docTokenBySession.get(this.sessionId);
+      if (prevTok && prevTok !== dom.docToken) {
+        this.#isolatedWorldBySession.delete(this.sessionId);
+        this.#backendNodeByRef.clear();
+      }
+      this.#docTokenBySession.set(this.sessionId, dom.docToken);
+    }
+
     return {
       ...dom,
       elements: mergedElements,
@@ -1300,6 +1370,140 @@ export class CdpDriver {
       ...(domSnapshot ? { domSnapshot: domSnapshot.summary } : {}),
       ...(shot ? { screenshot: shot } : {}),
     };
+  }
+
+  /* ---------------------------------------------------------------- */
+  /* Isolated-world CDP backendNodeId pinning (DOM-mutation resilient) */
+  /* ---------------------------------------------------------------- */
+
+  async #ensureIsolatedWorld(sessionId = this.sessionId) {
+    const cached = this.#isolatedWorldBySession.get(sessionId);
+    if (cached) return cached;
+    const tree = await this.#send("Page.getFrameTree", {}, sessionId);
+    const frameId = tree?.frameTree?.frame?.id;
+    if (!frameId) throw new ToolError("Could not determine CDP frameId for isolated world", "page.element");
+    const { executionContextId } = await this.#send(
+      "Page.createIsolatedWorld",
+      { frameId, worldName: "agate_refs" },
+      sessionId,
+    );
+    this.#isolatedWorldBySession.set(sessionId, executionContextId);
+    return executionContextId;
+  }
+
+  /**
+   * Pin a snapshot ref (`@eN` / `@fNeM`) to its real Chrome CDP `backendNodeId`
+   * so it remains targetable via isolated-world `DOM.resolveNode` even if page scripts
+   * wipe `window.__agentEls` or insert siblings before the target.
+   */
+  async pinRefBackendNode(elementId) {
+    const parsed = parseFrameRef(elementId);
+    let targetSessionId = this.sessionId;
+    if (parsed.frameId !== null) {
+      const frame = this.#frameSessions.get(parsed.frameId);
+      if (!frame || frame.crashed) return null;
+      targetSessionId = frame.sessionId;
+    }
+    const existing = this.#backendNodeByRef.get(parsed.fullId);
+    const curDoc = this.#docTokenBySession.get(targetSessionId) || null;
+    if (existing && existing.sessionId === targetSessionId && (!curDoc || existing.docToken === curDoc)) {
+      return existing.backendNodeId;
+    }
+    const evalRes = await this.#send(
+      "Runtime.evaluate",
+      {
+        expression: `window.__agentEls && window.__agentEls.get(${JSON.stringify(parsed.localId)})`,
+        returnByValue: false,
+      },
+      targetSessionId,
+    );
+    const objectId = evalRes?.result?.objectId;
+    if (!objectId) return null;
+    try {
+      const desc = await this.#send("DOM.describeNode", { objectId }, targetSessionId);
+      const backendNodeId = desc?.node?.backendNodeId;
+      if (typeof backendNodeId === "number" && backendNodeId > 0) {
+        this.#backendNodeByRef.set(parsed.fullId, { backendNodeId, sessionId: targetSessionId, docToken: curDoc });
+        return backendNodeId;
+      }
+      return null;
+    } finally {
+      await this.#send("Runtime.releaseObject", { objectId }, targetSessionId).catch(() => {});
+    }
+  }
+
+  /**
+   * Resolve and inspect a DOM node strictly by its CDP `backendNodeId` inside an
+   * isolated CDP execution world (invisible to page scripts, pierces open Shadow DOM).
+   */
+  async resolveByBackendNodeId(backendNodeId, { sessionId = this.sessionId, focus = false, expectedDocToken = null } = {}) {
+    if (typeof backendNodeId !== "number" || backendNodeId <= 0) return { ok: false };
+    let executionContextId;
+    try {
+      executionContextId = await this.#ensureIsolatedWorld(sessionId);
+    } catch {
+      return { ok: false };
+    }
+    let resolved;
+    try {
+      resolved = await this.#send("DOM.resolveNode", { backendNodeId, executionContextId }, sessionId);
+    } catch {
+      // Execution context may have been recreated on navigation; retry once.
+      this.#isolatedWorldBySession.delete(sessionId);
+      try {
+        executionContextId = await this.#ensureIsolatedWorld(sessionId);
+        resolved = await this.#send("DOM.resolveNode", { backendNodeId, executionContextId }, sessionId);
+      } catch {
+        return { ok: false };
+      }
+    }
+    const objectId = resolved?.object?.objectId;
+    if (!objectId) return { ok: false };
+    try {
+      const res = await this.#send(
+        "Runtime.callFunctionOn",
+        {
+          objectId,
+          returnByValue: true,
+          arguments: [{ value: Boolean(focus) }, { value: expectedDocToken || "" }],
+          functionDeclaration: `function(shouldFocus, expectedTok) {
+            if (!this || !this.isConnected) return { ok: false, reason: 'detached' };
+            if (expectedTok && window.__agateDocToken && window.__agateDocToken !== expectedTok) {
+              return { ok: false, reason: 'doc_navigated' };
+            }
+            this.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+            if (shouldFocus && typeof this.focus === 'function') this.focus({ preventScroll: true });
+            const r = this.getBoundingClientRect();
+            const cx = r.left + r.width / 2;
+            const cy = r.top + r.height / 2;
+            const root = typeof this.getRootNode === 'function' ? this.getRootNode() : document;
+            const hit = (root && typeof root.elementFromPoint === 'function')
+              ? root.elementFromPoint(cx, cy)
+              : (typeof document.elementFromPoint === 'function' ? document.elementFromPoint(cx, cy) : null);
+            const intercepted = Boolean(hit && hit !== this && !this.contains(hit) && !hit.contains(this) && !hit.closest?.('#__agent_overlay_host'));
+            const anchor = this.closest ? this.closest('a[href]') : null;
+            const opensNewTab = Boolean(anchor && (anchor.target === '_blank' || anchor.getAttribute('target') === '_blank'));
+            return {
+              ok: true,
+              x: cx,
+              y: cy,
+              width: r.width,
+              height: r.height,
+              tag: String(this.tagName || '').toLowerCase(),
+              opensNewTab,
+              intercepted,
+              interceptedBy: intercepted ? (String(hit.tagName || '').toLowerCase() + (hit.id ? '#' + hit.id : '')) : null,
+              hasValue: 'value' in this ? String(this.value ?? '').length > 0 : Boolean(this.isContentEditable && (this.textContent || '').length > 0),
+              resolvedViaBackendNodeId: true,
+            };
+          }`,
+        },
+        sessionId,
+      );
+      return res?.result?.value || { ok: false };
+    } finally {
+      await this.#send("Runtime.releaseObject", { objectId }, sessionId).catch(() => {});
+    }
   }
 
   /* ---------------------------------------------------------------- */
@@ -1333,7 +1537,11 @@ export class CdpDriver {
     }
 
     const localId = parsed.localId;
-    const info = await this.#eval(`(() => {
+    const expectedDocToken = this.#docTokenBySession.get(targetSessionId) || "";
+    let info = await this.#eval(`(() => {
+      if (${JSON.stringify(expectedDocToken)} && window.__agateDocToken && window.__agateDocToken !== ${JSON.stringify(expectedDocToken)}) {
+        return { ok: false, reason: 'doc_navigated' };
+      }
       const el = window.__agentEls && window.__agentEls.get(${JSON.stringify(localId)});
       if (!el || !el.isConnected) return { ok: false };
       el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
@@ -1344,7 +1552,10 @@ export class CdpDriver {
       const cx = r.left + r.width / 2;
       const cy = r.top + r.height / 2;
       if (typeof window.__agentMoveCursor === 'function') window.__agentMoveCursor(cx, cy, true);
-      const hit = typeof document.elementFromPoint === 'function' ? document.elementFromPoint(cx, cy) : null;
+      const root = typeof el.getRootNode === 'function' ? el.getRootNode() : document;
+      const hit = (root && typeof root.elementFromPoint === 'function')
+        ? root.elementFromPoint(cx, cy)
+        : (typeof document.elementFromPoint === 'function' ? document.elementFromPoint(cx, cy) : null);
       const intercepted = Boolean(hit && hit !== el && !el.contains(hit) && !hit.contains(el) && !hit.closest?.('#__agent_overlay_host'));
       const anchor = el.closest ? el.closest('a[href]') : null;
       const opensNewTab = Boolean(anchor && (anchor.target === '_blank' || anchor.getAttribute('target') === '_blank'));
@@ -1361,6 +1572,21 @@ export class CdpDriver {
         hasValue: 'value' in el ? String(el.value ?? '').length > 0 : Boolean(el.isContentEditable && (el.textContent || '').length > 0),
       };
     })()`, targetSessionId);
+
+    // Fallback: if page scripts wiped window.__agentEls, recover the exact DOM node via
+    // pinned CDP backendNodeId inside an isolated CDP world (immune to page tampering & sibling inserts).
+    if (!info?.ok && info?.reason !== "doc_navigated") {
+      const pinned = this.#backendNodeByRef.get(parsed.fullId);
+      if (pinned && pinned.sessionId === targetSessionId) {
+        const byNode = await this.resolveByBackendNodeId(pinned.backendNodeId, {
+          sessionId: targetSessionId,
+          focus,
+          expectedDocToken: pinned.docToken || expectedDocToken,
+        });
+        if (byNode?.ok) info = byNode;
+      }
+    }
+
     if (!info?.ok) {
       const err = new ToolError(
         `STALE_REF: Element ${elementId} is no longer on the page — take a fresh snapshot`,
