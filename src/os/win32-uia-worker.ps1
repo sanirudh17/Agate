@@ -4,17 +4,22 @@ Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
+Add-Type -AssemblyName WindowsBase
 
-$nativeDll = Join-Path $env:TEMP "universal-cua-native-v75.dll"
+$nativeDll = Join-Path $env:TEMP "universal-cua-native-v77.dll"
 $nativeCs = @"
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
+using System.Windows.Automation;
 using System.Windows.Forms;
 
 // Windows' package debug API: Resume wakes a store app the system suspended (no setting changes).
@@ -1680,20 +1685,386 @@ public static class UniversalDesktopOverlay {
     } catch {}
   }
 }
+
+public class UniversalUiaWalkResult {
+  public ArrayList Elements = new ArrayList();
+  public ArrayList StaticTexts = new ArrayList();
+  public ArrayList StatusBarNodes = new ArrayList();
+  public int FinalIndex = 0;
+}
+
+public static class UniversalUiaWalker {
+  private static readonly HashSet<string> InteractiveRoles = new HashSet<string>(StringComparer.Ordinal) {
+    "Button","Edit","CheckBox","RadioButton","ComboBox","MenuItem","TabItem","Hyperlink","ListItem","TreeItem","DataItem","Slider"
+  };
+  private static readonly HashSet<string> WebContainerRoles = new HashSet<string>(StringComparer.Ordinal) {
+    "Group","Custom","Pane","Document","Section"
+  };
+  private static readonly HashSet<string> OffscreenSkipRoles = new HashSet<string>(StringComparer.Ordinal) {
+    "ListItem","TreeItem","DataItem","MenuItem","TabItem","Table","DataGrid"
+  };
+  private static readonly Regex WsCollapse = new Regex(@"\s+", RegexOptions.Compiled);
+  private static CacheRequest _cr;
+
+  private static CacheRequest GetCacheRequest() {
+    if (_cr != null) return _cr;
+    var cr = new CacheRequest();
+    cr.TreeScope = TreeScope.Element | TreeScope.Children;
+    cr.TreeFilter = Automation.ControlViewCondition;
+    cr.Add(AutomationElement.ControlTypeProperty);
+    cr.Add(AutomationElement.NameProperty);
+    cr.Add(AutomationElement.AutomationIdProperty);
+    cr.Add(AutomationElement.IsEnabledProperty);
+    cr.Add(AutomationElement.IsOffscreenProperty);
+    cr.Add(AutomationElement.BoundingRectangleProperty);
+    cr.Add(AutomationElement.IsInvokePatternAvailableProperty);
+    cr.Add(AutomationElement.IsValuePatternAvailableProperty);
+    cr.Add(AutomationElement.IsTogglePatternAvailableProperty);
+    cr.Add(AutomationElement.IsSelectionItemPatternAvailableProperty);
+    cr.Add(AutomationElement.IsExpandCollapsePatternAvailableProperty);
+    cr.Add(AutomationElement.IsScrollPatternAvailableProperty);
+    cr.Add(ScrollPattern.VerticallyScrollableProperty);
+    cr.Add(ScrollPattern.HorizontallyScrollableProperty);
+    cr.Add(ValuePattern.ValueProperty);
+    _cr = cr;
+    return cr;
+  }
+
+  private struct WalkEntry {
+    public AutomationElement Node;
+    public int Depth;
+    public int RawDepth;
+    public bool ChildrenCached;
+  }
+
+  public static UniversalUiaWalkResult Walk(
+    AutomationElement root,
+    int maxDepth,
+    int maxNodes,
+    bool hasQuery,
+    bool isChromiumWin,
+    long targetHwnd,
+    Hashtable uiaMap,
+    Hashtable uiaRefHwnd,
+    Hashtable uiaRefName
+  ) {
+    var result = new UniversalUiaWalkResult();
+    var cr = GetCacheRequest();
+    var queue = new Queue<WalkEntry>();
+    var seenTexts = new HashSet<string>(StringComparer.Ordinal);
+    int textCap = hasQuery ? 400 : 40;
+    int queueCap = Math.Max(320, maxNodes * 4);
+    int idx = uiaMap != null ? uiaMap.Count : 0;
+
+    using (cr.Activate()) {
+      AutomationElement cachedRoot = root.GetUpdatedCache(cr);
+      queue.Enqueue(new WalkEntry { Node = cachedRoot, Depth = 0, RawDepth = 0, ChildrenCached = true });
+
+      while (queue.Count > 0 && idx < maxNodes) {
+        var entry = queue.Dequeue();
+        var node = entry.Node;
+        int depth = entry.Depth;
+        int rawDepth = entry.RawDepth;
+        try {
+          var c = node.Cached;
+          string progName = c.ControlType != null ? c.ControlType.ProgrammaticName : "";
+          string role = progName.StartsWith("ControlType.", StringComparison.Ordinal) ? progName.Substring(12) : progName;
+          if (role == "StatusBar" && result.StatusBarNodes.Count < 2) result.StatusBarNodes.Add(node);
+
+          var patterns = new List<string>(4);
+          string val = null;
+          bool hasNonValuePattern = false;
+
+          if ((bool)node.GetCachedPropertyValue(AutomationElement.IsInvokePatternAvailableProperty)) { patterns.Add("Invoke"); hasNonValuePattern = true; }
+          if ((bool)node.GetCachedPropertyValue(AutomationElement.IsValuePatternAvailableProperty)) {
+            patterns.Add("Value");
+            try {
+              object rawVal = node.GetCachedPropertyValue(ValuePattern.ValueProperty, true);
+              if (rawVal != null && rawVal != AutomationElement.NotSupported) val = Convert.ToString(rawVal, CultureInfo.InvariantCulture);
+            } catch {}
+          }
+          if (string.IsNullOrEmpty(val) && role == "ComboBox" && !c.IsOffscreen) {
+            object spObj;
+            try {
+              if (node.TryGetCurrentPattern(SelectionPattern.Pattern, out spObj) && spObj is SelectionPattern) {
+                var sel = ((SelectionPattern)spObj).Current.GetSelection();
+                if (sel != null && sel.Length > 0) val = sel[0].Current.Name;
+              }
+            } catch {}
+            if (string.IsNullOrEmpty(val)) {
+              try {
+                var kid = TreeWalker.ControlViewWalker.GetFirstChild(node);
+                for (int k = 0; kid != null && k < 3 && string.IsNullOrEmpty(val); k++) {
+                  string kr = kid.Current.ControlType.ProgrammaticName;
+                  if (kr.IndexOf("Text", StringComparison.Ordinal) >= 0 || kr.IndexOf("Edit", StringComparison.Ordinal) >= 0) val = kid.Current.Name;
+                  kid = TreeWalker.ControlViewWalker.GetNextSibling(kid);
+                }
+              } catch {}
+            }
+          }
+          if (string.IsNullOrEmpty(val) && role == "Edit") {
+            object tpObj;
+            try {
+              if (node.TryGetCurrentPattern(TextPattern.Pattern, out tpObj) && tpObj is TextPattern) {
+                string t = ((TextPattern)tpObj).DocumentRange.GetText(256);
+                if (t != null) val = t.Trim();
+              }
+            } catch {}
+          }
+          if (role == "Document" && !c.IsOffscreen) {
+            object tpObj;
+            try {
+              if (node.TryGetCurrentPattern(TextPattern.Pattern, out tpObj) && tpObj is TextPattern) {
+                string rawDoc = ((TextPattern)tpObj).DocumentRange.GetText(3000);
+                if (!string.IsNullOrEmpty(rawDoc)) {
+                  string docText = WsCollapse.Replace(rawDoc, " ").Trim();
+                  if (docText.Length > (val != null ? val.Length : 0)) val = docText;
+                }
+              }
+            } catch {}
+          }
+          if ((bool)node.GetCachedPropertyValue(AutomationElement.IsTogglePatternAvailableProperty)) { patterns.Add("Toggle"); hasNonValuePattern = true; }
+          if ((bool)node.GetCachedPropertyValue(AutomationElement.IsSelectionItemPatternAvailableProperty)) { patterns.Add("Select"); hasNonValuePattern = true; }
+          if ((bool)node.GetCachedPropertyValue(AutomationElement.IsExpandCollapsePatternAvailableProperty)) { patterns.Add("Expand"); hasNonValuePattern = true; }
+
+          bool scrollable = false;
+          if ((bool)node.GetCachedPropertyValue(AutomationElement.IsScrollPatternAvailableProperty)) {
+            try {
+              object vScr = node.GetCachedPropertyValue(ScrollPattern.VerticallyScrollableProperty, true);
+              object hScr = node.GetCachedPropertyValue(ScrollPattern.HorizontallyScrollableProperty, true);
+              if (true.Equals(vScr) || true.Equals(hScr)) {
+                patterns.Add("Scroll");
+                scrollable = true;
+                hasNonValuePattern = true;
+              }
+            } catch {}
+          }
+
+          bool isInteractive = patterns.Count > 0 || InteractiveRoles.Contains(role);
+          bool isWebContainer = isChromiumWin && WebContainerRoles.Contains(role);
+          if (isWebContainer && isInteractive) {
+            isInteractive = hasNonValuePattern;
+          }
+
+          if (isInteractive && !c.IsOffscreen) {
+            idx += 1;
+            string rKey = "@d" + idx.ToString(CultureInfo.InvariantCulture);
+            string nm = c.Name ?? "";
+            if (uiaMap != null) uiaMap[rKey] = node;
+            if (uiaRefHwnd != null) uiaRefHwnd[rKey] = targetHwnd;
+            if (uiaRefName != null) {
+              var meta = new Hashtable(2);
+              meta["name"] = nm;
+              meta["role"] = role;
+              uiaRefName[rKey] = meta;
+            }
+            Hashtable rectHt = null;
+            System.Windows.Rect r = c.BoundingRectangle;
+            if (!double.IsInfinity(r.Left) && !double.IsNaN(r.Left) && !double.IsInfinity(r.Width) && !double.IsNaN(r.Width)) {
+              rectHt = new Hashtable(4);
+              rectHt["x"] = (int)Math.Round(r.Left);
+              rectHt["y"] = (int)Math.Round(r.Top);
+              rectHt["width"] = (int)Math.Round(r.Width);
+              rectHt["height"] = (int)Math.Round(r.Height);
+            }
+            var el = new Hashtable(9);
+            el["ref"] = rKey;
+            el["role"] = role;
+            el["name"] = nm;
+            el["automationId"] = c.AutomationId ?? "";
+            el["value"] = val;
+            el["enabled"] = c.IsEnabled;
+            el["scrollable"] = scrollable;
+            el["patterns"] = patterns.ToArray();
+            el["rect"] = rectHt;
+            result.Elements.Add(el);
+          } else if (role == "Text" && (!c.IsOffscreen || hasQuery) && result.StaticTexts.Count < textCap) {
+            string tn = (c.Name ?? "").Trim();
+            if (tn.Length > 0 && seenTexts.Add(tn)) {
+              result.StaticTexts.Add(tn.Length > 200 ? tn.Substring(0, 200) + "\u2026" : tn);
+            }
+          }
+
+          bool isTransparentWrapper = isWebContainer && !isInteractive;
+          int nextDepth = isTransparentWrapper ? depth : depth + 1;
+          bool skipOffscreen = !hasQuery && c.IsOffscreen && OffscreenSkipRoles.Contains(role);
+          if (depth < maxDepth && rawDepth < 24 && !skipOffscreen && queue.Count < queueCap) {
+            AutomationElement expandNode = node;
+            if (!entry.ChildrenCached) {
+              try { expandNode = node.GetUpdatedCache(cr); } catch { expandNode = null; }
+            }
+            if (expandNode != null) {
+              AutomationElementCollection kids = expandNode.CachedChildren;
+              int count = kids != null ? kids.Count : 0;
+              for (int ci = 0; ci < count && queue.Count < queueCap; ci++) {
+                queue.Enqueue(new WalkEntry { Node = kids[ci], Depth = nextDepth, RawDepth = rawDepth + 1, ChildrenCached = false });
+              }
+            }
+          }
+        } catch {}
+      }
+    }
+    result.FinalIndex = idx;
+    return result;
+  }
+}
+
+public static class UniversalFastJson {
+  public static string Serialize(object obj, int maxDepth = 10) {
+    var sb = new StringBuilder(512);
+    WriteValue(sb, obj, 0, maxDepth);
+    return sb.ToString();
+  }
+
+  private static void WriteString(StringBuilder sb, string s) {
+    sb.Append('"');
+    for (int i = 0; i < s.Length; i++) {
+      char ch = s[i];
+      switch (ch) {
+        case '"': sb.Append("\\\""); break;
+        case '\\': sb.Append("\\\\"); break;
+        case '\b': sb.Append("\\b"); break;
+        case '\f': sb.Append("\\f"); break;
+        case '\n': sb.Append("\\n"); break;
+        case '\r': sb.Append("\\r"); break;
+        case '\t': sb.Append("\\t"); break;
+        default:
+          if (ch < 0x20) sb.Append("\\u").Append(((int)ch).ToString("x4", CultureInfo.InvariantCulture));
+          else sb.Append(ch);
+          break;
+      }
+    }
+    sb.Append('"');
+  }
+
+  private static void WriteValue(StringBuilder sb, object val, int depth, int maxDepth) {
+    if (val == null || val == DBNull.Value) { sb.Append("null"); return; }
+    // Unwrap PowerShell PSObject wrappers cleanly (including PSCustomObject properties)
+    if (val.GetType().FullName == "System.Management.Automation.PSObject") {
+      var baseProp = val.GetType().GetProperty("BaseObject");
+      object baseObj = baseProp != null ? baseProp.GetValue(val, null) : null;
+      if (baseObj != null && baseObj.GetType().FullName == "System.Management.Automation.PSCustomObject") {
+        var propsProp = val.GetType().GetProperty("Properties");
+        var psProps = propsProp != null ? propsProp.GetValue(val, null) as IEnumerable : null;
+        if (psProps != null) {
+          sb.Append('{');
+          bool firstPs = true;
+          foreach (object pInfo in psProps) {
+            if (pInfo == null) continue;
+            var pt = pInfo.GetType();
+            var nameProp = pt.GetProperty("Name");
+            var valProp = pt.GetProperty("Value");
+            if (nameProp == null || valProp == null) continue;
+            string pName = Convert.ToString(nameProp.GetValue(pInfo, null), CultureInfo.InvariantCulture) ?? "";
+            object pVal = null;
+            try { pVal = valProp.GetValue(pInfo, null); } catch {}
+            if (!firstPs) sb.Append(',');
+            firstPs = false;
+            WriteString(sb, pName);
+            sb.Append(':');
+            WriteValue(sb, pVal, depth + 1, maxDepth);
+          }
+          sb.Append('}');
+          return;
+        }
+      }
+      val = baseObj;
+      if (val == null) { sb.Append("null"); return; }
+    }
+    if (val is string) { WriteString(sb, (string)val); return; }
+    if (val is bool) { sb.Append(((bool)val) ? "true" : "false"); return; }
+    if (val is int || val is long || val is short || val is byte || val is uint || val is ulong) {
+      sb.Append(Convert.ToString(val, CultureInfo.InvariantCulture)); return;
+    }
+    if (val is double) {
+      double d = (double)val;
+      if (double.IsNaN(d) || double.IsInfinity(d)) sb.Append("null");
+      else sb.Append(d.ToString("R", CultureInfo.InvariantCulture));
+      return;
+    }
+    if (val is float) {
+      float f = (float)val;
+      if (float.IsNaN(f) || float.IsInfinity(f)) sb.Append("null");
+      else sb.Append(f.ToString("R", CultureInfo.InvariantCulture));
+      return;
+    }
+    if (val is decimal) { sb.Append(((decimal)val).ToString(CultureInfo.InvariantCulture)); return; }
+    if (depth >= maxDepth) { WriteString(sb, Convert.ToString(val, CultureInfo.InvariantCulture) ?? ""); return; }
+    if (val is IDictionary) {
+      sb.Append('{');
+      bool first = true;
+      foreach (DictionaryEntry de in (IDictionary)val) {
+        if (!first) sb.Append(',');
+        first = false;
+        WriteString(sb, Convert.ToString(de.Key, CultureInfo.InvariantCulture) ?? "");
+        sb.Append(':');
+        WriteValue(sb, de.Value, depth + 1, maxDepth);
+      }
+      sb.Append('}');
+      return;
+    }
+    if (val is IEnumerable) {
+      sb.Append('[');
+      bool first = true;
+      foreach (object item in (IEnumerable)val) {
+        if (!first) sb.Append(',');
+        first = false;
+        WriteValue(sb, item, depth + 1, maxDepth);
+      }
+      sb.Append(']');
+      return;
+    }
+    // Plain C# DTO (e.g. UniversalWinInfo)
+    var t = val.GetType();
+    var fields = t.GetFields(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance);
+    var props = t.GetProperties(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance);
+    if (fields.Length > 0 || props.Length > 0) {
+      sb.Append('{');
+      bool first = true;
+      foreach (var fi in fields) {
+        if (!first) sb.Append(',');
+        first = false;
+        WriteString(sb, fi.Name);
+        sb.Append(':');
+        WriteValue(sb, fi.GetValue(val), depth + 1, maxDepth);
+      }
+      foreach (var pi in props) {
+        if (!pi.CanRead || pi.GetIndexParameters().Length > 0) continue;
+        if (!first) sb.Append(',');
+        first = false;
+        WriteString(sb, pi.Name);
+        sb.Append(':');
+        object pv = null;
+        try { pv = pi.GetValue(val, null); } catch {}
+        WriteValue(sb, pv, depth + 1, maxDepth);
+      }
+      sb.Append('}');
+      return;
+    }
+    WriteString(sb, Convert.ToString(val, CultureInfo.InvariantCulture) ?? "");
+  }
+}
 "@
 
+$nativeRefs = @(
+  "System.Drawing",
+  "System.Windows.Forms",
+  [System.Windows.Automation.AutomationElement].Assembly.Location,
+  [System.Windows.Automation.ControlType].Assembly.Location,
+  [System.Windows.Rect].Assembly.Location
+)
 if (Test-Path $nativeDll) {
   try {
     [void][System.Reflection.Assembly]::LoadFrom($nativeDll)
   } catch {
-    Add-Type -TypeDefinition $nativeCs -ReferencedAssemblies @("System.Drawing", "System.Windows.Forms")
+    Add-Type -TypeDefinition $nativeCs -ReferencedAssemblies $nativeRefs
   }
 } else {
   try {
-    Add-Type -TypeDefinition $nativeCs -ReferencedAssemblies @("System.Drawing", "System.Windows.Forms") -OutputAssembly $nativeDll -OutputType Library
+    Add-Type -TypeDefinition $nativeCs -ReferencedAssemblies $nativeRefs -OutputAssembly $nativeDll -OutputType Library
     [void][System.Reflection.Assembly]::LoadFrom($nativeDll)
   } catch {
-    Add-Type -TypeDefinition $nativeCs -ReferencedAssemblies @("System.Drawing", "System.Windows.Forms")
+    Add-Type -TypeDefinition $nativeCs -ReferencedAssemblies $nativeRefs
   }
 }
 # Warm-up run (after an install or update): build the native DLL ahead of time, then exit.
@@ -1984,6 +2355,22 @@ function Take-UiaSnapshot([string]$appFilter, [int]$maxDepth, [int]$maxNodes, [s
   } catch {}
   if ($isChromiumWin -and [string]::IsNullOrWhiteSpace($rootRef)) { Sync-WebTree $target }
   $allElements = New-Object System.Collections.ArrayList
+  $staticTexts = New-Object System.Collections.ArrayList
+  $statusBarNodes = New-Object System.Collections.ArrayList
+  # A query is a search: off-screen text counts too (a value further down a page, a virtualized row).
+  $hasQuery = -not [string]::IsNullOrWhiteSpace($query)
+  $usedCompiledWalker = $false
+  try {
+    $walkRes = [UniversalUiaWalker]::Walk($target, $maxDepth, $maxNodes, $hasQuery, $isChromiumWin, [long]$targetHwnd, $script:uiaMap, $script:uiaRefHwnd, $script:uiaRefName)
+    $allElements = $walkRes.Elements
+    $staticTexts = $walkRes.StaticTexts
+    $statusBarNodes = $walkRes.StatusBarNodes
+    $usedCompiledWalker = $true
+  } catch {
+    $usedCompiledWalker = $false
+  }
+
+  if (-not $usedCompiledWalker) {
   $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
   # SOTA UIA CacheRequest: prefetch all properties & pattern availability flags in batched COM calls
   # instead of 10-12 cross-process COM round-trips per control (5x-15x faster snapshots on WinUI/UWP/Win32).
@@ -2007,11 +2394,7 @@ function Take-UiaSnapshot([string]$appFilter, [int]$maxDepth, [int]$maxNodes, [s
   $cr.Add([System.Windows.Automation.ValuePattern]::ValueProperty)
 
   $queue = New-Object System.Collections.Queue
-  $staticTexts = New-Object System.Collections.ArrayList
-  $statusBarNodes = New-Object System.Collections.ArrayList
   $seenTexts = @{}
-  # A query is a search: off-screen text counts too (a value further down a page, a virtualized row).
-  $hasQuery = -not [string]::IsNullOrWhiteSpace($query)
   $textCap = if ($hasQuery) { 400 } else { 40 }
   $queueCap = [Math]::Max(320, $maxNodes * 4)
   $scope = $cr.Activate()
@@ -2155,6 +2538,7 @@ function Take-UiaSnapshot([string]$appFilter, [int]$maxDepth, [int]$maxNodes, [s
     }
   } finally {
     if ($null -ne $scope) { $scope.Dispose() }
+  }
   }
 
   $winTitle = ""
@@ -4532,7 +4916,12 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
       if ($env:AGATE_SENTINEL_DEBUG -and $res -is [hashtable]) { $res.sentinel = [UniversalNativeInput]::SentinelLog }
       [UniversalNativeInput]::SentinelLog = ""
     }
-    $out = @{ id = $id; ok = $true; result = $res } | ConvertTo-Json -Compress -Depth 6
+    $payloadObj = @{ id = $id; ok = $true; result = $res }
+    try {
+      $out = [UniversalFastJson]::Serialize($payloadObj, 8)
+    } catch {
+      $out = $payloadObj | ConvertTo-Json -Compress -Depth 6
+    }
     [Console]::Out.WriteLine($out)
     [Console]::Out.Flush()
   } catch {

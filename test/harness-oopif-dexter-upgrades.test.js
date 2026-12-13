@@ -801,7 +801,7 @@ test("Electron/OS worker & browser/MCP speed optimizations preserve all safety i
 
   const pyWorker = readFileSync("src/motor/dexter-image-worker.py", "utf8");
   assert.match(pyWorker, /def detect_best_device/, "Dexter worker must auto-detect CUDA/MPS/CPU");
-  assert.match(pyWorker, /_launch_server_on\("cpu"/, "Dexter worker must auto-fall back to CPU if GPU server fails");
+  assert.match(pyWorker, /_load_direct_runner_on\("cpu"\)/, "Dexter worker must auto-fall back to CPU if GPU load/inference fails");
   assert.match(pyWorker, /fallbackFrom/, "Dexter worker must honestly report fallbackFrom when CPU fallback triggers");
   assert.match(mcpSrc, /dexterFirst:\s*true/, "Browser MCP must prioritize Dexter-1 first when installed with automatic DOM fallback");
   assert.match(cuSrc, /dexterFirst:\s*true/, "Computer-Use os.clickRef must prioritize Dexter-1 first when installed with automatic UIA fallback");
@@ -860,13 +860,20 @@ test("downloadHfModelFast supports custom HF_ENDPOINT mirrors and falls back cle
   }
 });
 
-test("Dexter zero-cold-stall prewarm, cross-process lock, hybrid virtual clock, and drag-settle invariants", () => {
+test("Dexter direct in-process runner, 1024x768 + TF32, multi-core CPU, shared daemon, and compiled C# UIA walker invariants", () => {
   const pyWorker = readFileSync("src/motor/dexter-image-worker.py", "utf8");
   assert.match(pyWorker, /class _CrossProcessLock/, "Worker must coordinate multi-process GPU startup with a file lock");
-  assert.match(pyWorker, /def _install_fast_virtual_play/, "Worker must accelerate virtual cursor playback");
-  assert.match(pyWorker, /DRAG_SETTLE_TICKS/, "Worker must detect drag-settle arrival on static pre-action screenshots");
-  assert.match(pyWorker, /def ensure_persistent_session/, "Worker must reuse persistent ThinSession across calls");
-  assert.match(pyWorker, /10048/, "Worker must treat port-in-use as concurrent-startup race, not GPU failure");
+  assert.match(pyWorker, /def _load_direct_runner_on/, "Worker must run ModelRunner directly in-process (zero WebSocket/JPEG overhead)");
+  assert.match(pyWorker, /allow_tf32\s*=\s*True/, "Worker must enable TF32 on CUDA GPUs");
+  assert.match(pyWorker, /torch\.set_num_threads/, "Worker must enable multi-core PyTorch threads on CPU-only machines");
+  assert.match(pyWorker, /VISION_W\s*=\s*int\(os\.environ\.get\("DEXTER_VISION_WIDTH"\)\s*or\s*1024\)/, "Worker must default to native 1024x768 Dexter vision grid");
+  assert.match(pyWorker, /def _start_shared_http_server/, "Worker must expose shared loopback HTTP daemon so multiple Agate processes share one VRAM copy");
+  assert.match(pyWorker, /DRAG_SETTLE_PASSES/, "Worker must detect drag-settle arrival on static pre-action screenshots");
+
+  const ps1 = readFileSync("src/os/win32-uia-worker.ps1", "utf8");
+  assert.match(ps1, /public static class UniversalUiaWalker/, "Windows OS worker must include compiled C# UniversalUiaWalker");
+  assert.match(ps1, /public static class UniversalFastJson/, "Windows OS worker must include compiled C# UniversalFastJson serializer");
+  assert.match(ps1, /\[UniversalUiaWalker\]::Walk\(/, "Take-UiaSnapshot must invoke compiled C# UniversalUiaWalker with PS fallback");
 
   const dexJs = readFileSync("src/motor/dexter.js", "utf8");
   assert.match(dexJs, /export function isSharedDexterWarm/, "dexter.js must expose isSharedDexterWarm()");
