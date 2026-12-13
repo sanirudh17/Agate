@@ -6,7 +6,7 @@
   "description": "Agate — a local-first Chromium browser agent, browser-automation MCP, and Windows computer-use skill powered by your installed coding agents (OpenCode, Antigravity, Claude Code, Codex, Pi, Grok).",
   "repository": {
     "type": "git",
-    "url": "https://github.com/sanirudh17/Agate.git"
+    "url": "git+https://github.com/sanirudh17/Agate.git"
   },
   "homepage": "https://github.com/sanirudh17/Agate#readme",
   "bugs": {
@@ -33,7 +33,7 @@
     "start-bridge.cmd"
   ],
   "bin": {
-    "agate": "./src/cli.js"
+    "agate": "src/cli.js"
   },
   "engines": {
     "node": ">=22"
