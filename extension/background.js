@@ -3755,7 +3755,19 @@ async function handleRelayCommand(command, args = {}) {
 
   const tabId = await resolveRelayTabId(args.tabId, command);
 
+  const isProtectedBrowserUrl = (raw) => {
+    const s = String(raw || "").trim().toLowerCase();
+    if (!s) return false;
+    if (/^(?:chrome|chrome-extension|devtools|edge|brave|vivaldi|opera|moz-extension|safari-extension|safari-web-extension):\/\//.test(s)) return true;
+    if (s.startsWith("view-source:")) return true;
+    if (s.startsWith("about:") && s !== "about:blank" && !s.startsWith("about:blank#")) return true;
+    return false;
+  };
+
   if (command === "page.navigate") {
+    if (isProtectedBrowserUrl(args.url)) {
+      return { ok: false, code: "PROTECTED_SURFACE", forHuman: true, error: `PROTECTED_SURFACE: Browser-internal URL (${args.url}) is protected and cannot be automated.` };
+    }
     const targetUrl = normalizeUrl(args.url);
     if (!targetUrl) return { ok: false, error: `Invalid URL: ${args.url}` };
     await chrome.tabs.update(tabId, { url: targetUrl });
@@ -3991,11 +4003,90 @@ async function handleRelayCommand(command, args = {}) {
     const navigations = [];
     let offset = 0;
     let remaining = steps;
-    for (let hop = 0; hop < 5; hop++) {
+    for (let hop = 0; hop < 8; hop++) {
+      // Execute leading/inline page.navigate steps directly in the service worker, then resume remaining steps on the loaded page.
+      while (remaining.length && String(remaining[0]?.tool || "") === "page.navigate") {
+        const navStep = remaining.shift();
+        const rawUrl = navStep?.args?.url || "";
+        if (isProtectedBrowserUrl(rawUrl)) {
+          return {
+            ok: false,
+            code: "PROTECTED_SURFACE",
+            forHuman: true,
+            failedStep: offset + 1,
+            completedSteps: done.length,
+            error: `Step ${offset + 1} (page.navigate) blocked: PROTECTED_SURFACE (${rawUrl})`,
+            results: [...done, { step: offset + 1, tool: "page.navigate", ok: false, code: "PROTECTED_SURFACE", error: `PROTECTED_SURFACE (${rawUrl})` }],
+            ...(navigations.length ? { navigations } : {}),
+            tabId,
+          };
+        }
+        const targetUrl = normalizeUrl(rawUrl);
+        if (!targetUrl) {
+          return {
+            ok: false,
+            failedStep: offset + 1,
+            completedSteps: done.length,
+            error: `Step ${offset + 1} (page.navigate) failed: Invalid URL ${rawUrl}`,
+            results: [...done, { step: offset + 1, tool: "page.navigate", ok: false, error: `Invalid URL ${rawUrl}` }],
+            ...(navigations.length ? { navigations } : {}),
+            tabId,
+          };
+        }
+        await chrome.tabs.update(tabId, { url: targetUrl });
+        await waitForTabUsable(tabId, 12000, targetUrl).catch(() => {});
+        const readyNav = await ensureContentScript(tabId, targetUrl).catch(() => ({ restricted: true }));
+        if (!readyNav.restricted && args.showVisuals !== false) bumpRelayOverlay(tabId, args.agent);
+        const tabNav = await chrome.tabs.get(tabId).catch(() => null);
+        done.push({ step: offset + 1, tool: "page.navigate", ok: true, navigated: true, url: tabNav?.url || targetUrl });
+        navigations.push({ afterStep: offset + 1, url: tabNav?.url || targetUrl });
+        offset += 1;
+        if (remaining.length && readyNav.restricted) {
+          return {
+            ok: false,
+            completedSteps: done.length,
+            failedStep: offset + 1,
+            error: `Step ${offset + 1} could not run: navigated to a restricted page (${tabNav?.url || targetUrl})`,
+            results: done,
+            navigations,
+            tabId,
+          };
+        }
+      }
+      if (!remaining.length) {
+        const obs = args.skipObserve ? null : (await sendTabMessage(tabId, { type: "UA_OBSERVE" }, 5000).catch(() => null))?.observation;
+        return {
+          ok: true,
+          completedSteps: done.length,
+          results: done,
+          ...(navigations.length ? { navigations } : {}),
+          ...(obs ? { observation: obs } : {}),
+          tabId,
+        };
+      }
+      // Split at the next inline page.navigate step so content script runs only the contiguous DOM chunk.
+      const nextNavIdx = remaining.findIndex((s) => String(s?.tool || "") === "page.navigate");
+      const chunk = nextNavIdx >= 0 ? remaining.slice(0, nextNavIdx) : remaining;
+      const tailAfterChunk = nextNavIdx >= 0 ? remaining.slice(nextNavIdx) : [];
       batchProgress.delete(tabId);
       try {
-        const res = await sendTabMessageWatched(tabId, { type: "UA_BATCH", steps: remaining, ...(args.dialog ? { dialog: args.dialog } : {}) }, 35000);
+        const res = await sendTabMessageWatched(
+          tabId,
+          {
+            type: "UA_BATCH",
+            steps: chunk,
+            skipObserve: Boolean(args.skipObserve) || tailAfterChunk.length > 0,
+            ...(args.dialog ? { dialog: args.dialog } : {}),
+          },
+          35000,
+        );
         const shifted = (res?.results || []).map((r) => ({ ...r, step: (r.step || 0) + offset }));
+        if (res?.ok !== false && tailAfterChunk.length > 0) {
+          done.push(...shifted);
+          offset += chunk.length;
+          remaining = tailAfterChunk;
+          continue;
+        }
         return {
           ...(res || { ok: false }),
           ...(res?.failedStep ? { failedStep: res.failedStep + offset } : {}),
@@ -4011,7 +4102,7 @@ async function handleRelayCommand(command, args = {}) {
         const prog = batchProgress.get(tabId) || { started: 0, results: [] };
         let idx = Math.max(0, prog.started);
         for (const r of prog.results) done.push({ ...r, step: (r.step || 0) + offset });
-        const startedTool = String(remaining[idx]?.tool || "");
+        const startedTool = String(chunk[idx]?.tool || "");
         if (startedTool === "page.wait") {
           idx -= 1; // a wait interrupted by the page load is re-run on the new page
         } else {
@@ -4020,18 +4111,18 @@ async function handleRelayCommand(command, args = {}) {
         await waitForTabReady(tabId, 15000).catch(() => {});
         const tab = await chrome.tabs.get(tabId).catch(() => null);
         navigations.push({ afterStep: offset + Math.max(idx, 0) + (idx >= 0 ? 1 : 0), url: tab?.url || err.url });
-        remaining = remaining.slice(idx + 1);
+        remaining = [...chunk.slice(idx + 1), ...tailAfterChunk];
         offset += idx + 1;
         const ready = await ensureContentScript(tabId).catch(() => ({ restricted: true }));
         if (!remaining.length || ready.restricted) {
-          const obs = ready.restricted ? null : (await sendTabMessage(tabId, { type: "UA_OBSERVE" }, 5000).catch(() => null))?.observation;
+          const obs = ready.restricted || args.skipObserve ? null : (await sendTabMessage(tabId, { type: "UA_OBSERVE" }, 5000).catch(() => null))?.observation;
           return {
             ok: remaining.length === 0,
             completedSteps: done.length,
             results: done,
             navigations,
             ...(remaining.length ? { failedStep: offset + 1, error: `Step ${offset + 1} could not run: the page navigated to a page Agate cannot script (${tab?.url || ""})` } : {}),
-            observation: obs,
+            ...(obs ? { observation: obs } : {}),
             tabId,
           };
         }
@@ -4046,12 +4137,14 @@ async function handleRelayCommand(command, args = {}) {
     const cleanArgs = { ...args, fast: true };
     delete cleanArgs.tabId;
     delete cleanArgs.showVisuals;
+    delete cleanArgs.snapshot;
     const frameTarget = parseCrossOriginRef(cleanArgs.elementId);
     const res = frameTarget
       ? await actInCrossOriginFrame(tabId, frameTarget.frameId, frameTarget.localId, { tool: command, args: cleanArgs })
       : await sendTabMessageWatched(tabId, { type: "UA_ACT", action: { tool: command, args: cleanArgs } }, 10000);
     // Auto post-action settle + compact fresh page state (avoids an extra snapshot turn!)
     let postState = null;
+    let inlineObs = null;
     if (res?.ok && args.includeState !== false) {
       const tInfo = await chrome.tabs.get(tabId).catch(() => null);
       if (tInfo?.active) {
@@ -4063,6 +4156,7 @@ async function handleRelayCommand(command, args = {}) {
       if (!readyAfter.restricted) {
         const obsAfter = (await sendTabMessage(tabId, { type: "UA_OBSERVE" }, 4000).catch(() => null))?.observation;
         if (obsAfter) {
+          if (args.snapshot) inlineObs = obsAfter;
           postState = {
             url: obsAfter.url,
             title: obsAfter.title,
@@ -4072,7 +4166,7 @@ async function handleRelayCommand(command, args = {}) {
         }
       }
     }
-    return { ...(res || { ok: false }), tabId, ...(postState ? { postState } : {}) };
+    return { ...(res || { ok: false }), tabId, ...(postState ? { postState } : {}), ...(inlineObs ? { observation: inlineObs } : {}) };
   }
 
   return { ok: false, error: `Unsupported relay command: ${command}` };

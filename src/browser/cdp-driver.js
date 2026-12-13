@@ -1542,7 +1542,34 @@ export class CdpDriver {
       if (${JSON.stringify(expectedDocToken)} && window.__agateDocToken && window.__agateDocToken !== ${JSON.stringify(expectedDocToken)}) {
         return { ok: false, reason: 'doc_navigated' };
       }
-      const el = window.__agentEls && window.__agentEls.get(${JSON.stringify(localId)});
+      let el = window.__agentEls && window.__agentEls.get(${JSON.stringify(localId)});
+      let recoveredByAttr = false;
+      if (!el || !el.isConnected) {
+        // Automatic zero-setup recovery if page scripts cleared window.__agentEls:
+        // search document + open Shadow DOM roots for the exact data-agent-id stamped at observe().
+        const sel = '[data-agent-id="' + ${JSON.stringify(localId)} + '"]';
+        const findDeep = (root) => {
+          if (!root) return null;
+          let hit = null;
+          try { hit = root.querySelector(sel); } catch {}
+          if (hit) return hit;
+          let all = [];
+          try { all = root.querySelectorAll('*'); } catch {}
+          for (let i = 0; i < all.length; i++) {
+            if (all[i].id === '__agent_overlay_host') continue;
+            if (all[i].shadowRoot) {
+              const sub = findDeep(all[i].shadowRoot);
+              if (sub) return sub;
+            }
+          }
+          return null;
+        };
+        el = findDeep(document);
+        if (el && el.isConnected) {
+          recoveredByAttr = true;
+          if (window.__agentEls instanceof Map) window.__agentEls.set(${JSON.stringify(localId)}, el);
+        }
+      }
       if (!el || !el.isConnected) return { ok: false };
       el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
       if (${focus ? "true" : "false"} && typeof el.focus === 'function') {
@@ -1570,6 +1597,7 @@ export class CdpDriver {
         intercepted,
         interceptedBy: intercepted ? (hit.tagName.toLowerCase() + (hit.id ? '#' + hit.id : '')) : null,
         hasValue: 'value' in el ? String(el.value ?? '').length > 0 : Boolean(el.isContentEditable && (el.textContent || '').length > 0),
+        ...(recoveredByAttr ? { recoveredByAttr: true } : {}),
       };
     })()`, targetSessionId);
 

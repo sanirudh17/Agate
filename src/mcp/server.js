@@ -1402,6 +1402,7 @@ export function createAgateMcpHandler({
           ...(args.clickCount ? { clickCount: Number(args.clickCount) } : {}),
           ...(Array.isArray(args.modifiers) ? { modifiers: args.modifiers } : {}),
           ...(args.dialog ? { dialog: String(args.dialog) } : {}),
+          ...(args.snapshot ? { snapshot: true } : {}),
           tabId: args.tabId,
         },
         relayOpts,
@@ -1409,12 +1410,19 @@ export function createAgateMcpHandler({
       const generation = bumpTabGeneration(res?.tabId ?? args.tabId);
       let snapTail = "";
       if (args.snapshot && res?.ok !== false) {
-        const obsRes = await relayCaller("page.observe", { tabId: res?.tabId ?? args.tabId }, relayOpts).catch(() => null);
-        if (obsRes?.observation) {
-          snapTail = `\n\n${formatDiffOrFullSnapshot(obsRes.tabId ?? res?.tabId ?? args.tabId, obsRes.observation, false)}`;
+        let obsInline = res?.observation || null;
+        let obsTab = res?.tabId ?? args.tabId;
+        if (!obsInline) {
+          const obsRes = await relayCaller("page.observe", { tabId: obsTab }, relayOpts).catch(() => null);
+          obsInline = obsRes?.observation || null;
+          obsTab = obsRes?.tabId ?? obsTab;
+        }
+        if (obsInline) {
+          snapTail = `\n\n${formatDiffOrFullSnapshot(obsTab, obsInline, false)}`;
         }
       }
-      return { content: [{ type: "text", text: JSON.stringify({ ...res, generation }) + snapTail }] };
+      const { observation: _omitObs, ...cleanRes } = res && typeof res === "object" ? res : { ok: false };
+      return { content: [{ type: "text", text: JSON.stringify({ ...cleanRes, generation }) + snapTail }] };
     }
     if (name === "browser_type") {
       const res = await relayCaller(
@@ -1476,6 +1484,7 @@ export function createAgateMcpHandler({
     }
     if (name === "browser_batch") {
       const TOOL_MAP = {
+        navigate: "page.navigate",
         click: "page.click",
         type: "page.type",
         fill: "page.type",
@@ -1518,7 +1527,12 @@ export function createAgateMcpHandler({
         : [];
       const res = await relayCaller(
         "page.batch",
-        { steps, tabId: args.tabId, ...(args.dialog ? { dialog: String(args.dialog) } : {}) },
+        {
+          steps,
+          tabId: args.tabId,
+          ...(args.read ? { skipObserve: true } : {}),
+          ...(args.dialog ? { dialog: String(args.dialog) } : {}),
+        },
         { ...relayOpts, timeoutMs: 40000, returnFailures: true },
       );
       let snap = "";

@@ -229,6 +229,65 @@ test("MCP enforces SurfacePolicy, inline snapshot:true on click/batch, idempoten
   const bFailJson = JSON.parse(bFail.result.content[0].text.split("\n\n")[0]);
   assert.equal(bFailJson.completedCount, 1);
   assert.equal(bFailJson.failedIndex, 1);
+
+  // 5) Zero-double-observe on Relay browser_click({ snapshot: true }) + navigate/skipObserve in browser_batch
+  let singleTripCalls = [];
+  const fastHandler = createAgateMcpHandler({
+    cdpFallbackEnabled: false,
+    relayCaller: async (cmd, args) => {
+      singleTripCalls.push({ cmd, args });
+      if (cmd === "page.click") {
+        return {
+          ok: true,
+          tabId: 9,
+          observation: { title: "After Click", url: "https://app.example.com/done", elements: [{ id: "e1", tag: "button", role: "button", label: "Next" }] },
+        };
+      }
+      if (cmd === "page.batch") {
+        return { ok: true, tabId: 9, completedSteps: args.steps.length, results: args.steps.map((s, i) => ({ step: i + 1, tool: s.tool, ok: true })) };
+      }
+      if (cmd === "page.read") {
+        return { tabId: 9, page: { title: "Read Done", url: "https://app.example.com/done", text: "Clean read body" } };
+      }
+      return { ok: true };
+    },
+  });
+  const clickOneTrip = await fastHandler.handleRpc({
+    jsonrpc: "2.0",
+    id: 6,
+    method: "tools/call",
+    params: { name: "browser_click", arguments: { elementId: "@e1", snapshot: true, tabId: 9 } },
+  });
+  assert.equal(singleTripCalls.length, 1, "browser_click({ snapshot: true }) must reuse inline observation without a second page.observe round-trip");
+  assert.equal(singleTripCalls[0].args.snapshot, true);
+  assert.match(clickOneTrip.result.content[0].text, /After Click/);
+
+  singleTripCalls = [];
+  await fastHandler.handleRpc({
+    jsonrpc: "2.0",
+    id: 7,
+    method: "tools/call",
+    params: {
+      name: "browser_batch",
+      arguments: {
+        tabId: 9,
+        read: true,
+        steps: [
+          { op: "navigate", url: "https://app.example.com/next" },
+          { op: "click", target: "Next" },
+        ],
+      },
+    },
+  });
+  assert.equal(singleTripCalls[0].cmd, "page.batch");
+  assert.equal(singleTripCalls[0].args.skipObserve, true);
+  assert.equal(singleTripCalls[0].args.steps[0].tool, "page.navigate");
+
+  // Verify extension background.js wires hard-deny URL guard + inline batch navigation + single-trip click snapshot
+  const bgJs = await readFile(resolve("extension/background.js"), "utf8");
+  assert.match(bgJs, /isProtectedBrowserUrl/);
+  assert.match(bgJs, /String\(remaining\[0\]\?\.tool \|\| ""\) === "page\.navigate"/);
+  assert.match(bgJs, /if \(args\.snapshot\) inlineObs = obsAfter;/);
 });
 
 test("OS computer-use enforces SurfacePolicy, idempotent batchId, generation counter, and worker protected-overlay guard", async () => {
@@ -323,14 +382,20 @@ test("live CDP: open Shadow DOM piercing, sibling-insertion immunity + isolated-
     const shadowClicked = await driver.evaluate("Boolean(window.__shadowClicked)");
     assert.equal(shadowClicked, true, "Shadow DOM button click must fire");
 
-    // Pin targetEl to real CDP backendNodeId, then BOTH insert 3 decoy buttons with the SAME label BEFORE it
-    // AND wipe window.__agentEls to simulate aggressive page script tampering!
+    // 1) Automatic zero-setup recovery if page scripts wipe window.__agentEls (still keeps data-agent-id)
+    await driver.evaluate(`window.__agentEls.clear();`);
+    const autoRec = await driver.resolveElement(targetEl.ref);
+    assert.equal(autoRec.recoveredByAttr, true, "Must auto-recover via deep data-agent-id without manual pinning");
+
+    // 2) Pin targetEl to real CDP backendNodeId, then insert 3 decoy buttons with the SAME label BEFORE it,
+    //    wipe window.__agentEls, AND remove data-agent-id to simulate maximum hostile DOM/script tampering!
     const backendNodeId = await driver.pinRefBackendNode(targetEl.ref);
     assert.ok(typeof backendNodeId === "number" && backendNodeId > 0, "pinRefBackendNode must return valid CDP backendNodeId");
 
     await driver.evaluate(`(() => {
       const row = document.getElementById('btn-row');
       const orig = document.getElementById('target-btn');
+      orig.removeAttribute('data-agent-id');
       for (let i = 0; i < 3; i++) {
         const decoy = document.createElement('button');
         decoy.textContent = 'Confirm Action';

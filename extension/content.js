@@ -2952,7 +2952,7 @@
             }
           }
         }
-        return { ok: true, completedSteps: results.length, results, observation: observePage() };
+        return { ok: true, completedSteps: results.length, results, ...(message.skipObserve ? {} : { observation: observePage() }) };
       })()
         .then((res) => sendResponse(res))
         .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
