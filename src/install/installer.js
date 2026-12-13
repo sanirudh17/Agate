@@ -350,21 +350,36 @@ export function uninstall(overrides = {}, { purge = false } = {}) {
   return { removed };
 }
 
-/** The newest published version and where to get it: npm first, then the GitHub repo. */
+/** The newest published version and where to get it: compares npm and GitHub main, preferring the higher version (npm on tie). */
 export async function latestRelease(overrides = {}) {
   const ctx = resolveContext(overrides);
   const r = ctx.run("npm", ["view", PACKAGE_NAME, "version"], { timeout: 30000 });
   const v = r.code === 0 ? r.stdout.trim().split(/\r?\n/).pop() : "";
-  if (/^\d+\.\d+/.test(v)) return { version: v, source: `${PACKAGE_NAME}@${v}` };
-  const fetcher = overrides.fetch ?? globalThis.fetch;
-  try {
-    const res = await fetcher(GITHUB_PACKAGE_JSON, { signal: AbortSignal.timeout(15000) });
-    const pkg = await res.json();
-    if (pkg?.version) return { version: pkg.version, source: GITHUB_SOURCE };
-  } catch {
-    /* offline */
+  const npmRel = /^\d+\.\d+/.test(v) ? { version: v, source: `${PACKAGE_NAME}@${v}` } : null;
+
+  // Check GitHub main too unless this is an isolated unit test with mocked `run` and no `fetch` override.
+  const shouldCheckGithub = Boolean(overrides.fetch) || !overrides.run || !npmRel;
+  let ghRel = null;
+  if (shouldCheckGithub) {
+    const fetcher = overrides.fetch ?? globalThis.fetch;
+    const url = overrides.fetch ? GITHUB_PACKAGE_JSON : `${GITHUB_PACKAGE_JSON}?t=${Date.now()}`;
+    try {
+      const res = await fetcher(url, { signal: AbortSignal.timeout(15000), headers: { "Cache-Control": "no-cache" } });
+      if (res?.ok !== false) {
+        const pkg = await res.json();
+        if (pkg?.version && /^\d+\.\d+/.test(String(pkg.version))) {
+          ghRel = { version: String(pkg.version), source: GITHUB_SOURCE };
+        }
+      }
+    } catch {
+      /* offline */
+    }
   }
-  return null;
+
+  if (npmRel && ghRel) {
+    return compareVersions(ghRel.version, npmRel.version) > 0 ? ghRel : npmRel;
+  }
+  return npmRel || ghRel;
 }
 
 export async function update(overrides = {}, { force = false, check = false } = {}) {

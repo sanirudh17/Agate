@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { parseBatchInput } from "./core/batch-parser.js";
 import { DEFAULT_ACP_BRIDGE_MODEL, DEFAULT_ACP_BRIDGE_PORT, DEFAULT_REAL_MODEL } from "./core/defaults.js";
 import { callSessionDaemon } from "./daemon/session-daemon.js";
+import { packageVersion } from "./install/installer.js";
 
 // Heavy modules load only for the commands that use them: `agate os ...` and `agate ext ...` start
 // without paying for the bridge, MCP server, demo server or brains.
@@ -24,16 +25,17 @@ const loadDocExtract = lazy("./core/doc-extract.js");
 const callExtensionRelay = async (...a) => (await loadMcp()).callExtensionRelay(...a);
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const AGATE_VERSION = packageVersion(REPO_ROOT);
 const SKILL_PATH = join(REPO_ROOT, "skill", "SKILL.md");
 
-const HELP = `Agate — Local-First Browser & Windows Desktop Computer-Use Agent
+const HELP = `Agate v${AGATE_VERSION} — Local-First Browser & Windows Desktop Computer-Use Agent
 
 Install, update, remove (npx @sanirudh17/agate install, or npx github:sanirudh17/Agate install):
   agate install [--force] [--no-skill] [--no-mcp] [--with-dexter]
                                          Copy Agate to ~/.agate/app, add the agate command, the skill and the MCP server to your agents
-  agate update [--check] [--force]       Install the newest version (npm, else GitHub) and reload the extension
+  agate update [--check] [--force]       Install the newest version (npm or GitHub, whichever is newer), refresh skills & reload extension
   agate uninstall [--purge]              Remove what install added (--purge: also notes and settings in ~/.agate)
-  agate version                          Show the version
+  agate version | --version | -v         Show the version
 
 Optional Local Visual-Motor Models (opt-in GPU add-ons; separate from your coding-agent planners):
   agate model list [--json]              List optional local models and their install status
@@ -149,6 +151,7 @@ const BOOLEAN_FLAGS = new Set([
   "bg",
   "append",
   "help",
+  "version",
   "acp-allow-tools",
   "block-input",
   "close",
@@ -164,6 +167,10 @@ export function parseArgs(argv) {
     }
     if (token === "-h") {
       args.h = true;
+      continue;
+    }
+    if (token === "-v" || token === "-V") {
+      args.v = true;
       continue;
     }
     if (!token.startsWith("--")) {
@@ -956,6 +963,12 @@ async function main() {
     console.log(HELP);
     return 0;
   }
+  if (args.version || args.v || args.V) {
+    const { readManifest, resolveContext } = await import("./install/installer.js");
+    const m = readManifest(resolveContext());
+    console.log(`agate ${AGATE_VERSION}${m ? ` (installed ${m.version} in ${m.app})` : ""}`);
+    return 0;
+  }
 
   const rawCommand = args._[0] ?? "demo";
   const command = COMMAND_ALIASES[rawCommand] ?? rawCommand;
@@ -992,9 +1005,9 @@ async function main() {
     return 0;
   }
   if (command === "version") {
-    const { packageVersion, readManifest, resolveContext } = await import("./install/installer.js");
+    const { readManifest, resolveContext } = await import("./install/installer.js");
     const m = readManifest(resolveContext());
-    console.log(`agate ${packageVersion(REPO_ROOT)}${m ? ` (installed ${m.version} in ${m.app})` : ""}`);
+    console.log(`agate ${AGATE_VERSION}${m ? ` (installed ${m.version} in ${m.app})` : ""}`);
     return 0;
   }
   if (command === "model" || command === "models") {
@@ -1211,7 +1224,7 @@ async function main() {
     process.on("unhandledRejection", (err) => {
       console.error("[bridge] Handled async rejection (bridge staying online):", err?.message || err);
     });
-    console.log(`Starting Agate bridge on http://127.0.0.1:${port}...`);
+    console.log(`Starting Agate v${AGATE_VERSION} bridge on http://127.0.0.1:${port}...`);
     const bridge = await (await loadBridge()).startAcpBridge({
       port,
       provider,

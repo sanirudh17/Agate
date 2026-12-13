@@ -146,3 +146,23 @@ test("compareVersions orders dotted versions numerically", () => {
   assert.equal(compareVersions("1.3.0", "1.3.0"), 0);
   assert.equal(compareVersions("1.2.9", "1.3"), -1);
 });
+
+test("update prefers GitHub main when GitHub version is newer than npm, and CLI version flags match package.json", async () => {
+  const s = setup({ npmLatest: "1.4.1" });
+  try {
+    install(s.overrides);
+    const r = await update({ ...s.overrides, fetch: async () => ({ json: async () => ({ version: "1.5.0" }) }) });
+    assert.equal(r.updated, true);
+    assert.equal(r.latest, "1.5.0");
+    assert.ok(s.calls.includes("npx -y github:sanirudh17/Agate install --source github:sanirudh17/Agate"));
+  } finally {
+    s.cleanup();
+  }
+
+  const pkgVer = JSON.parse(readFileSync(path.resolve("package.json"), "utf8")).version;
+  const { execFileSync } = await import("node:child_process");
+  for (const flag of ["version", "--version", "-v"]) {
+    const out = execFileSync(process.execPath, [path.resolve("src/cli.js"), flag], { encoding: "utf8" }).trim();
+    assert.ok(out.includes(`agate ${pkgVer}`), `Expected "${out}" to contain "agate ${pkgVer}" for "${flag}"`);
+  }
+});

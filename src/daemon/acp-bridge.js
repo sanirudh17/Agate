@@ -1,6 +1,8 @@
 import { appendFile, readFile } from "node:fs/promises";
 import http from "node:http";
+import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { packageVersion } from "../install/installer.js";
 import { AcpBrain, normalizeEffortOptions, resolveSupportedEffort } from "../brains/acp.js";
 import { CliAgentBrain } from "../brains/cli-agent.js";
 import { prepareBrainSandbox, sandboxAgentArgs } from "../brains/sandbox.js";
@@ -33,6 +35,9 @@ import { recalledRelayBrowser, rememberRelayBrowser } from "../core/agate-browse
 import { discoverProviders, getProviderSpec } from "./provider-registry.js";
 
 import { DEFAULT_ACP_BRIDGE_EFFORT, DEFAULT_ACP_BRIDGE_MODEL, DEFAULT_ACP_BRIDGE_PORT, DEFAULT_ACP_BRIDGE_PROVIDER } from "../core/defaults.js";
+const BRIDGE_REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
+const BRIDGE_VERSION = packageVersion(BRIDGE_REPO_ROOT);
+
 export { DEFAULT_ACP_BRIDGE_EFFORT, DEFAULT_ACP_BRIDGE_MODEL, DEFAULT_ACP_BRIDGE_PORT, DEFAULT_ACP_BRIDGE_PROVIDER };
 
 export const EXTENSION_TOOLS_DOC = [
@@ -712,6 +717,7 @@ export async function startAcpBridge({
       sendJson(req, res, 200, {
         ok: true,
         brand: "agate",
+        version: BRIDGE_VERSION,
         engine: "acp",
         provider: activeProvider,
         model: activeModel,

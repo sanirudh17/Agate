@@ -2,7 +2,9 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { basename, extname, resolve } from "node:path";
+import { basename, dirname, extname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { packageVersion } from "../install/installer.js";
 import { CdpDriver, launchChrome } from "../browser/cdp-driver.js";
 import { classifyPageVerdict, findClosestElements } from "../browser/verdict.js";
 import { closeSharedDexterImageMotor, detectDexterInstallation, executeBrowserVisualAct, isSharedDexterWarm, warmSharedDexterImageMotor } from "../motor/dexter.js";
@@ -43,9 +45,11 @@ export function inferMimeType(filePath) {
   return MIME_BY_EXT[ext] || "application/octet-stream";
 }
 
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
+
 const SERVER_INFO = {
   name: "agate",
-  version: "1.2.0",
+  version: packageVersion(REPO_ROOT),
 };
 
 const PROTOCOL_VERSION = "2024-11-05";

@@ -10,7 +10,7 @@ description: >-
 Speed rules: do the whole task in ONE call when you can. Don't snapshot first, don't read Agate's
 source, don't re-check: `ok` means it happened. Agate works in the background and keeps the user's focus.
 
-CLI: `agate` (or `node <agate-repo>/src/cli.js`).
+CLI: `agate` (or `node <agate-repo>/src/cli.js`). Version / update: `agate --version`, `agate update`.
 
 ## Windows apps (`--session s1 --allow-os-input` on every command)
 

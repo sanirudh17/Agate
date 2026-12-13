@@ -24,8 +24,9 @@ Agate turns the coding agents you already pay for and run locally into a fast, p
 It ships as three focused pillars that work together or independently:
 
 1. **Agate Browser Extension** — A native Chromium side-panel agent with live mid-run steering, dynamic per-model reasoning effort controls, YouTube transcript insights, open-PDF Q&A with Markdown table rendering, and file uploads.
-2. **Agate Browser MCP** (`agate mcp`) — A **browser-automation MCP server** exposing 18 `browser_*` tools (strictly browser-only, zero OS desktop tools) so any MCP-capable coding agent can inspect, read, and automate your real Chromium browser.
-3. **Agate Computer-Use Skill** (`agate os` + `skill/SKILL.md`) — A **Windows-tuned** desktop automation CLI and agent skill built on Win32 UI Automation for driving native Windows applications cleanly without stealing focus unnecessarily.
+2. **Agate Browser MCP** (`agate mcp`) — A **browser-automation MCP server** exposing 19 `browser_*` tools (strictly browser-only, zero OS desktop tools) so any MCP-capable coding agent can inspect, read, and automate your real Chromium browser.
+3. **Agate Computer-Use Skill** (`agate os` + `skill/SKILL.md`) — A **Windows-tuned** desktop automation CLI and agent skill built on compiled C# Win32 UI Automation for driving native Windows & Electron applications cleanly without stealing focus.
+4. **Optional Local Visual-Motor Model** (`agate model add dexter`) — An opt-in local **Dexter-1 0.8B** add-on (separate from core Agate and your coding-agent planner) that acts as first choice for pixel-level clicks, drags, sliders, and 0-DOM canvases across all three pillars with automatic GPU→CPU and DOM/UIA fallbacks.
 
 > **Fastest way to get started:** run `npx github:sanirudh17/Agate install`, load the extension once, and start `agate bridge`. See [Quick Start](#quick-start).
 
@@ -37,6 +38,8 @@ It ships as three focused pillars that work together or independently:
 - [Requirements](#requirements)
 - [Quick Start](#quick-start)
 - [Update and Uninstall](#update-and-uninstall)
+- [What's New in 1.5](#whats-new-in-15)
+- [Optional Local Model: Dexter-1 0.8B](#optional-local-model-dexter-1-08b)
 - [What's New in 1.4](#whats-new-in-14)
 - [Set Up with Your Coding Agent](#set-up-with-your-coding-agent)
 - [Manual Setup (from a clone)](#manual-setup-from-a-clone)
@@ -55,8 +58,9 @@ It ships as three focused pillars that work together or independently:
 | Component | Platforms | What It Covers | Entry Point |
 | --- | --- | --- | --- |
 | **Agate Browser Extension** | **Windows, macOS, Linux** (Chrome, Edge, Brave, Arc, Vivaldi) | Side-panel chat & page automation, YouTube insights, open-PDF Q&A, file uploads, live steering | Load unpacked `extension/` + `agate bridge` |
-| **Agate Browser MCP** | **Windows, macOS, Linux** | Browser-automation MCP server (18 `browser_*` tools, zero desktop tools). Drives the browser where the Agate extension is connected; a clean test browser only with `isolated: true` | `agate mcp` |
-| **Agate Computer-Use Skill** | **Windows 10 / 11 only** | Specifically tuned for Windows via native Win32 UI Automation (`CacheRequest` batched snapshots, semantic `@dN` refs, batched clicks, `--snap`, `--query`, `--close`) | `agate os ... --allow-os-input` + `skill/SKILL.md` |
+| **Agate Browser MCP** | **Windows, macOS, Linux** | Browser-automation MCP server (19 `browser_*` tools, zero desktop tools). Drives the browser where the Agate extension is connected; a clean test browser only with `isolated: true` | `agate mcp` |
+| **Agate Computer-Use Skill** | **Windows 10 / 11 only** | Compiled C# Win32 UI Automation walker (`UniversalUiaWalker` + `PostClickChromium` + `CacheRequest` batched snapshots, semantic `@dN` refs, batched clicks, `--snap`, `--query`, `--close`) | `agate os ... --allow-os-input` + `skill/SKILL.md` |
+| **Optional Dexter-1 0.8B Add-on** | **Windows, macOS, Linux** | Opt-in local visual-motor model for sliders, Kanban drags, 0-DOM canvases, and pixel-level UI (auto CUDA → MPS → multi-core CPU fallback) | `agate model add dexter` |
 
 ---
 
@@ -103,9 +107,43 @@ The bridge listens only on `http://127.0.0.1:49200` and finds the coding agents 
 
 | Command | What it does |
 |---|---|
-| `agate update` | Installs the newest version (npm, else GitHub) into the same folder. Then reload the extension in `edge://extensions` and restart `agate bridge`. `agate update --check` only reports whether there is one. |
+| `agate update` | Checks **both** npm and GitHub `main`, installs whichever has the newer version into `~/.agate/app`, refreshes all installed `SKILL.md` copies & shims, and reloads the extension if the bridge is running. `agate update --check` only reports whether an update is available. |
 | `agate uninstall` | Removes exactly what `install` added: the app, the `agate` command, the skill and the MCP entries. Your notes and settings in `~/.agate` stay (`--purge` removes them too). Remove the extension yourself in `edge://extensions`. |
-| `agate version` | Shows the installed version. |
+| `agate version` (`--version`, `-v`) | Shows the exact running & installed version. |
+
+## What's New in 1.5
+
+See [CHANGELOG.md](CHANGELOG.md) for the complete history.
+
+**Major Speed Overhaul across All 3 Pillars (vs 1.4.1)**
+
+- **Browser MCP & Agent Browser:** Eliminated redundant post-action observations and DOM reflow thrashing — warm DOM click dropped from `33.5 ms` → **`1.6 ms`** (`20.9×` faster), and 5-step form batch dropped from `112.5 ms` → **`8.4 ms`** (`13.4×` faster).
+- **Windows Computer-Use & Electron Apps:** Moved the hot UIA `CacheRequest` BFS walker and JSON serializer into a compiled native C# DLL (`UniversalUiaWalker` + `UniversalFastJson`, built automatically via Windows' built-in `.NET` compiler with PowerShell fallback), and bypassed Windows `UIAutomationCore`'s `2,025 ms` Chromium/Electron `Invoke()`/`Toggle()` stall via background `PostClickChromium`. Warm 80-control Electron UIA snapshots dropped from `1,740 ms` → **`115–152 ms`** (`11.4×` faster), and 2 sequential Electron desktop clicks dropped from `4,206 ms` → **`174 ms`** (`24.2×` faster; `112 ms` in `os.batch`).
+- **Zero Cold-Launch Stall:** Bridge, session daemon, and persistent MCP pre-warm optional Dexter-1 silently in the background; clicks arriving before weight load completes execute immediately via DOM/UIA (`~46 ms`) instead of waiting 35s.
+
+**Optional Local Visual-Motor Model (`Dexter-1 0.8B`)**
+
+- **Opt-in `agate model` CLI:** `agate model list`, `agate model add dexter`, `agate model status`, `agate model test`, `agate model remove dexter` (or `agate install --with-dexter`), cleanly isolated from core Agate and your coding-agent planner.
+- **Dexter-First Priority with Universal Fallback:** When installed, Dexter-1 0.8B runs directly in-process on the native `1024×768` vision grid with TF32 (`~0.36 s` single-pass clicks, `~1.42 s` slider drags, `~2.53 s` Kanban drags on RTX 4050) across Browser MCP (strictly in-tab, zero OS touch), Agent Browser (`agate visual-act`), and Computer-Use (`agate os visual`). Multiple Agate processes share one warm GPU VRAM copy over loopback `127.0.0.1:8767`.
+- **Cross-System GPU → Multi-Core CPU & Mirror Resilience:** Automatically selects `CUDA (≥ 2 GB free VRAM) → Apple MPS → multi-core CPU` (`~3.8×` faster CPU clicks at `~9.2 s`), and downloads model weights with a 12-stream parallel downloader supporting `HF_ENDPOINT` mirrors and Range-stripping proxies.
+
+**Browser Accuracy & OpenCode Parity**
+
+- **Cross-Origin OOPIF Frames (`@fNeM`):** Walks and clicks controls inside cross-origin embedded iframes directly.
+- **Stable Monotonic Refs & `STALE_REF` Auto-Rebind:** Refs stay stable across DOM insertions and auto-rebind when React/Vue rebuilds a button (`~12 ms` self-heal), with row/dialog context disambiguation and top-5 closest-control hints.
+- **Smart Secret Masking, Diagnostics & Waits:** Masks CSS `-webkit-text-security`, OTP, API-key, and revealed-password inputs; captures console/network errors in CDP; adds `textGone` and `hidden` waits; adds Page Verdicts (`bot_check`, `2fa`, `sign_in`, `canvas_only`) and a privacy-safe per-origin Site Atlas (`agate atlas`).
+
+## Optional Local Model: Dexter-1 0.8B
+
+Core Agate requires **zero GPU and zero model downloads**. If you want pixel-level mouse control for custom `<canvas>` widgets, sliders, Kanban boards, and 0-DOM UIs, install the optional [SteelmanLabs/Dexter-1-0.8B](https://huggingface.co/SteelmanLabs/Dexter-1-0.8B) add-on:
+
+```bash
+agate model list             # Check optional local models (separate from your planner LLM)
+agate model add dexter       # Fast 12-stream parallel install (~9 GB download; supports --cpu & HF_ENDPOINT)
+agate model status dexter    # Show installed accelerator & readiness
+agate model test dexter      # Verify live inference
+agate model remove dexter    # Remove optional model while keeping core Agate intact
+```
 
 ## What's New in 1.4
 
@@ -254,7 +292,7 @@ You can also print the skill instructions anytime with `agate skill`.
 
 **Browser-Automation MCP Server (Cross-Platform)**
 
-- **18 dedicated `browser_*` tools, zero desktop side effects.** Includes `browser_tabs`, `browser_open`, `browser_navigate`, `browser_snapshot`, `browser_read`, `browser_read_batch`, `browser_click`, `browser_type`, `browser_select`, `browser_upload`, `browser_press`, `browser_scroll`, `browser_wait`, `browser_batch`, `browser_screenshot`, `browser_click_at`, `browser_switch_tab`, and `browser_close_tab`.
+- **19 dedicated `browser_*` tools, zero desktop side effects.** Includes `browser_tabs`, `browser_open`, `browser_navigate`, `browser_snapshot`, `browser_read`, `browser_read_batch`, `browser_find`, `browser_click`, `browser_type`, `browser_select`, `browser_upload`, `browser_press`, `browser_scroll`, `browser_wait`, `browser_batch`, `browser_screenshot`, `browser_click_at`, `browser_switch_tab`, and `browser_close_tab`.
 - **Agate works in its own browser window.** Pages open in a separate Agate window that starts minimized, so nothing ever covers your screen and your window, tabs and keyboard focus are never touched. Reading, clicking and typing all work there; a screenshot restores it for a moment underneath your apps, without focus, and minimizes it again. Pass `show: true` to `browser_open` (or `agate ext open <url> --show`) to open in your own window instead. If the browser is closed, Agate starts it minimized.
 - **Desktop apps stay behind you too.** Apps Agate opens start minimized and inactive. While a background command runs, a foreground hook sends back any app that activates itself (UWP apps such as Calculator do on every button press) within a few milliseconds, and the overlay never draws over the window you're using.
 - **You stay in charge.** Agate never sends a real click or keystroke while you're using the mouse or keyboard (it waits, then reports `USER_ACTIVE`), and it steps aside the moment you click elsewhere. Press **Ctrl+Alt+Esc**, the pill's Stop button, or run `agate os stop` to halt every agent at once. The browser pill and the desktop pill keep just Stop; pause and guidance live in the side panel.
@@ -335,9 +373,10 @@ Agate/
 │   ├── browser/          # CDP driver, incremental diffs, reflexes, readback
 │   ├── core/             # Engine, documents/PDF reader, YouTube transcripts, security fences
 │   ├── daemon/           # Local bridge (`127.0.0.1:49200`) & per-session daemons
-│   ├── install/          # `agate install / update / uninstall` (works from npx)
-│   ├── mcp/              # Browser-only MCP server (`agate mcp`, 18 browser_* tools)
-│   └── os/               # Windows UI Automation worker & SendInput fallback (Windows only)
+│   ├── install/          # `agate install / update / uninstall / version` (works from npx)
+│   ├── mcp/              # Browser-only MCP server (`agate mcp`, 19 browser_* tools)
+│   ├── motor/            # Optional local Dexter-1 0.8B direct in-process visual-motor runner
+│   └── os/               # Compiled C# + PowerShell Windows UI Automation worker (Windows only)
 └── test/                 # Node built-in test runner suite (`npm test`)
 ```
 
