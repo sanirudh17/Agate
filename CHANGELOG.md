@@ -2,6 +2,29 @@
 
 All notable changes to **Agate** (`@sanirudh17/agate`) are documented in this file.
 
+## [1.6.0] — 2026-12-13
+
+### Added
+- **Inline Compact Snapshots & Token Diet:**
+  - Added `snapshot: true` directly on `browser_click` (single-trip Relay observation with zero duplicate `page.observe` round-trip) and `browser_batch` (both Relay and CDP), plus inline `{ op: "navigate", url }` step support in Relay `page.batch` and `skipObserve` when `read: true`.
+  - Stripped `[cursor=pointer]` and zero-width noise via `stripSnapshotNoise`, omitted redundant `Page text:` dumps on interactive-heavy pages, and filtered attached console/network diagnostics strictly to warnings/errors and HTTP `>=400` (`filterCompactDiagnostics`).
+  - Shrank the 19-tool MCP schema footprint (`7,879` → **`7,642` chars**) while adding `snapshot` and `batchId`.
+- **Hard-Deny `SurfacePolicy` & Live Protected-Overlay Guard:**
+  - Added `checkHardDenyBrowserUrl`, `checkHardDenyDesktopTarget`, and `evaluateSurfacePolicy` in [src/core/security.js](src/core/security.js) (`0.50 µs` / check).
+  - Hard-denies browser-internal URLs (`chrome://`, `edge://`, `brave://`, `devtools://`, `about:*` except `about:blank`, `view-source:`, `*-extension://`) across MCP, `CdpDriver`, and [extension/background.js](extension/background.js).
+  - Hard-denies desktop password managers, keychains, lock screens, and UAC prompts (`1Password`, `Bitwarden`, `KeePassXC`, `consent.exe`, `CredentialUIBroker`, `LockApp`, `Windows Security`) in [src/os/computer-use.js](src/os/computer-use.js) and wired `Test-ProtectedForegroundOverlay` into [src/os/win32-uia-worker.ps1](src/os/win32-uia-worker.ps1) before every mutating op and batch step.
+- **3-Layer CDP Ref Resilience & Open Shadow DOM Piercing:**
+  - `CdpDriver.observe()` pierces open `shadowRoot` trees (`collectDeep`) and tracks per-document `docToken`.
+  - `resolveElement` uses shadow-aware `elementFromPoint` and cascades automatically through live `window.__agentEls`, deep Shadow DOM `[data-agent-id]` recovery (`1.42 ms`), and isolated-world CDP `DOM.resolveNode(backendNodeId)` (`pinRefBackendNode` / `resolveByBackendNodeId`, `14.35 ms`).
+- **Zero-Extension Local Chromium Mode + Dia & Arc Support:**
+  - Added Dia and Arc executable resolution (Windows & macOS), non-focus-stealing `background: true` launches in `launchChrome`, and `AGATE_ZERO_EXT=1` routing (alongside `isolated: true`) while preserving `RELAY_DOWN` when targeting logged-in extension tabs.
+- **Idempotent `batchId` & Monotonic `generation` Counters:**
+  - Added LRU-cached `batchId` replay (`replayedFromBatchId: true`, `0.011 ms`) and monotonic `generation` counters to `browser_batch`, `browser_snapshot`, `os.batch`, and `os.snapshot`, plus exact `completedCount` and 0-based `failedIndex` reporting on partial batch failures.
+
+### Performance
+- **Token Usage:** Multi-step form workflow **−53.8% tokens** (`~1,056` → **`~488` est. tok**) and **−50.0% tool calls** (`4` → **`2`**); dense 140-item page snapshot **−34.1% tokens** (`~1,335` → **`~879` est. tok**).
+- **Execution Speed:** Warm CDP single click **`0.89 ms`** median; 5-step CDP form batch `8.40 ms` → **`5.90 ms`** (**−29.8% faster**); open Shadow DOM click **`1.63 ms`**; live Win32 UIA worker warm `os.windows` **`1.1 ms`**.
+
 ## [1.5.0] — 2026-12-13
 
 ### Added

@@ -111,6 +111,17 @@ The bridge listens only on `http://127.0.0.1:49200` and finds the coding agents 
 | `agate uninstall` | Removes exactly what `install` added: the app, the `agate` command, the skill and the MCP entries. Your notes and settings in `~/.agate` stay (`--purge` removes them too). Remove the extension yourself in `edge://extensions`. |
 | `agate version` (`--version`, `-v`) | Shows the exact running & installed version. |
 
+## What's New in 1.6
+
+See [CHANGELOG.md](CHANGELOG.md) for the complete history.
+
+- **−53.8% Workflow Tokens & −50% Round-Trips:** Added inline compact `snapshot: true` on `browser_click` (single-trip Relay observation with zero duplicate DOM scan) and `browser_batch` (with inline `navigate` steps and `skipObserve` when `read: true`), stripped `[cursor=pointer]` / zero-width noise, omitted redundant `Page text:` dumps on interactive-heavy pages (**−34.1% tokens** on 140-item pages), filtered diagnostics to warnings/errors and HTTP `>=400`, and shrank the 19-tool MCP schema footprint to **7,642 chars**.
+- **Hard-Deny `SurfacePolicy` & Live Protected-Overlay Guard:** Blocks browser-internal URLs (`chrome://`, `edge://`, `brave://`, `devtools://`, `about:*` except `about:blank`, `view-source:`, `*-extension://`) across MCP, CDP, and the MV3 extension, and hard-denies password managers, keychains, lock screens, and UAC prompts (`1Password`, `Bitwarden`, `KeePassXC`, `consent.exe`, `CredentialUIBroker`, `LockApp`, `Windows Security`) with a sub-millisecond live foreground overlay check (`Test-ProtectedForegroundOverlay`) before every mutating OS step.
+- **3-Layer CDP Ref Resilience & Open Shadow DOM Piercing:** `CdpDriver.observe()` pierces open `shadowRoot` trees (`1.63 ms` shadow click) and tracks per-document `docToken`; `resolveElement` cascades through (1) live `window.__agentEls`, (2) automatic deep Shadow DOM `[data-agent-id]` recovery (`1.42 ms`), and (3) isolated-world CDP `DOM.resolveNode(backendNodeId)` (`14.35 ms`) — staying pinned to the exact target node even after decoy sibling inserts and script wipes.
+- **Zero-Extension Local Chromium + Dia & Arc Support:** Added Dia and Arc executable resolution (Windows & macOS), non-focus-stealing `background: true` local Chromium launches, and `AGATE_ZERO_EXT=1` (alongside `isolated: true`) while preserving strict `RELAY_DOWN` reporting for logged-in extension sessions.
+- **Idempotent `batchId` & Monotonic `generation` Counters:** Deduplicates retried `browser_batch` and `os.batch` calls (`0.011 ms` replay with `replayedFromBatchId: true`), tracks monotonic `generation` on snapshots/batches, and reports exact `completedCount` + 0-based `failedIndex` on partial failures.
+- **Faster CDP Execution:** Warm CDP single click at **`0.89 ms`** median; 5-step form batch dropped `8.40 ms` → **`5.90 ms`** (**−29.8%**).
+
 ## What's New in 1.5
 
 See [CHANGELOG.md](CHANGELOG.md) for the complete history.
